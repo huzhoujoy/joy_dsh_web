@@ -14,6 +14,9 @@
  *     profile 真实 @deepseek-ai/schemastery；缺真实包时降级可调用 stub）；
  *  8. 渲染后内联 <script> 语法锁：全部 script 块过 new vm.Script() 零抛错
  *     （防模板字面量吞反斜杠转义类错误），并实测内联 safeUrl 攻防行为。
+ *  9. Cordis 严格 Proxy 回归（P0 修复锁）：构造对 ctx.dsh 裸读即抛
+ *     cannot get property "dsh" without inject 的 Proxy ctx，端到端实测
+ *     /api/meta、/dispatch、/create-group 三路径全部 200 且全程零裸读。
  *
  * 数据隔离：所有 TaskStore 均落在 os.tmpdir() mkdtemp，绝不写生产 data/tasks.json。
  */
@@ -99,8 +102,10 @@ function mockReq(method, url, body) {
 function makeCtx(overrides = {}) {
   const ctx = {
     inject: (_deps, cb) => {
-      // webServer 可用；tools 服务刻意缺失，验证防御式降级路径
-      cb({ webServer: { register: () => () => {} } });
+      // webServer 可用；tools 服务刻意缺失，验证防御式降级路径。
+      // dsh 经 scope 透传 mock 自身的 ctx.dsh（若有）：模拟 Cordis 懒注入——
+      // getDshService() 在带 inject 的 ctx 上只认 scope.dsh，绝不裸读 ctx.dsh。
+      cb({ webServer: { register: () => () => {} }, dsh: ctx.dsh });
     },
     effect: (fn) => fn(),
     ...overrides,
@@ -259,4 +264,65 @@ test('渲染后内联 <script> 语法锁：vm.Script 零抛错 + 内联 safeUrl 
   assert.equal(safeUrlInline('HTTP://EXAMPLE.COM/x'), 'HTTP://EXAMPLE.COM/x');
   assert.equal(safeUrlInline('/'), '/');
   assert.equal(safeUrlInline(''), '');
+});
+
+test('Cordis 严格 Proxy：ctx.dsh 裸读即抛，三路径端到端零 400 零裸读（P0 修复锁）', async () => {
+  const dataFile = tmpDataFile();
+  let strictReads = 0;
+  // 严格宿主 base：inject 回调只给空 scope（无 dsh/webServer/tools），模拟服务全缺。
+  const base = {
+    inject: (_deps, cb) => { cb({}); },
+    effect: (fn) => fn(),
+    logger: { debug: () => {}, info: () => {}, warn: () => {} },
+  };
+  // 严格 Cordis ctx Proxy：任何代码裸读 ctx.dsh 立即抛（现网建群 400 根因复现器）。
+  const strictCtx = new Proxy(base, {
+    get(target, prop, receiver) {
+      if (prop === 'dsh') {
+        strictReads++;
+        throw new Error('cannot get property "dsh" without inject');
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  const api = apply(strictCtx, { dataFile });
+
+  // 路径 1：GET /api/meta → 200，返回兜底 bots（resolveAvailableBots 经 getDshService→null 降级）
+  const resMeta = mockRes();
+  const handledMeta = await api.handlePluginRequest(
+    mockReq('GET', '/plugins/dsh-mini-board/api/meta'), resMeta,
+  );
+  assert.equal(handledMeta, true);
+  assert.equal(resMeta.statusCode, 200, '/api/meta 必须 200 而非 400');
+  const meta = JSON.parse(resMeta.body);
+  assert.ok(Array.isArray(meta.bots) && meta.bots.length > 0, '/api/meta 必须返回兜底 bots');
+
+  // 路径 2：POST /api/tasks/:id/dispatch → 200，dispatchStatus=queued（dsh 缺失降级）
+  const task = api.store.create({ title: '回归：严格 Proxy 派发', assignee: 'minimax' });
+  const resDispatch = mockRes();
+  await api.handlePluginRequest(
+    mockReq('POST', '/plugins/dsh-mini-board/api/tasks/' + task.id + '/dispatch', {}),
+    resDispatch,
+  );
+  assert.equal(resDispatch.statusCode, 200, '/dispatch 必须 200 而非 400');
+  const dispatchPayload = JSON.parse(resDispatch.body);
+  assert.equal(dispatchPayload.task.dispatchStatus, 'queued', 'dsh 缺失时派发应降级 queued');
+
+  // 路径 3：POST /api/tasks/:id/create-group → 200，ready_spec（宿主无建群 API）
+  const task2 = api.store.create({
+    title: '回归：严格 Proxy 建群',
+    roles: { owner: ['antigravity'], rd: ['minimax'], qa: ['chief'] },
+  });
+  const resGroup = mockRes();
+  await api.handlePluginRequest(
+    mockReq('POST', '/plugins/dsh-mini-board/api/tasks/' + task2.id + '/create-group', {}),
+    resGroup,
+  );
+  assert.equal(resGroup.statusCode, 200, '/create-group 必须 200 而非 400');
+  const groupPayload = JSON.parse(resGroup.body);
+  assert.equal(groupPayload.group.status, 'ready_spec', '宿主无建群 API 应落 ready_spec');
+  assert.match(String(groupPayload.message || ''), /仅生成建群规格/);
+
+  // 核心硬指标：全程零裸读 ctx.dsh（P0 修复的回归锁）
+  assert.equal(strictReads, 0, '严格 Proxy ctx 上绝不允许裸读 ctx.dsh');
 });

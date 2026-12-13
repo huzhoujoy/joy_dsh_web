@@ -8,7 +8,7 @@
  * 4. host 工具：mini_board_list / mini_board_update（供 bot 查单与回写状态）。
  *
  * 防御式纪律（对照 dsh-homeworkv2web / dsh-plugin-health 已验证形态）：
- * - 不硬声明 inject：webServer 与 tools 各经 ctx.inject 懒注入取用，
+ * - 不硬声明 inject：webServer、tools 与 dsh 各经 ctx.inject 懒注入取用，
  *   任一服务缺失只降级对应功能（无路由/无工具），不崩 host、不 pend 整个插件；
  * - @deepseek-ai/dsh-tools 经守卫式动态 import，解析失败静默跳过工具注册；
  * - 副作用（路由注销、工具注销）收进 ctx.effect（CR-F1 语义：函数体注册时
@@ -153,10 +153,39 @@ export function apply(ctx, userConfig = {}) {
     try { ctx?.logger?.[level]?.('[dsh-mini-board] ' + m); } catch { /* best effort */ }
   };
 
+  // P0 修复（2026-12-13）：Cordis 严格 ctx Proxy 在未注入 dsh 服务时，直接读取
+  // dsh 属性会立即抛 cannot get property "dsh" without inject（现网建群 400 的
+  // 直接根因）。因此绝不裸读：dsh 一律经 ctx.inject(['dsh'], …) 懒注入持有，
+  // getDshService() 只消费注入作用域持有的引用。终审 REJECT 修复（codex
+  // 2026-12-13）：已删除注入作用域外的 dsh 直读兼容分支——服务缺失时一律降级
+  // 为 null，各功能独立降级，全文不再有任何对 ctx 的 dsh 属性直接读取。
+  let dshService = null;
+  const getDshService = () => dshService;
+  if (typeof ctx?.inject === 'function') {
+    try {
+      ctx.inject(['dsh'], (scope) => {
+        dshService = scope?.dsh ?? null;
+        // 卸载时重置：effect 回调的返回值才是 disposer（CR-F1 语义）——外层
+        // 箭头立即执行并返回内层 reset，仅在卸载时被调用，不会立即清空。
+        const reset = () => {
+          dshService = null;
+        };
+        if (typeof scope?.effect === 'function') {
+          try { scope.effect(() => reset, 'dsh-mini-board: dsh'); } catch { /* best effort */ }
+        } else if (typeof ctx?.effect === 'function') {
+          try { ctx.effect(() => reset, 'dsh-mini-board: dsh'); } catch { /* best effort */ }
+        }
+      });
+    } catch {
+      /* dsh 服务缺失：getDshService() 返回 null，各功能独立降级 */
+    }
+  }
+
   async function resolveAvailableBots() {
     try {
-      if (ctx?.dsh && typeof ctx.dsh.listBots === 'function') {
-        const list = await ctx.dsh.listBots();
+      const dsh = getDshService();
+      if (dsh && typeof dsh.listBots === 'function') {
+        const list = await dsh.listBots();
         if (Array.isArray(list) && list.length) {
           return list.map((b) => (typeof b === 'string' ? b : b.name || b.id)).filter(Boolean);
         }
@@ -173,9 +202,10 @@ export function apply(ctx, userConfig = {}) {
     }
     const prompt = buildBotPrompt(task, basePath);
 
-    if (ctx?.dsh && typeof ctx.dsh.dispatch === 'function') {
+    const dsh = getDshService();
+    if (dsh && typeof dsh.dispatch === 'function') {
       try {
-        await ctx.dsh.dispatch({ bot: task.assignee, prompt, taskId: task.id });
+        await dsh.dispatch({ bot: task.assignee, prompt, taskId: task.id });
         return store.update(task.id, {
           status: task.status === 'todo' ? 'doing' : task.status,
           dispatchStatus: 'dispatched',
@@ -216,13 +246,16 @@ export function apply(ctx, userConfig = {}) {
     const goal = buildGroupGoal(task, basePath);
     const now = new Date().toISOString();
 
-    // 方案 A 修复（2026-12-13，用户拍板）：仅识别 ctx.dsh.createGroup。
+    // 方案 A 修复（2026-12-13，用户拍板）：仅识别宿主 dsh 服务的 createGroup。
     // 旧 ctx.group?.create 兜底是类型混淆——ctx.group 实为 cordis loader 的 Group
     // （packages/boot/app-boot/src/index.ts:787 ctx.loader.builtins.group = Group），
     // 不是聊天群服务；把群参数传给它会直接抛错 → 400。宿主未暴露建群 API 时，
     // 显式落到下方 ready_spec 分支，不再伪装建群。
+    // P0 修复（2026-12-13）：dsh 一律经 getDshService() 懒注入获取，绝不裸读
+    // ctx.dsh（Cordis 严格 Proxy 会抛 cannot get property "dsh" without inject）。
+    const dsh = getDshService();
     const hostCreateGroup =
-      (ctx?.dsh && typeof ctx.dsh.createGroup === 'function' && ctx.dsh.createGroup.bind(ctx.dsh)) ||
+      (dsh && typeof dsh.createGroup === 'function' && dsh.createGroup.bind(dsh)) ||
       null;
 
     if (hostCreateGroup) {
