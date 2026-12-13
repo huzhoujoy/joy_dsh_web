@@ -19,10 +19,13 @@ Bot 经 host 工具自行查单与回写状态。
 
 ## 安全模型
 
-- 路由 auth 规则按 **Host 头**分流：回环地址（127.0.0.1 / localhost / ::1）→
-  `anonymous`（本机 Bot 可直接 curl 回写）；其余 → `required`（继承
-  dsh-webui-auth 登录态，隧道/反代不新开匿名面）；规则异常 fail-closed。
-- handler 内再校验 socket remoteAddress 为回环 IP，非本机一律 403（双保险）。
+- **全路由恒定 `required`**：一律继承 DSH `dsh-webui-auth` 登录态，无匿名放行；
+  不再做 Host / socket 回环判断（2026-12-13 安全修复：旧「回环 Host → anonymous」
+  豁免在裸 TCP 隧道（frp）下实测可被伪造 `Host: 127.0.0.1` 绕过——公网入口即可
+  匿名全量 CRUD。Host 头客户端可控、隧道流量的 socket peer 恒为本机 frpc 拨号，
+  两层都没有可靠的回环信号，鉴权统一由宿主层强制）。
+- 本机 Bot 回写请用进程内工具 `mini_board_list` / `mini_board_update`（无需 HTTP
+  鉴权）；浏览器访问看板页面 / HTTP API 需已登录 DSH web。
 
 ## 配置（Config，均可在 profile 的 cordis.patch.yml 覆盖）
 

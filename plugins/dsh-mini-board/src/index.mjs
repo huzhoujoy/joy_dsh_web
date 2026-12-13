@@ -14,11 +14,14 @@
  * - 副作用（路由注销、工具注销）收进 ctx.effect（CR-F1 语义：函数体注册时
  *   立即执行，**返回值**才是卸载时调用的 disposer）。
  *
- * 安全模型（路由 auth 规则）：
- * - 路由 auth 为函数：Host 头是回环地址（127.0.0.1 / localhost / ::1）→ anonymous，
- *   本机 bot 可直接 curl 回写状态；否则 → required（继承 DSH dsh-webui-auth 登录态，
- *   隧道/反代访问不新开匿名面）；规则异常一律 fail-closed 按 required 处理；
- * - handler 内仍严格校验 socket remoteAddress 为回环 IP（非本机 → 403），双保险。
+ * 安全模型（路由 auth 规则，2026-12-13 安全修复）：
+ * - 全路由恒定 required：一律继承 DSH dsh-webui-auth 登录态，无匿名放行。
+ *   旧「回环 Host → anonymous」豁免在裸 TCP 隧道（frp）下实测可绕过：公网入口 +
+ *   伪造 Host: 127.0.0.1 → 匿名全量 CRUD。Host 头客户端可控，且隧道流量的 socket
+ *   peer 恒为本机 frpc 拨号（127.0.0.1），规则层与 handler 层都不存在可靠的回环
+ *   信号，故鉴权统一交由宿主层强制，插件内不再做 Host/socket 回环判断；
+ * - 本机 bot 回写请用进程内工具 mini_board_list / mini_board_update（无需 HTTP
+ *   鉴权）；浏览器访问看板或 HTTP API 需已登录 DSH web。
  *
  * Config 用 schemastery 声明（生态惯例：dsh-plugin-notify / dsh-homeworkv2web 同款静态
  * import；schemastery 是 DSH profile 的核心依赖，实际部署中必可解析）。
@@ -62,43 +65,15 @@ export const Config = Schema.object({
     .description('可选：一键建群并设置群目标的 CLI 命令模板（占位符 {{id}} {{name}} {{members}} {{owner}} {{rd}} {{qa}} {{goal}}）'),
 });
 
-// 回环 IP（socket 层校验，handler 内第一道闸）
-const LOCALHOST_IPS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
-
-function isLocalhostRequest(req) {
-  const remoteIp = req?.socket?.remoteAddress || req?.ip || '';
-  return LOCALHOST_IPS.has(remoteIp);
-}
-
-// 回环 Host 头（auth 规则层：决定 anonymous / required）
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
-
-function isLoopbackHostHeader(request) {
-  try {
-    const headers = request?.headers;
-    let host = '';
-    if (headers && typeof headers.get === 'function') {
-      // Fetch Headers 形态
-      host = headers.get('host') || '';
-    } else if (headers && typeof headers === 'object') {
-      // node http 普通 record 形态
-      const val = headers.host ?? headers.Host;
-      host = Array.isArray(val) ? (val[0] || '') : (val || '');
-    }
-    host = String(host).trim().toLowerCase().replace(/:\d+$/, '');
-    return LOOPBACK_HOSTS.has(host);
-  } catch {
-    return false; // fail-closed → 按 required 处理
-  }
-}
-
 /**
- * 路由 auth 规则：回环 Host → anonymous（本机 bot curl 直连）；
- * 其余（隧道/反代/局域网 Host）→ required（继承 DSH 登录态）。
- * @param {{headers?: unknown}} request WebAuthRequest
+ * 路由 auth 规则：恒定 'required'（fail-closed）。
+ * 2026-12-13 安全修复：旧「回环 Host 豁免」在裸 TCP 隧道下可被伪造 Host 绕过
+ * （公网入口 + Host: 127.0.0.1 → 匿名）。Host 头客户端可控、WebAuthRequest 规则层
+ * 拿不到对端地址，唯一可靠做法是恒定继承 DSH dsh-webui-auth 登录态。
+ * @param {unknown} _request WebAuthRequest（刻意不使用：任何 Host 形态结果一致）
  */
-function boardAuthRule(request) {
-  return isLoopbackHostHeader(request) ? 'anonymous' : 'required';
+function boardAuthRule(_request) {
+  return 'required';
 }
 
 function readJsonBody(req) {
@@ -142,7 +117,7 @@ function buildBotPrompt(task, apiPrefix) {
     '标题: ' + task.title,
     task.description ? '描述: ' + task.description : '',
     '当前状态: ' + task.status,
-    '请在开始处理时调用 PATCH ' + apiPrefix + '/api/tasks/' + task.id + ' 将 status 更新为 "doing"，完成后更新为 "done" 并在 result 字段写入简短处理结论。',
+    '请在开始处理时把状态更新为 "doing"、完成后更新为 "done" 并在 result 字段写入简短处理结论：优先调用 host 工具 mini_board_update（id=' + task.id + '，进程内、无需 HTTP 鉴权）；HTTP 回写（PATCH ' + apiPrefix + '/api/tasks/' + task.id + '）需携带 DSH 登录态。',
   ].filter(Boolean).join('\n');
 }
 
@@ -318,11 +293,9 @@ export function apply(ctx, userConfig = {}) {
    * @returns {boolean} true=已处理；false=不属于本插件（理论上不会发生，兜底）
    */
   async function handlePluginRequest(req, res) {
-    if (!isLocalhostRequest(req)) {
-      sendJson(res, 403, { error: 'localhost only' });
-      return true;
-    }
-
+    // 鉴权恒定 required、由宿主 webui-auth 层强制；handler 不再做 IP 闸——
+    // 回环绑定 + TCP 隧道下 peer 恒为 127.0.0.1，IP 闸永不命中，只留死代码与
+    // 未来 req.ip（XFF 可投毒）兜底的隐患。
     const fullUrl = new URL(req.url || '/', 'http://127.0.0.1');
     const rawPath = fullUrl.pathname;
     let subPath;
@@ -452,7 +425,7 @@ export function apply(ctx, userConfig = {}) {
             // CR-F1：effect 函数体立即执行，**返回值**才是卸载 disposer。
             ctx.effect(() => (typeof dispose === 'function' ? dispose : undefined), 'dsh-mini-board: route');
           }
-          note('info', '看板路由已注册：' + basePath + '/*（回环 Host 匿名，其余继承 DSH 登录态）');
+          note('info', '看板路由已注册：' + basePath + '/*（全路由 required：继承 DSH 登录态，无匿名面）');
         } catch (e) {
           note('warn', '看板路由注册失败：' + (e instanceof Error ? e.message : String(e)));
         }
