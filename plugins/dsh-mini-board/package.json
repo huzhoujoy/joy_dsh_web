@@ -1,0 +1,41 @@
+{
+  "name": "dsh-mini-board",
+  "version": "0.1.0",
+  "description": "DSH bundle plugin: minimal 3-column (todo/doing/done) kanban board for dispatching tasks to bots, mounted same-origin under /plugins/dsh-mini-board.",
+  "type": "module",
+  "main": "src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22",
+    "dsh": ">=0.2.3-alpha.4 <0.3.0-0"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/schemastery": "^3.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/schemastery": {
+      "optional": true
+    }
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "kanban",
+    "task-board"
+  ],
+  "license": "MIT",
+  "private": true
+}
