@@ -6,7 +6,8 @@
  *  - 不隐藏 .bt-update、不移动任何 React 自有节点（React 会把被移动的节点还原），
  *    只在锚点之后幂等插入兄弟节点；
  *  - 锚点优先级：homeworkv2web「看盘」按钮（data-dsh-hwv2-entry）→ .bt-update →
- *    任意 .bt-round 按钮的父容器；找不到锚点则静默跳过，等下一次 MutationObserver 重试；
+ *    侧栏容器 .bt-side 内 .bt-round 的父容器（优先 .bt-rail-top / .bt-side-top 顶容器，
+ *    确保与「看盘/更新」落入同一父容器）；找不到锚点则静默跳过，等 observer 重试；
  *  - 幂等标记 data-dsh-mb-entry="1"；点击当前页跳转 /plugins/dsh-mini-board
  *    （与看板「← 返回 DSH」形成单 Tab 闭环）；
  *  - 全程 try/catch，绝不向宿主抛错。
@@ -33,8 +34,12 @@ window.__ModuleLoader__.load({
       // 2) ds-bot 原生更新按钮之后（不隐藏它，只追加）
       const upd = document.querySelector('.bt-update')
       if (upd && upd.isConnected && upd.parentElement) return { parent: upd.parentElement, before: upd.nextSibling }
-      // 3) rail 内任意 .bt-round 按钮的父容器末尾（安全降级）
-      const round = document.querySelector('.bt-round')
+      // 3) 安全降级：收紧限定在侧栏容器 .bt-side 内（窄栏 rail 模式为 .bt-side.bt-rail），
+      //    优先与「看盘/更新」相同的顶容器，确保任意加载顺序下两按钮同父容器共存；
+      //    找不到返回 null 等下一次 observer 重试（绝不跨容器乱抓 .bt-round）
+      const rail = document.querySelector('.bt-side')
+      const round = rail && (rail.querySelector('.bt-rail-top .bt-round') ||
+        rail.querySelector('.bt-side-top .bt-round') || rail.querySelector('.bt-round'))
       if (round && round.isConnected && round.parentElement) return { parent: round.parentElement, before: null }
       return null
     }
