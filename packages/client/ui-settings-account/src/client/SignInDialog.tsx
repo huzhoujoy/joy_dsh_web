@@ -1,6 +1,6 @@
 /** Account authorization dialog; errors allow retry after cancelling any active attempt. */
 import { useCallback, useEffect, useState } from 'react'
-import { Button, IconCloseOutlineRegular, IconLoadingOutlineRegular, Modal } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { Button, IconCloseOutlineRegular, IconLoadingOutlineRegular, Modal, writeClipboard } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { AccountSnapshot } from './AccountSection.tsx'
 import type { SignInAttemptId } from '@deepseek-ai/dsh-deepseek-account/types'
 import type { AccountKey } from './locales.ts'
@@ -55,8 +55,8 @@ export function SignInDialog({ account, colorScheme, start, cancel, close, useAp
   }, [active, attempt, cancel, start])
   const copyLink = async (authorizeUrl: string) => {
     try {
-      await navigator.clipboard.writeText(authorizeUrlWithTheme(authorizeUrl, colorScheme))
-      setCopyResult({ messageKey: 'copiedLink' })
+      const ok = await writeClipboard(authorizeUrlWithTheme(authorizeUrl, colorScheme))
+      setCopyResult({ messageKey: ok ? 'copiedLink' : 'copyFailed' })
     } catch { setCopyResult({ messageKey: 'copyFailed' }) }
   }
   const startSignIn = useCallback((): void => { void run(retry) }, [retry, run])

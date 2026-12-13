@@ -1,0 +1,37 @@
+{
+  "name": "dsh-autonomous-btn",
+  "version": "0.1.0",
+  "description": "DSH client plugin: reorders DS Bot message action bar (autonomous + copy outside, reaction/reply/download in the overflow menu) and adds an \"autonomous\" button that sends a first-principles directive to the bot via POST /api/bot.",
+  "type": "module",
+  "main": "src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./client": "./src/ui/client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22",
+    "dsh": ">=0.2.3-alpha.4 <0.3.0-0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    }
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "ds-bot",
+    "ui"
+  ],
+  "license": "MIT",
+  "private": true
+}

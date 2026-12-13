@@ -1,0 +1,4 @@
+# dsh-autonomous-btn 默认挂载入口（纯客户端注入，无 host 侧行为）。
+- insert:
+    - id: dsh-autonomous-btn
+      name: dsh-autonomous-btn

@@ -1,0 +1,37 @@
+{
+  "name": "dsh-ui-tweaks",
+  "version": "0.1.0",
+  "description": "DSH client plugin: hides the key-limits floating chip (precise CSS hide, plugin functionality intact) and injects a \"Restart DS Bot\" item below \"Sign in to DS Bot\" in the account menu — secondary confirm, POST to dsh-smart-restart (SIGTERM self + keepalive respawn), health polling and auto refresh.",
+  "type": "module",
+  "main": "src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./client": "./src/ui/client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22",
+    "dsh": ">=0.2.3-alpha.4 <0.3.0-0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    }
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "ds-bot",
+    "ui"
+  ],
+  "license": "MIT",
+  "private": true
+}

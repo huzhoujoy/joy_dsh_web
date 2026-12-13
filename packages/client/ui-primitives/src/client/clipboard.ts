@@ -45,11 +45,19 @@ export async function writeClipboard(text: string): Promise<boolean> {
   const el = document.createElement('textarea')
   el.value = text
   el.setAttribute('readonly', '')
+  // iOS Safari zooms the page when a focused control renders below 16px; the
+  // textarea stays off-screen, but the zoom would still disturb the layout.
+  el.style.fontSize = '16px'
   el.style.position = 'fixed'
   el.style.left = '-9999px'
   try {
     document.body.appendChild(el)
+    // Real iOS Safari frequently ignores select() on this off-screen readonly
+    // textarea; focus() with scroll suppressed plus an explicit range selection
+    // is what reliably survives to execCommand('copy') on mobile WebKit.
+    el.focus({ preventScroll: true })
     el.select()
+    el.setSelectionRange(0, el.value.length)
     return exec('copy')
   } catch {
     return false

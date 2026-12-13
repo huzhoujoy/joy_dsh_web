@@ -1,0 +1,456 @@
+/**
+ * dsh-ui-tweaks —— 浏览器半：DSH Web 页面两处精修（joy 2026-12-14 需求）。
+ *
+ * 参照形态：dsh-autonomous-btn src/ui/client.js（零构建 classic script，window.__ModuleLoader__.load）。
+ *
+ * 功能 1 —— 隐藏主页右下角「密钥控制台」悬浮胶囊：
+ *   来源是独立插件 @goodandready/dsh-key-limits 的 floatChip（.kl-floatWrap，position:fixed）。
+ *   这里只注入一条 CSS display:none 精准隐藏该入口；不触碰其密钥配置读取、/config、设置页，
+ *   插件其余功能（额度监控等）完全保留。joy 也可随时用插件自带「悬浮胶囊」开关恢复。
+ *
+ * 功能 2 —— 账户菜单「登录 DS Bot」正下方注入「重启 DS Bot」：
+ *   锚点 div.bt-menu.bt-account-menu[role=menu] 内 button[role=menuitem]，
+ *   标签「登录 DS Bot」/「Sign in to DS Bot」；已登录则为「退出登录」/「Sign out」兜底。
+ *   点击 -> 关闭菜单 -> 二次确认浮层 -> POST /dsh-smart-restart/restart
+ *   {confirm:true, delayMs:800, reason}（dsh-smart-restart 既有接口：fail-closed 鉴权、
+ *   先回 200 再延迟 SIGTERM 自身、不手动拉起）-> 完全交由 keepalive 守护拉起 ->
+ *   前端「正在重启，等待守护拉起…」+ 计时 -> 轮询 GET /status ->
+ *   观察到「先宕机、后以无 scheduled 的新进程签名恢复」连续 2 次 -> 宽限 3s -> location.reload() ->
+ *   新页面加载见 sessionStorage 标记 -> 清除并 toast「已重启完成」。
+ *
+ * React 安全红线（与 dsh-autonomous-btn 同款纪律）：
+ *  - 菜单项幂等插入（data-uit-restart 标记），不 remove/不搬移任何原生产节点；
+ *  - 关闭账户菜单用与「回复代理」同款手法：向 body 派发 mousedown 触发原生 useDismiss；
+ *  - MutationObserver + rAF 去抖自愈（React 重渲染 / 菜单重开后自动重挂）；
+ *  - 全程 try/catch，绝不向宿主抛错；只增改自己的节点（data-uit-* / dsh-uit-* 标记）。
+ *
+ * 主题：沿用 ds-bot 的 --bt-* 变量（明暗双主题自动适配），暗色由 body[data-ds-dark-theme] 切换。
+ * @module ui/client
+ */
+window.__ModuleLoader__.load({
+  id: 'dsh-ui-tweaks',
+  factory: (require) => {
+    const module = { exports: {} }
+    const exports = module.exports
+    Object.defineProperty(exports, Symbol.toStringTag, { value: 'Module' })
+
+    const name = 'dsh-ui-tweaks'
+    const inject = []
+
+    const STYLE_ID = 'dsh-uit-style'
+    const OVERLAY_ID = 'dsh-uit-overlay'
+    const FLAG_KEY = 'dsh-uit-restart-pending'
+    const RESTART_URL = '/dsh-smart-restart/restart'
+    const CANCEL_URL = '/dsh-smart-restart/cancel'
+    const STATUS_URL = '/dsh-smart-restart/status'
+    const RESTART_DELAY_MS = 800
+    const POLL_FIRST_MS = 2500
+    const POLL_EVERY_MS = 2000
+    const POLL_OK_NEED = 2
+    const RECOVER_GRACE_MS = 3000
+    const FALLBACK_ANY_UP_MS = 20000
+    const POLL_MAX_MS = 180000
+    const SVG_NS = 'http://www.w3.org/2000/svg'
+
+    // 与 ds-bot lineIcon 同构（viewBox 20 / stroke 1.5 / round）的电源（重启）图标。
+    const ICON_POWER = ['M10 2.5v6.5', 'M5.2 5.2a6.8 6.8 0 1 0 9.6 0']
+
+    let active = true
+    let busy = false
+    let pollGen = 0
+    let currentLang = 'zh'
+    let elapsedTimer = 0
+    let rafPending = false
+
+    const STR = {
+      zh: {
+        item: '重启 DS Bot',
+        confirmTitle: '重启 DS Bot',
+        confirmLines: [
+          '即将优雅终止当前 DSH Web 服务（SIGTERM），并完全交由守护进程自动拉起。',
+          '· 进行中的对话响应可能中断',
+          '· 服务恢复后页面将自动刷新',
+          '确定要重启吗？',
+        ],
+        cancel: '取消',
+        go: '确认重启',
+        pendingTitle: '正在重启，等待守护拉起…',
+        pendingText: (s) => '已等待 ' + s + 's · 服务恢复后将自动刷新页面',
+        cancelBtn: '取消重启',
+        errTitle: '重启未执行',
+        errConnect: '无法连接重启接口：',
+        errClose: '关闭',
+        timeoutTitle: '重启等待超时',
+        timeoutLines: ['等待了 180 秒服务仍未恢复。', '请稍后手动刷新页面，或检查守护进程日志。'],
+        cancelOk: '已取消重启',
+        cancelFail: '取消未生效：重启指令已发出，继续等待守护拉起…',
+        done: 'DS Bot 已重启完成',
+        reason: '账户菜单「重启 DS Bot」(dsh-ui-tweaks)',
+      },
+      en: {
+        item: 'Restart DS Bot',
+        confirmTitle: 'Restart DS Bot',
+        confirmLines: [
+          'The DSH Web service will be gracefully terminated (SIGTERM) and respawned by the keepalive daemon.',
+          '· In-flight responses may be interrupted',
+          '· The page will refresh automatically once the service is back',
+          'Restart now?',
+        ],
+        cancel: 'Cancel',
+        go: 'Confirm restart',
+        pendingTitle: 'Restarting, waiting for the daemon…',
+        pendingText: (s) => 'Waiting ' + s + 's · the page refreshes automatically when back',
+        cancelBtn: 'Cancel restart',
+        errTitle: 'Restart not executed',
+        errConnect: 'Cannot reach the restart endpoint: ',
+        errClose: 'Close',
+        timeoutTitle: 'Restart wait timed out',
+        timeoutLines: ['The service did not come back after 180 seconds.', 'Refresh manually later, or check the daemon log.'],
+        cancelOk: 'Restart cancelled',
+        cancelFail: 'Cancel did not take effect; the restart was already issued, still waiting…',
+        done: 'DS Bot restarted successfully',
+        reason: 'Account menu "Restart DS Bot" (dsh-ui-tweaks)',
+      },
+    }
+
+    function S(lang) { return STR[lang] || STR.zh }
+
+    function el(tag, attrs, children) {
+      const node = document.createElement(tag)
+      if (attrs) {
+        for (const k of Object.keys(attrs)) {
+          if (k === 'text') node.textContent = attrs[k]
+          else node.setAttribute(k, attrs[k])
+        }
+      }
+      if (children) { for (const c of children) { if (c) node.appendChild(c) } }
+      return node
+    }
+
+    function makeSvg(paths, size) {
+      const svg = document.createElementNS(SVG_NS, 'svg')
+      const px = String(size || 16)
+      svg.setAttribute('width', px)
+      svg.setAttribute('height', px)
+      svg.setAttribute('viewBox', '0 0 20 20')
+      svg.setAttribute('fill', 'none')
+      svg.setAttribute('stroke', 'currentColor')
+      svg.setAttribute('stroke-width', '1.5')
+      svg.setAttribute('stroke-linecap', 'round')
+      svg.setAttribute('stroke-linejoin', 'round')
+      svg.setAttribute('aria-hidden', 'true')
+      for (const d of paths) {
+        const p = document.createElementNS(SVG_NS, 'path')
+        p.setAttribute('d', d)
+        svg.appendChild(p)
+      }
+      return svg
+    }
+
+    function sleep(ms) { return new Promise((r) => setTimeout(r, ms)) }
+
+    function toast(text, ms) {
+      try {
+        const t = el('div', { class: 'dsh-uit-toast', text: text, role: 'status' })
+        document.body.appendChild(t)
+        setTimeout(() => { try { t.remove() } catch (e) { /* ignore */ } }, ms || 4000)
+      } catch (e) { /* ignore */ }
+    }
+
+    function flagSet(lang) { try { sessionStorage.setItem(FLAG_KEY, JSON.stringify({ at: Date.now(), lang: lang })) } catch (e) { /* ignore */ } }
+    function flagRead() { try { const raw = sessionStorage.getItem(FLAG_KEY); return raw ? JSON.parse(raw) : null } catch (e) { return null } }
+    function flagClear() { try { sessionStorage.removeItem(FLAG_KEY) } catch (e) { /* ignore */ } }
+
+    function injectStyle() {
+      if (document.getElementById(STYLE_ID)) return
+      const rules = [
+        '.kl-floatWrap{display:none!important}',
+        '.dsh-uit-mask{position:fixed;inset:0;z-index:100000;background:rgba(0,0,0,.32);-webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px);display:flex;align-items:center;justify-content:center;animation:dsh-uit-fade .18s ease-out}',
+        'body[data-ds-dark-theme] .dsh-uit-mask{background:rgba(0,0,0,.5)}',
+        '.dsh-uit-box{width:min(380px,calc(100vw - 48px));background:var(--bt-main,#fff);color:var(--bt-ink,#18181b);border:.5px solid var(--bt-glass-rim,rgba(0,0,0,.08));border-radius:16px;box-shadow:var(--bt-dialog-shadow,0 12px 40px rgba(0,0,0,.22));padding:20px;animation:dsh-uit-rise .18s ease-out}',
+        '.dsh-uit-title{font-size:15px;font-weight:600;margin-bottom:8px}',
+        '.dsh-uit-text{font-size:13px;line-height:1.7;color:var(--bt-ink-2,#52525b)}',
+        '.dsh-uit-text>div+div{margin-top:6px}',
+        '.dsh-uit-row{display:flex;justify-content:flex-end;gap:8px;margin-top:18px}',
+        '.dsh-uit-btn{border-radius:8px;padding:6px 14px;font-size:13px;line-height:18px;cursor:pointer;border:.5px solid var(--bt-line-2,rgba(0,0,0,.14));background:var(--bt-card,transparent);color:var(--bt-ink-2,#52525b);font-family:inherit}',
+        '.dsh-uit-btn:hover{background:var(--bt-hover,rgba(0,0,0,.05))}',
+        '.dsh-uit-go{background:var(--bt-danger,#e5484d);border-color:transparent;color:#fff}',
+        '.dsh-uit-go:hover{background:var(--bt-danger,#e5484d);filter:brightness(1.1)}',
+        '.dsh-uit-spinrow{display:flex;align-items:center;gap:10px;margin-bottom:10px}',
+        '.dsh-uit-spin{flex:none;width:20px;height:20px;border-radius:50%;border:2.5px solid var(--bt-hover,rgba(0,0,0,.1));border-top-color:var(--bt-accent,#2563eb);animation:dsh-uit-rot .8s linear infinite}',
+        '@keyframes dsh-uit-rot{to{transform:rotate(360deg)}}',
+        '@keyframes dsh-uit-fade{from{opacity:0}}',
+        '@keyframes dsh-uit-rise{from{opacity:0;translate:0 10px;scale:.97}}',
+        '.dsh-uit-toast{position:fixed;left:50%;bottom:32px;transform:translateX(-50%);z-index:100001;background:var(--bt-card,#fff);color:var(--bt-ink,#18181b);border:.5px solid var(--bt-line-2,rgba(0,0,0,.12));border-radius:10px;box-shadow:0 6px 24px rgba(0,0,0,.16);padding:8px 16px;font-size:13px;line-height:18px;animation:dsh-uit-fade .2s ease-out}',
+      ]
+      const style = el('style', { id: STYLE_ID })
+      style.textContent = rules.join('')
+      document.head.appendChild(style)
+    }
+
+    function baseMask() {
+      return el('div', { class: 'dsh-uit-mask', id: OVERLAY_ID, role: 'dialog', 'aria-modal': 'true' })
+    }
+
+    function closeOverlay() {
+      try { const n = document.getElementById(OVERLAY_ID); if (n) n.remove() } catch (e) { /* ignore */ }
+      if (elapsedTimer) { try { clearInterval(elapsedTimer) } catch (e) { /* ignore */ } elapsedTimer = 0 }
+    }
+
+    function showError(titleText, lines, closeLabel) {
+      closeOverlay()
+      const mask = baseMask()
+      const box = el('div', { class: 'dsh-uit-box' })
+      box.appendChild(el('div', { class: 'dsh-uit-title', text: titleText }))
+      box.appendChild(el('div', { class: 'dsh-uit-text' }, lines.map((t) => el('div', { text: t }))))
+      const row = el('div', { class: 'dsh-uit-row' })
+      const ok = el('button', { type: 'button', class: 'dsh-uit-btn', text: closeLabel })
+      ok.addEventListener('click', () => { closeOverlay() })
+      row.appendChild(ok)
+      box.appendChild(row)
+      mask.appendChild(box)
+      document.body.appendChild(mask)
+    }
+
+    function showConfirm(lang) {
+      if (!active || busy) return
+      if (document.getElementById(OVERLAY_ID)) return
+      const str = S(lang)
+      const mask = baseMask()
+      const box = el('div', { class: 'dsh-uit-box' })
+      box.appendChild(el('div', { class: 'dsh-uit-title', text: str.confirmTitle }))
+      box.appendChild(el('div', { class: 'dsh-uit-text' }, str.confirmLines.map((t) => el('div', { text: t }))))
+      const row = el('div', { class: 'dsh-uit-row' })
+      const cancel = el('button', { type: 'button', class: 'dsh-uit-btn', text: str.cancel })
+      cancel.addEventListener('click', () => { closeOverlay() })
+      const go = el('button', { type: 'button', class: 'dsh-uit-btn dsh-uit-go', text: str.go })
+      go.addEventListener('click', () => { closeOverlay(); void startRestart(lang) })
+      row.appendChild(cancel)
+      row.appendChild(go)
+      box.appendChild(row)
+      mask.appendChild(box)
+      document.body.appendChild(mask)
+      try { cancel.focus() } catch (e) { /* ignore */ }
+    }
+
+    function showPending(lang) {
+      if (document.getElementById(OVERLAY_ID)) return
+      const str = S(lang)
+      const mask = baseMask()
+      const box = el('div', { class: 'dsh-uit-box' })
+      const spinrow = el('div', { class: 'dsh-uit-spinrow' })
+      spinrow.appendChild(el('div', { class: 'dsh-uit-spin' }))
+      spinrow.appendChild(el('div', { class: 'dsh-uit-title', text: str.pendingTitle, style: 'margin-bottom:0' }))
+      box.appendChild(spinrow)
+      const textNode = el('div', { class: 'dsh-uit-text', text: str.pendingText(0) })
+      textNode.setAttribute('data-uit-elapsed', '1')
+      box.appendChild(textNode)
+      const row = el('div', { class: 'dsh-uit-row' })
+      const cancel = el('button', { type: 'button', class: 'dsh-uit-btn', text: str.cancelBtn })
+      cancel.addEventListener('click', () => { void cancelRestart() })
+      row.appendChild(cancel)
+      box.appendChild(row)
+      mask.appendChild(box)
+      document.body.appendChild(mask)
+      const t0 = Date.now()
+      if (elapsedTimer) { try { clearInterval(elapsedTimer) } catch (e) { /* ignore */ } }
+      elapsedTimer = setInterval(() => {
+        try {
+          const n = document.querySelector('[data-uit-elapsed]')
+          if (n) n.textContent = str.pendingText(Math.floor((Date.now() - t0) / 1000))
+        } catch (e) { /* ignore */ }
+      }, 1000)
+    }
+
+    function dismissOpenMenus() {
+      try {
+        document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, view: window }))
+      } catch (e) { /* ignore */ }
+    }
+
+    function makeRestartItem(lang) {
+      const str = S(lang)
+      const btn = el('button', { type: 'button', role: 'menuitem', 'data-uit-restart': '1' })
+      btn.appendChild(makeSvg(ICON_POWER, 16))
+      btn.appendChild(el('span', { class: 'bt-menu-label', text: str.item }))
+      btn.addEventListener('click', (e) => {
+        try { e.preventDefault(); e.stopPropagation() } catch (e2) { /* ignore */ }
+        dismissOpenMenus()
+        showConfirm(lang)
+      })
+      return btn
+    }
+
+    function flatLabel(b) {
+      try {
+        const s = b.querySelector('.bt-menu-label')
+        const raw = s ? s.textContent : ''
+        return { flat: raw.replace(/ +/g, ''), raw: raw }
+      } catch (e) { return { flat: '', raw: '' } }
+    }
+
+    function scanMenus() {
+      const menus = document.querySelectorAll('.bt-menu.bt-account-menu')
+      for (const menu of menus) {
+        try {
+          if (menu.querySelector('[data-uit-restart]')) continue
+          const items = menu.querySelectorAll('button[role=menuitem]')
+          if (!items.length) continue
+          let anchor = null
+          let lang = 'zh'
+          for (const b of items) {
+            const lab = flatLabel(b)
+            if (lab.flat === '登录DSBot' || lab.flat === 'SignintoDSBot') { anchor = b; lang = lab.raw.indexOf('登录') >= 0 ? 'zh' : 'en'; break }
+          }
+          if (!anchor) {
+            for (const b of items) {
+              const lab = flatLabel(b)
+              if (lab.flat === '退出登录' || lab.flat === 'Signout') { anchor = b; lang = lab.raw.indexOf('退出') >= 0 ? 'zh' : 'en'; break }
+            }
+          }
+          if (!anchor || !anchor.parentNode) continue
+          anchor.parentNode.insertBefore(makeRestartItem(lang), anchor.nextSibling)
+        } catch (e) { /* 单个菜单失败不影响其余 */ }
+      }
+    }
+
+    function scheduleScan() {
+      if (rafPending) return
+      rafPending = true
+      const fire = () => {
+        rafPending = false
+        if (!active) return
+        try { scanMenus() } catch (e) { /* ignore */ }
+      }
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(fire)
+      else setTimeout(fire, 16)
+    }
+
+    async function cancelRestart() {
+      const str = S(currentLang)
+      try {
+        const res = await fetch(CANCEL_URL, { method: 'POST', credentials: 'same-origin' })
+        let json = null
+        try { json = await res.json() } catch (e) { json = null }
+        if (res.ok && json && json.ok === true && json.cancelled === true) {
+          pollGen += 1
+          closeOverlay()
+          flagClear()
+          busy = false
+          toast(str.cancelOk)
+        } else {
+          toast(str.cancelFail)
+        }
+      } catch (e) { toast(str.cancelFail) }
+    }
+
+    async function startRestart(lang) {
+      if (busy) return
+      busy = true
+      currentLang = lang
+      const gen = ++pollGen
+      flagSet(lang)
+      showPending(lang)
+      try {
+        const res = await fetch(RESTART_URL, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ confirm: true, delayMs: RESTART_DELAY_MS, reason: S(lang).reason }),
+        })
+        let json = null
+        try { json = await res.json() } catch (e) { json = null }
+        if (res.ok && json && json.ok === true) {
+          void pollUntilBack(gen)
+        } else {
+          busy = false
+          flagClear()
+          const detail = (json && (json.error || json.message)) || ('HTTP ' + res.status)
+          showError(S(lang).errTitle, [detail], S(lang).errClose)
+        }
+      } catch (err) {
+        busy = false
+        flagClear()
+        const msg = (err && err.message) || String(err)
+        showError(S(lang).errTitle, [S(lang).errConnect + msg], S(lang).errClose)
+      }
+    }
+
+    async function recover() {
+      await sleep(RECOVER_GRACE_MS)
+      if (!active) return
+      try { location.reload() } catch (e) { /* ignore */ }
+    }
+
+    async function pollUntilBack(gen) {
+      const t0 = Date.now()
+      let okStreak = 0
+      let wentDown = false
+      let anyUpAt = 0
+      while (active && gen === pollGen && (Date.now() - t0) < POLL_MAX_MS) {
+        await sleep((okStreak === 0 && !wentDown) ? POLL_FIRST_MS : POLL_EVERY_MS)
+        if (!active || gen !== pollGen) return
+        let resolved = false
+        let strictUp = false
+        try {
+          const res = await fetch(STATUS_URL, { method: 'GET', credentials: 'same-origin', cache: 'no-store' })
+          resolved = true
+          let json = null
+          try { json = await res.json() } catch (e) { json = null }
+          strictUp = Boolean(json && json.ok === true && json.status && json.status.scheduled == null)
+        } catch (e) { resolved = false }
+        if (resolved) {
+          if (!wentDown) {
+            // 尚未观察到宕机：此刻的响应多半是旧进程，不计入恢复。
+            okStreak = 0
+          } else {
+            if (!anyUpAt) anyUpAt = Date.now()
+            okStreak = strictUp ? okStreak + 1 : 0
+            const fallback = (Date.now() - anyUpAt) > FALLBACK_ANY_UP_MS
+            if (okStreak >= POLL_OK_NEED || fallback) { await recover(); return }
+          }
+        } else {
+          wentDown = true
+          okStreak = 0
+          anyUpAt = 0
+        }
+      }
+      if (active && gen === pollGen) {
+        busy = false
+        showError(S(currentLang).timeoutTitle, S(currentLang).timeoutLines, S(currentLang).errClose)
+      }
+    }
+
+    function apply(ctx) {
+      try { injectStyle() } catch (e) { /* ignore */ }
+      // 上一页留下的待重启标记：页面能加载 = 服务已恢复 -> 提示完成。
+      try {
+        const pending = flagRead()
+        if (pending) {
+          flagClear()
+          toast(S(pending.lang).done, 5000)
+        }
+      } catch (e) { /* ignore */ }
+      const observer = new MutationObserver(scheduleScan)
+      observer.observe(document.documentElement, { childList: true, subtree: true })
+      try { scanMenus() } catch (e) { /* ignore */ }
+      try {
+        if (ctx && typeof ctx.effect === 'function') {
+          ctx.effect(() => () => {
+            active = false
+            pollGen += 1
+            try { observer.disconnect() } catch (e) { /* ignore */ }
+            try { const n = document.getElementById(STYLE_ID); if (n) n.remove() } catch (e) { /* ignore */ }
+            closeOverlay()
+            try { document.querySelectorAll('[data-uit-restart]').forEach((n) => n.remove()) } catch (e) { /* ignore */ }
+          }, 'dsh-ui-tweaks: ui tweaks')
+        }
+      } catch (e) { /* 旧宿主无 ctx.effect：observer 存活到卸载 */ }
+    }
+
+    exports.apply = apply
+    exports.inject = inject
+    exports.name = name
+    return module.exports
+  },
+})
