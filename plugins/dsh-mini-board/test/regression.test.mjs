@@ -186,6 +186,8 @@ test('safeUrl：协议白名单', () => {
   assert.equal(safeUrl('JaVaScRiPt:alert(1)'), '');
   assert.equal(safeUrl('data:text/html;base64,PHN2Zz4='), '');
   assert.equal(safeUrl('//evil.com'), '');
+  assert.equal(safeUrl('/' + String.fromCharCode(92) + 'evil.com'), '');
+  assert.equal(safeUrl('/' + String.fromCharCode(9) + '/evil.com'), '');
   assert.equal(safeUrl(''), '');
   assert.equal(safeUrl('   '), '');
   assert.equal(safeUrl(null), '');
@@ -202,6 +204,8 @@ test('renderBoardHtml：dshHomeUrl 恶意/空值安全落回 href="/"', () => {
   }
   const ok = renderBoardHtml({ dshHomeUrl: 'https://example.com/home' });
   assert.match(ok, /id="backLink" href="https:\/\/example\.com\/home"/);
+  const escaped = renderBoardHtml({ dshHomeUrl: 'https://example.com/" onerror="bad' });
+  assert.ok(escaped.includes('href="https://example.com/&quot; onerror=&quot;bad"'));
 });
 
 test('看板内联脚本：含 safeUrl 守卫与建群状态文案', () => {
@@ -259,6 +263,7 @@ test('渲染后内联 <script> 语法锁：vm.Script 零抛错 + 内联 safeUrl 
   assert.equal(safeUrlInline('file:///etc/passwd'), '');
   assert.equal(safeUrlInline('javascript:alert(1)'), '');
   assert.equal(safeUrlInline('//evil.com'), '');
+  assert.equal(safeUrlInline('/' + String.fromCharCode(9) + '/evil.com'), '');
   assert.equal(safeUrlInline('data:text/html,x'), '');
   assert.equal(safeUrlInline('https://example.com'), 'https://example.com');
   assert.equal(safeUrlInline('HTTP://EXAMPLE.COM/x'), 'HTTP://EXAMPLE.COM/x');
@@ -325,4 +330,396 @@ test('Cordis 严格 Proxy：ctx.dsh 裸读即抛，三路径端到端零 400 零
 
   // 核心硬指标：全程零裸读 ctx.dsh（P0 修复的回归锁）
   assert.equal(strictReads, 0, '严格 Proxy ctx 上绝不允许裸读 ctx.dsh');
+});
+
+test('PATCH 在发布前校验状态和群 ID，失败不改内存或磁盘', async () => {
+  const dataFile = tmpDataFile();
+  const api = apply(makeCtx(), { dataFile });
+  const task = api.store.create({ title: '校验原子回写' });
+  const patch = async (body) => {
+    const res = mockRes();
+    await api.handlePluginRequest(mockReq('PATCH', '/api/tasks/' + task.id, body), res);
+    return res;
+  };
+  const before = fs.readFileSync(dataFile, 'utf8');
+  for (const bad of [
+    [],
+    { title: '不应生效', status: 'pending' },
+    { title: '不应生效', groupId: 'room-a', group: { id: 'room-b' } },
+    { groupId: 'room-a', group: null },
+    { groupId: 42 },
+  ]) {
+    assert.equal((await patch(bad)).statusCode, 400);
+    assert.equal(fs.readFileSync(dataFile, 'utf8'), before);
+    assert.equal(api.store.get(task.id).title, task.title);
+  }
+  const accepted = await patch({
+    groupId: 'room-a',
+    group: {
+      id: 'room-a', name: '真实群', url: '/' + String.fromCharCode(92) + 'evil.com',
+      status: 'created_unsent', requestId: 'req-1', goalSent: false, ignoreMe: 'unexpected',
+    },
+  });
+  assert.equal(accepted.statusCode, 200);
+  const saved = JSON.parse(accepted.body).task;
+  assert.equal(saved.status, 'todo');
+  assert.equal(saved.groupId, 'room-a');
+  assert.equal(saved.group.url, '');
+  assert.equal(Object.hasOwn(saved.group, 'ignoreMe'), false);
+  assert.equal((await patch({ groupId: null })).statusCode, 400);
+  assert.equal((await patch({ group: { id: 'room-b' }, groupId: 'room-b' })).statusCode, 400);
+  assert.equal(api.store.get(task.id).group.id, 'room-a');
+  const acceptedDisk = fs.readFileSync(dataFile, 'utf8');
+  api.store._saveAtomic = () => { throw new Error('模拟磁盘错误'); };
+  assert.equal((await patch({ title: '磁盘失败' })).statusCode, 400);
+  assert.equal(api.store.get(task.id).title, task.title);
+  assert.equal(fs.readFileSync(dataFile, 'utf8'), acceptedDisk);
+});
+
+const ROOM_KEY = 'dsh_mini_board_open_room';
+
+function memoryStorage() {
+  const values = new Map();
+  return {
+    getItem: (key) => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, String(value)),
+    removeItem: (key) => values.delete(key),
+  };
+}
+
+function jsonResponse(status, data) {
+  return { status, ok: status >= 200 && status < 300, json: async () => data };
+}
+
+async function runBoard({ legacy = false, send = () => jsonResponse(200, { ok: true, value: true }), failSaveRoom = false } = {}) {
+  const api = apply(makeCtx(), { dataFile: tmpDataFile() });
+  let task = api.store.create({
+    title: '核对估值',
+    description: '用真实接口复核最新一批数据。',
+    roles: { owner: ['主管'], rd: ['开发'], qa: ['测试'] },
+  });
+  if (legacy) {
+    task = api.store.update(task.id, { group: { id: 'grp_fake', name: '旧规格', status: 'ready_spec' } });
+  }
+  const elements = new Map();
+  const document = {
+    getElementById(id) {
+      if (!elements.has(id)) elements.set(id, {
+        value: '', addEventListener() {}, classList: { add() {}, remove() {} },
+      });
+      return elements.get(id);
+    },
+    querySelectorAll(selector) {
+      const role = /^#menu-(\w+) /.exec(selector)?.[1];
+      return (task.roles[role] || []).map((value) => ({ value }));
+    },
+  };
+  const alerts = [];
+  const requests = [];
+  const window = {
+    document,
+    sessionStorage: memoryStorage(),
+    location: { href: '/plugins/dsh-mini-board' },
+    alert: (msg) => alerts.push(msg),
+    setInterval() {},
+  };
+  window.window = window.self = window.top = window;
+  const bots = ['主管', '开发', '测试'].map((name, i) => ({ id: 'bot-' + i, name }));
+  const fetch = async (url, options = {}) => {
+    const body = options.body ? JSON.parse(options.body) : undefined;
+    if (url === '/api/bot') {
+      assert.equal(options.credentials, 'same-origin');
+      requests.push(body);
+      if (body.endpoint === 'state') return jsonResponse(200, { ok: true, value: { bots } });
+      if (body.endpoint === 'create-room') {
+        return jsonResponse(200, { ok: true, value: { id: 'room-live', name: '真实任务群' } });
+      }
+      if (body.endpoint === 'send') return send(body.payload);
+      throw new Error('意外的模拟端点：' + body.endpoint);
+    }
+    if (failSaveRoom && body?.group?.status === 'created_unsent') {
+      failSaveRoom = false;
+      return jsonResponse(500, { error: '模拟写盘失败' });
+    }
+    const res = mockRes();
+    await api.handlePluginRequest(mockReq(options.method || 'GET', url, body), res);
+    return jsonResponse(res.statusCode, JSON.parse(res.body));
+  };
+  const script = renderBoardHtml().match(/<script>([\s\S]*?)<\/script>/)[1];
+  window.fetch = fetch;
+  new vm.Script(script).runInNewContext(window);
+  await new Promise(setImmediate);
+  window.openDetail(task.id);
+  return { window, alerts, requests, getTask: () => api.store.get(task.id) };
+}
+
+test('B1 用真实 ID 建群，首条消息确认前只保存群，确认后推进并登记跳群', async () => {
+  let finishSend;
+  let received;
+  const sending = new Promise((resolve) => { received = resolve; });
+  const board = await runBoard({
+    send: () => new Promise((resolve) => { finishSend = resolve; received(); }),
+  });
+  const click = board.window.createGroupFromDetail();
+  await sending;
+  await board.window.createGroupFromDetail();
+  assert.deepEqual(board.requests.map((r) => r.endpoint), ['state', 'create-room', 'send']);
+  assert.deepEqual(board.requests[1].payload.members, ['bot-0', 'bot-1', 'bot-2']);
+  assert.equal(board.requests[1].payload.admin, 'bot-0');
+  assert.equal(Object.hasOwn(board.requests[1].payload, 'greet'), false);
+  const payload = board.requests[2].payload;
+  assert.equal(payload.sessionId, 'room-live');
+  assert.match(payload.text, /^新建任务：核对估值\n\n目标：/);
+  assert.deepEqual(payload.text.match(/@[^\s]+/g), ['@主管']);
+  const pending = board.getTask();
+  assert.equal(pending.status, 'todo');
+  assert.equal(pending.group.status, 'created_unsent');
+  assert.equal(pending.group.requestId, payload.requestId);
+  finishSend(jsonResponse(200, { ok: true, value: true }));
+  await click;
+  assert.equal(board.getTask().status, 'doing');
+  assert.equal(board.getTask().group.goalSent, true);
+  assert.equal(board.getTask().groupId, 'room-live');
+  assert.equal(board.window.location.href, '/');
+  assert.equal(JSON.parse(board.window.sessionStorage.getItem(ROOM_KEY)).roomId, 'room-live');
+});
+
+test('B1 发信失败保持待办，同一群及请求 ID 重试，旧规格不参与复用', async () => {
+  let attempt = 0;
+  const board = await runBoard({ legacy: true, send: () => ++attempt === 1
+    ? jsonResponse(200, { ok: false, error: { code: 'bot/unavailable', message: '写入尚未确认' } })
+    : jsonResponse(200, { ok: true, value: true }) });
+  await board.window.createGroupFromDetail();
+  assert.equal(board.getTask().status, 'todo');
+  assert.equal(board.getTask().group.status, 'created_unsent');
+  assert.equal(board.getTask().groupId, 'room-live');
+  assert.match(board.alerts[0], /room-live 已保存，可点击重试.*bot\/unavailable/);
+  assert.equal(board.window.location.href, '/plugins/dsh-mini-board');
+  await board.window.createGroupFromDetail();
+  assert.deepEqual(board.requests.map((r) => r.endpoint), ['state', 'create-room', 'send', 'send']);
+  assert.deepEqual(board.requests[2].payload, board.requests[3].payload);
+  assert.equal(board.getTask().status, 'doing');
+});
+
+test('群 ID 落盘失败时不发送，原标签页重试不会重复建群', async () => {
+  const board = await runBoard({ failSaveRoom: true });
+  await board.window.createGroupFromDetail();
+  assert.deepEqual(board.requests.map((r) => r.endpoint), ['state', 'create-room']);
+  assert.equal(board.getTask().groupId, null);
+  assert.match(board.alerts[0], /room-live.*模拟写盘失败/);
+  await board.window.createGroupFromDetail();
+  assert.deepEqual(board.requests.map((r) => r.endpoint), ['state', 'create-room', 'send']);
+  assert.equal(board.getTask().status, 'doing');
+});
+
+function runRail({ target, provideNavigation = false, confirm = () => true, fetch = () => {} } = {}) {
+  const makeElement = () => ({
+    isConnected: true,
+    attributes: new Map(),
+    listeners: {},
+    setAttribute(name, value) { this.attributes.set(name, value); },
+    addEventListener(type, listener) { this.listeners[type] = listener; },
+    appendChild() {},
+    remove() {
+      const siblings = this.parentElement.children;
+      siblings.splice(siblings.indexOf(this), 1);
+      this.isConnected = false;
+    },
+  });
+  const parent = {
+    children: [],
+    insertBefore(node, before) {
+      const index = before ? this.children.indexOf(before) : this.children.length;
+      this.children.splice(index, 0, node);
+      node.parentElement = this;
+      Object.defineProperty(node, 'nextSibling', {
+        get: () => this.children[this.children.indexOf(node) + 1] || null,
+      });
+    },
+  };
+  const update = makeElement();
+  update.className = 'bt-update';
+  parent.insertBefore(update, null);
+  const document = {
+    documentElement: {},
+    createElement: makeElement,
+    querySelector(selector) {
+      if (selector === '.bt-update') return update;
+      const mark = /^\[([^=]+)="1"\]$/.exec(selector)?.[1];
+      return parent.children.find((node) => node.attributes.get(mark) === '1') || null;
+    },
+  };
+  const storage = memoryStorage();
+  if (target) storage.setItem(ROOM_KEY, JSON.stringify(target));
+  const alerts = [];
+  const timers = new Map();
+  const cleanup = [];
+  const subscribers = new Set();
+  const openedRooms = [];
+  let snapshot = { byId: {} };
+  let driver;
+  let observe;
+  let timerId = 0;
+  const window = {
+    __ModuleLoader__: { load(module) { driver = module.factory(); } },
+    location: { href: '/' },
+    sessionStorage: storage,
+    localStorage: memoryStorage(),
+    alert: (message) => alerts.push(message),
+    confirm,
+  };
+  const ctx = {
+    effect(fn) { const disposer = fn(); if (disposer) cleanup.push(disposer); },
+    inject(deps, fn) {
+      assert.deepEqual(Array.from(deps), ['uiWorkspace', 'sessions']);
+      if (!provideNavigation) return;
+      fn({
+        effect: ctx.effect,
+        sessions: { list: {
+          getSnapshot: () => snapshot,
+          subscribe: (callback) => {
+            subscribers.add(callback);
+            return () => subscribers.delete(callback);
+          },
+        } },
+        uiWorkspace: { openSession: (id) => openedRooms.push(id) },
+      });
+    },
+  };
+  const src = fs.readFileSync(path.join(ROOT, 'src', 'ui', 'client.js'), 'utf8');
+  new vm.Script(src).runInNewContext({
+    window, document, fetch, TypeError, requestAnimationFrame: (callback) => callback(),
+    MutationObserver: class {
+      constructor(callback) { observe = callback; }
+      observe() {}
+      disconnect() {}
+    },
+    setTimeout: (callback) => { timers.set(++timerId, callback); return timerId; },
+    clearTimeout: (id) => timers.delete(id),
+  });
+  driver.apply(ctx);
+  return {
+    update, parent, window, alerts, openedRooms, storage,
+    injectAgain: () => observe(),
+    expire: () => [...timers.values()].forEach((callback) => callback()),
+    setSessions(byId) { snapshot = { byId }; [...subscribers].forEach((callback) => callback()); },
+    dispose: () => cleanup.forEach((dispose) => dispose()),
+    restart: () => document.querySelector('[data-dsh-smart-restart-entry="1"]'),
+  };
+}
+
+test('重启与待办幂等共存，取消二次确认零请求', async () => {
+  let calls = 0;
+  const rail = runRail({ confirm: () => false, fetch: () => { calls++; } });
+  rail.injectAgain();
+  rail.injectAgain();
+  assert.equal(rail.parent.children.length, 3);
+  assert.equal(rail.parent.children[0], rail.update);
+  assert.equal(rail.parent.children[1].attributes.get('data-dsh-mb-entry'), '1');
+  assert.equal(rail.parent.children[2], rail.restart());
+  assert.match(rail.restart().className, /bt-round/);
+  await rail.restart().listeners.click();
+  assert.equal(calls, 0);
+  rail.dispose();
+  rail.injectAgain();
+  assert.equal(rail.parent.children.length, 1);
+  assert.equal(rail.parent.children[0], rail.update);
+});
+
+test('重启守卫读取嵌套状态，未就绪、非 kill、计划中和限频时禁止 POST', async () => {
+  const good = { enabled: true, mode: 'kill', scheduled: null, restartsInWindow: { allowed: true } };
+  for (const status of [
+    { ...good, enabled: false },
+    { ...good, mode: 'systemctl' },
+    { ...good, scheduled: { at: 100 } },
+    { ...good, restartsInWindow: { allowed: false } },
+  ]) {
+    const visited = [];
+    const rail = runRail({ fetch: async (url) => {
+      visited.push(url);
+      return jsonResponse(200, { ok: true, status });
+    } });
+    await rail.restart().listeners.click();
+    assert.deepEqual(visited, ['/dsh-smart-restart/status']);
+    assert.match(rail.alerts[0], /未确认/);
+  }
+});
+
+test('安全重启确认后仅模拟提交一次，同源鉴权且按服务端计划展示', async () => {
+  const visits = [];
+  let complete;
+  let started;
+  const posted = new Promise((resolve) => { started = resolve; });
+  const rail = runRail({ fetch: async (url, options) => {
+    visits.push({ url, options });
+    if (url.endsWith('/status')) {
+      return jsonResponse(200, { ok: true, status: {
+        enabled: true, mode: 'kill', scheduled: null, restartsInWindow: { allowed: true },
+      } });
+    }
+    return new Promise((resolve) => { complete = resolve; started(); });
+  } });
+  const click = rail.restart().listeners.click();
+  await posted;
+  await rail.restart().listeners.click();
+  assert.equal(visits.length, 2);
+  assert.equal(visits[1].url, '/dsh-smart-restart/restart');
+  assert.equal(visits[1].options.credentials, 'same-origin');
+  assert.equal(visits[1].options.method, 'POST');
+  assert.deepEqual(JSON.parse(visits[1].options.body), {
+    dryRun: false, delayMs: 5000, reason: 'DSH 侧栏手动重启',
+  });
+  complete(jsonResponse(200, { ok: true, scheduled: true, delayMs: 5000 }));
+  await click;
+  assert.match(rail.alerts[0], /已安排安全重启，约 5 秒后执行/);
+  await rail.restart().listeners.click();
+  assert.equal(visits.length, 2);
+  assert.match(rail.alerts[1], /5 分钟/);
+});
+
+test('跳群接力目标就绪后只打开一次，服务缺失或过期保留两个按钮', () => {
+  const target = { roomId: 'room-live', sessionId: 'room-live', expiresAt: Date.now() + 30000 };
+  const rail = runRail({ target, provideNavigation: true });
+  assert.deepEqual(rail.openedRooms, []);
+  rail.setSessions({ 'another-room': {} });
+  assert.deepEqual(rail.openedRooms, []);
+  rail.setSessions({ 'room-live': {} });
+  rail.setSessions({ 'room-live': {} });
+  assert.deepEqual(rail.openedRooms, ['room-live']);
+  assert.equal(rail.storage.getItem(ROOM_KEY), null);
+  rail.dispose();
+  const missing = runRail({ target });
+  assert.ok(missing.restart());
+  missing.expire();
+  assert.equal(missing.storage.getItem(ROOM_KEY), null);
+  assert.deepEqual(missing.openedRooms, []);
+  const expired = runRail({ target: { ...target, expiresAt: Date.now() - 1 }, provideNavigation: true });
+  assert.equal(expired.storage.getItem(ROOM_KEY), null);
+  assert.ok(expired.restart());
+});
+
+test('重启显示宿主拒绝信息，连接中断后禁止立即重复提交', async () => {
+  const good = { enabled: true, mode: 'kill', scheduled: null, restartsInWindow: { allowed: true } };
+  for (const [respond, expected] of [
+    [() => jsonResponse(401, null), /登录已失效/],
+    [() => jsonResponse(403, null), /没有重启权限/],
+    [() => jsonResponse(400, { ok: false, error: '重启前检查失败：端口归属异常' }), /端口归属异常/],
+  ]) {
+    const rail = runRail({ fetch: async (url) => url.endsWith('/status')
+      ? jsonResponse(200, { ok: true, status: good })
+      : respond() });
+    await rail.restart().listeners.click();
+    assert.match(rail.alerts[0], expected);
+  }
+  let posts = 0;
+  const disconnected = runRail({ fetch: async (url) => {
+    if (url.endsWith('/status')) return jsonResponse(200, { ok: true, status: good });
+    posts++;
+    throw new TypeError('模拟断线');
+  } });
+  await disconnected.restart().listeners.click();
+  await disconnected.restart().listeners.click();
+  assert.equal(posts, 1);
+  assert.match(disconnected.alerts[0], /状态未知/);
+  assert.match(disconnected.alerts[1], /5 分钟/);
 });

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { safeUrl } from './ui.mjs';
 
 export const VALID_STATUSES = ['todo', 'doing', 'done'];
 
@@ -38,6 +39,38 @@ export function collectUniqueMembers(task) {
   return normalizeBotList(all);
 }
 
+const GROUP_TEXT_FIELDS = ['id', 'name', 'goal', 'status', 'note', 'requestId', 'createdAt', 'sentAt'];
+
+function normalizeGroupId(value) {
+  if (value === null) return null;
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new Error('群 ID 必须是非空字符串或 null');
+  }
+  return value.trim();
+}
+
+function normalizeGroup(input) {
+  if (input === null) return null;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new Error('群信息必须是 JSON 对象或 null');
+  }
+  const group = {};
+  for (const key of GROUP_TEXT_FIELDS) {
+    if (!Object.hasOwn(input, key)) continue;
+    if (typeof input[key] !== 'string') throw new Error('群字段 ' + key + ' 必须是字符串');
+    group[key] = key === 'id' ? normalizeGroupId(input[key]) : input[key];
+  }
+  if (!group.id) throw new Error('群信息缺少群 ID');
+  if (Object.hasOwn(input, 'url')) group.url = safeUrl(input.url);
+  if (Object.hasOwn(input, 'members')) group.members = normalizeBotList(input.members);
+  if (Object.hasOwn(input, 'roles')) group.roles = normalizeRoles(input.roles ?? {});
+  if (Object.hasOwn(input, 'goalSent')) {
+    if (typeof input.goalSent !== 'boolean') throw new Error('首条消息确认状态必须是布尔值');
+    group.goalSent = input.goalSent;
+  }
+  return group;
+}
+
 export class TaskStore {
   constructor(filePath) {
     this.filePath = filePath;
@@ -63,6 +96,7 @@ export class TaskStore {
             ...t,
             roles: normalizeRoles(t.roles || {}),
             group: t.group || null,
+            groupId: t.group?.id ?? t.groupId ?? null,
           }))
         : [];
     } catch {
@@ -108,6 +142,7 @@ export class TaskStore {
       assignee: cleanAssignee,
       roles: cleanRoles,
       group: null,
+      groupId: null,
       source: String(source || 'ui').trim(),
       result: '',
       dispatchStatus: 'idle',
@@ -120,8 +155,13 @@ export class TaskStore {
   }
 
   update(id, patch = {}) {
-    const task = this.get(id);
-    if (!task) return null;
+    const index = this.tasks.findIndex((task) => task.id === id);
+    if (index < 0) return null;
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+      throw new Error('任务更新内容必须是 JSON 对象');
+    }
+    const current = this.tasks[index];
+    const task = { ...current };
 
     if (patch.title !== undefined) {
       const nextTitle = String(patch.title).trim();
@@ -132,7 +172,7 @@ export class TaskStore {
     }
     if (patch.status !== undefined) {
       if (!VALID_STATUSES.includes(patch.status)) {
-        throw new Error(`invalid status: ${patch.status}`);
+        throw new Error('无效的任务状态：' + String(patch.status));
       }
       task.status = patch.status;
     }
@@ -145,8 +185,20 @@ export class TaskStore {
         task.assignee = task.roles.owner[0] || task.roles.rd[0] || '';
       }
     }
-    if (patch.group !== undefined) {
-      task.group = patch.group;
+    const hasGroup = Object.hasOwn(patch, 'group');
+    const hasGroupId = Object.hasOwn(patch, 'groupId');
+    if (hasGroup) task.group = normalizeGroup(patch.group);
+    if (hasGroupId) {
+      task.groupId = normalizeGroupId(patch.groupId);
+      if ((hasGroup || task.group) && task.groupId !== (task.group?.id ?? null)) {
+        throw new Error('groupId 与群信息中的 id 不一致');
+      }
+      if (task.groupId && current.group?.id !== task.groupId
+        && ['created', 'created_unsent'].includes(current.group?.status)) {
+        throw new Error('任务已关联另一个真实群，请刷新后重试');
+      }
+    } else if (hasGroup) {
+      task.groupId = task.group?.id ?? null;
     }
     if (patch.result !== undefined) {
       task.result = String(patch.result).trim();
@@ -156,7 +208,10 @@ export class TaskStore {
     }
 
     task.updatedAt = new Date().toISOString();
-    this._saveAtomic(this.tasks);
+    const next = this.tasks.slice();
+    next[index] = task;
+    this._saveAtomic(next);
+    this.tasks = next;
     return task;
   }
 

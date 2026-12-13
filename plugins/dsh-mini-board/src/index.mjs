@@ -425,6 +425,10 @@ export function apply(ctx, userConfig = {}) {
         const id = decodeURIComponent(itemMatch[1]);
         if (method === 'PATCH') {
           const body = await readJsonBody(req);
+          if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            sendJson(res, 400, { error: '任务更新内容必须是 JSON 对象' });
+            return true;
+          }
           const updated = store.update(id, body);
           if (!updated) {
             sendJson(res, 404, { error: 'task not found' });
