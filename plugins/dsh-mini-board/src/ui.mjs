@@ -1,5 +1,22 @@
+/**
+ * 协议白名单守卫（2026-12-13 安全修复；与 homeworkv2web isValidSourceUrl 同款策略）。
+ * 仅放行 http(s):// 绝对地址与单斜杠开头的站内相对路径；
+ * 拦截 file://、javascript:、data: 与协议相对 //evil.com。
+ * @param {unknown} u 任意来源 URL
+ * @returns {string} 通过白名单返回原值；不安全返回空串
+ */
+export function safeUrl(u) {
+  const s = String(u ?? '').trim();
+  if (!s) return '';
+  if (/^https?:\/\//i.test(s)) return s;
+  if (s.startsWith('/') && !s.startsWith('//')) return s;
+  return '';
+}
+
 export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeUrl = '/' } = {}) {
   const safeBase = basePath.replace(/\/+$/, '');
+  // 安全守卫：dshHomeUrl 不安全或为空时安全落回 '/'（防 file:/// 等进入模板）。
+  const safeHome = safeUrl(dshHomeUrl) || '/';
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -300,7 +317,7 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
 <body>
   <header>
     <div class="header-left">
-      <a class="back-link" id="backLink" href="${dshHomeUrl}">← 返回 DSH</a>
+      <a class="back-link" id="backLink" href="${safeHome}">← 返回 DSH</a>
       <h1>DSH Mini Board</h1>
     </div>
     <div class="toolbar">
@@ -422,6 +439,17 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
         .replace(/"/g, '&quot;');
     }
 
+    // 协议白名单守卫（2026-12-13 安全修复）：仅放行 http(s) 与单斜杠开头站内相对路径；
+    // 拦截 file://、javascript:、data: 与 //evil.com，防「内容不可加载或链接至 file:///」类错误。
+    // 独立成函数，不混入 escapeHtml（转义只负责转义）。
+    function safeUrl(u) {
+      const s = String(u == null ? '' : u).trim();
+      if (!s) return '';
+      if (/^https?:\/\//i.test(s)) return s;
+      if (s.startsWith('/') && !s.startsWith('//')) return s;
+      return '';
+    }
+
     async function loadMeta() {
       const meta = await api('/api/meta');
       state.bots = meta.bots || [];
@@ -456,7 +484,9 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
       if (r.rd && r.rd.length) parts.push('<span class="tag">RD: ' + escapeHtml(r.rd.join(', ')) + '</span>');
       if (r.qa && r.qa.length) parts.push('<span class="tag">QA: ' + escapeHtml(r.qa.join(', ')) + '</span>');
       if (task.group) {
-        parts.push('<span class="tag ok">群: ' + escapeHtml(task.group.name || task.group.id) + '</span>');
+        // 文案区分（方案 A）：仅 created 显示绿色「群」标签，其余状态显示「群规格」，防假绿。
+        const isCreated = task.group.status === 'created';
+        parts.push('<span class="tag' + (isCreated ? ' ok' : '') + '">' + (isCreated ? '群' : '群规格') + ': ' + escapeHtml(task.group.name || task.group.id) + '</span>');
       }
       return parts.join('');
     }
@@ -520,9 +550,18 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
         return;
       }
       const g = task.group;
-      const linkHtml = g.url ? ' · <a href="' + escapeHtml(g.url) + '" target="_blank">打开群聊</a>' : '';
+      // 安全守卫（2026-12-13）：仅协议白名单通过的 URL 才渲染链接，file:/// 等危险值不渲染 <a>。
+      const safeGroupUrl = safeUrl(g.url);
+      const linkHtml = safeGroupUrl
+        ? ' · <a href="' + escapeHtml(safeGroupUrl) + '" target="_blank">打开群聊</a>'
+        : (g.url ? ' · <span style="color:var(--muted);">（群链接不在协议白名单内，未渲染为链接）</span>' : '');
+      // 文案区分（方案 A）：明确区分「已建群」与「仅生成建群规格」，杜绝假绿。
+      const statusLabel = g.status === 'created' ? '已创建群'
+        : g.status === 'ready_spec' ? '仅生成建群规格（宿主未暴露建群 API）'
+        : g.status === 'dispatched_cli' ? '已派发建群 CLI（实际结果以命令为准）'
+        : '群状态';
       box.innerHTML =
-        '<div><strong>已创建群：</strong>' + escapeHtml(g.name) + '（状态：' + escapeHtml(g.status) + '）' + linkHtml + '</div>' +
+        '<div><strong>' + statusLabel + '：</strong>' + escapeHtml(g.name) + '（状态：' + escapeHtml(g.status) + '）' + linkHtml + '</div>' +
         '<div style="margin-top:4px;color:var(--muted);">群成员：' + escapeHtml((g.members || []).join(', ')) + '</div>' +
         '<div class="group-goal">' + escapeHtml(g.goal || '') + '</div>';
     }

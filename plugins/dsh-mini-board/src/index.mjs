@@ -216,9 +216,14 @@ export function apply(ctx, userConfig = {}) {
     const goal = buildGroupGoal(task, basePath);
     const now = new Date().toISOString();
 
+    // 方案 A 修复（2026-12-13，用户拍板）：仅识别 ctx.dsh.createGroup。
+    // 旧 ctx.group?.create 兜底是类型混淆——ctx.group 实为 cordis loader 的 Group
+    // （packages/boot/app-boot/src/index.ts:787 ctx.loader.builtins.group = Group），
+    // 不是聊天群服务；把群参数传给它会直接抛错 → 400。宿主未暴露建群 API 时，
+    // 显式落到下方 ready_spec 分支，不再伪装建群。
     const hostCreateGroup =
       (ctx?.dsh && typeof ctx.dsh.createGroup === 'function' && ctx.dsh.createGroup.bind(ctx.dsh)) ||
-      (ctx?.group && typeof ctx.group.create === 'function' && ctx.group.create.bind(ctx.group));
+      null;
 
     if (hostCreateGroup) {
       const created = await hostCreateGroup({
@@ -279,6 +284,7 @@ export function apply(ctx, userConfig = {}) {
       roles,
       goal,
       status: 'ready_spec',
+      note: '宿主未暴露建群 API，仅生成建群规格，未实际建群',
       createdAt: now,
     };
     return store.update(task.id, {
@@ -357,7 +363,15 @@ export function apply(ctx, userConfig = {}) {
         }
         const body = await readJsonBody(req);
         const updated = await createGroupForTask(task, body);
-        sendJson(res, 200, { task: updated, group: updated.group });
+        // 方案 A 修复（2026-12-13）：显式 200 + 状态说明，消除 400 与假绿。
+        const groupStatus = updated?.group?.status;
+        const message =
+          groupStatus === 'ready_spec'
+            ? '仅生成建群规格（宿主未暴露建群 API），未实际建群'
+            : groupStatus === 'dispatched_cli'
+              ? '已派发建群 CLI 命令，实际建群结果以该命令为准'
+              : undefined;
+        sendJson(res, 200, message ? { task: updated, group: updated.group, message } : { task: updated, group: updated.group });
         return true;
       }
 

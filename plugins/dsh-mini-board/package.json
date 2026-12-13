@@ -6,6 +6,7 @@
   "main": "src/index.mjs",
   "exports": {
     ".": "./src/index.mjs",
+    "./client": "./src/ui/client.js",
     "./package.json": "./package.json"
   },
   "files": [
@@ -28,7 +29,17 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-layout"
+      ]
     }
+  },
+  "scripts": {
+    "test": "node --test test/"
   },
   "keywords": [
     "dsh",
