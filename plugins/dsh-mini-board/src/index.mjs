@@ -519,7 +519,6 @@ export function apply(ctx, userConfig = {}) {
                   const patch = {};
                   if (args.status !== undefined && args.status !== null && args.status !== '') patch.status = String(args.status);
                   if (args.result !== undefined && args.result !== null) patch.result = String(args.result);
-                  if (!Object.keys(patch).length) return JSON.stringify({ error: 'nothing to update: provide status and/or result' });
                   const updated = store.update(id, patch);
                   if (!updated) return JSON.stringify({ error: 'task not found: ' + id });
                   return JSON.stringify({ task: updated }, null, 2);
