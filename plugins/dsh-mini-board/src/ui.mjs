@@ -8,7 +8,9 @@
 export function safeUrl(u) {
   const s = String(u ?? '').trim();
   if (!s) return '';
-  if (/^https?:\/\//i.test(s)) return s;
+  // 零反斜杠字符串前缀校验（不用正则，杜绝任何模板/转义类坑）
+  const lower = s.toLowerCase();
+  if (lower.startsWith('http://') || lower.startsWith('https://')) return s;
   if (s.startsWith('/') && !s.startsWith('//')) return s;
   return '';
 }
@@ -445,7 +447,8 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
     function safeUrl(u) {
       const s = String(u == null ? '' : u).trim();
       if (!s) return '';
-      if (/^https?:\/\//i.test(s)) return s;
+      const lower = s.toLowerCase();
+      if (lower.startsWith('http://') || lower.startsWith('https://')) return s;
       if (s.startsWith('/') && !s.startsWith('//')) return s;
       return '';
     }

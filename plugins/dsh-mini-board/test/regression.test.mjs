@@ -11,7 +11,9 @@
  *  5. 看板内联脚本含 safeUrl 守卫与「仅生成建群规格」文案；
  *  6. package.json 客户端声明与 src/ui/client.js 形态（不隐藏 .bt-update、不移动节点）；
  *  7. 依赖加载：Config 必须是真实可调用 Schema（假桩已删，经 node:module 钩子加载
- *     profile 真实 @deepseek-ai/schemastery；缺真实包时降级可调用 stub）。
+ *     profile 真实 @deepseek-ai/schemastery；缺真实包时降级可调用 stub）；
+ *  8. 渲染后内联 <script> 语法锁：全部 script 块过 new vm.Script() 零抛错
+ *     （防模板字面量吞反斜杠转义类错误），并实测内联 safeUrl 攻防行为。
  *
  * 数据隔离：所有 TaskStore 均落在 os.tmpdir() mkdtemp，绝不写生产 data/tasks.json。
  */
@@ -23,6 +25,7 @@ import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { pathToFileURL } from 'node:url';
 import { register, registerHooks } from 'node:module';
+import vm from 'node:vm';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 
@@ -224,12 +227,36 @@ test('依赖加载：Config 是真实可调用函数（假桩已删回归防护�
   assert.equal(typeof Config, 'function', 'Config 必须是可调用的 schema 函数（真实 schemastery 的 schema 为函数）');
   assert.ok(schemaSource.startsWith('profile-real-package') || schemaSource === 'fallback-callable-stub',
     '依赖来源必须明示: ' + schemaSource);
+  // 无条件防护：插件目录不得存在 node_modules（假桩会静默遮蔽生产依赖且哈希守卫不扫）
+  assert.ok(!fs.existsSync(path.join(ROOT, 'node_modules')),
+    'plugins/dsh-mini-board/node_modules 不得存在');
   if (schemaSource.startsWith('profile-real-package')) {
-    // 真实包在场时：必须指向 profile 真实包，且插件目录不得再出现 node_modules（假桩回归防护）
+    // 真实包在场时：必须指向 profile 真实包
     assert.ok(schemaTargetUrl.includes('@deepseek-ai/schemastery'), '必须指向真实 schemastery 包');
-    assert.ok(!fs.existsSync(path.join(ROOT, 'node_modules')),
-      'plugins/dsh-mini-board/node_modules 不得存在（假桩会静默遮蔽生产依赖且哈希守卫不扫）');
   }
   const shaped = Config();
   assert.ok(shaped && typeof shaped === 'object', '调用 Config() 应返回对象');
+});
+
+test('渲染后内联 <script> 语法锁：vm.Script 零抛错 + 内联 safeUrl 攻防实测', () => {
+  const html = renderBoardHtml({});
+  const blocks = Array.from(html.matchAll(/<script>([\s\S]*?)<\/script>/g), (m) => m[1]);
+  assert.ok(blocks.length >= 1, '至少存在 1 个内联 <script> 块');
+  blocks.forEach((code, i) => {
+    assert.doesNotThrow(() => new vm.Script(code),
+      '内联 script 块 #' + (i + 1) + ' 必须是合法 JS（模板字面量不得吞转义）');
+  });
+  // 抽出渲染后内联的 safeUrl 函数体，在真空上下文执行并实测攻防
+  const m = html.match(/function safeUrl\(u\) \{[\s\S]*?\n    \}/);
+  assert.ok(m, '渲染脚本必须含 safeUrl 函数');
+  const safeUrlInline = new vm.Script(m[0] + '\n;safeUrl').runInNewContext({});
+  assert.equal(typeof safeUrlInline, 'function');
+  assert.equal(safeUrlInline('file:///etc/passwd'), '');
+  assert.equal(safeUrlInline('javascript:alert(1)'), '');
+  assert.equal(safeUrlInline('//evil.com'), '');
+  assert.equal(safeUrlInline('data:text/html,x'), '');
+  assert.equal(safeUrlInline('https://example.com'), 'https://example.com');
+  assert.equal(safeUrlInline('HTTP://EXAMPLE.COM/x'), 'HTTP://EXAMPLE.COM/x');
+  assert.equal(safeUrlInline('/'), '/');
+  assert.equal(safeUrlInline(''), '');
 });
