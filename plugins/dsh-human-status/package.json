@@ -1,0 +1,53 @@
+{
+  "name": "dsh-human-status",
+  "version": "0.1.0",
+  "description": "DSH bundle plugin: one-click human status (normal/YOLO) pill beside the avatar; in YOLO mode injects scenario-based autonomy directives (group admin / group member / 1v1) resolved dynamically from the ds-bot team state, with three hard circuit breakers.",
+  "type": "module",
+  "main": "src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./client": "./src/ui/client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22",
+    "dsh": ">=0.2.3-alpha.4 <0.3.0-0"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/schemastery": "^3.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/schemastery": {
+      "optional": true
+    }
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-layout"
+      ]
+    }
+  },
+  "scripts": {
+    "test": "node --test test/"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "human-status",
+    "yolo",
+    "autonomy"
+  ],
+  "license": "MIT",
+  "private": true
+}
