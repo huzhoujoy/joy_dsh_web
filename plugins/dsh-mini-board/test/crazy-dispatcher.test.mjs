@@ -452,19 +452,19 @@ test('调度器：任务级错误跳过该单继续下一单；宿主级错误�
   assert.equal(envTask.state.markDoing.length, 1);
   assert.equal(envTask.dispatcher.getBackoffMs(), 0, '纯任务级错误不退避');
 
-  // 宿主级：unavailable → 释放预留、整轮退避、不再准入下一单
+  // 宿主级：host-unavailable → 保留预留、整轮退避、不再准入下一单
   let clock = 1_000_000; // 可控时钟：退避截止时间基于它，测试可越过退避期
   const envHost = makeDispatcher({
     tasks: [
       makeTask({ id: 't1', createdAt: '2026-01-01T00:00:00Z', roles }),
       makeTask({ id: 't2', createdAt: '2026-01-02T00:00:00Z', roles }),
     ],
-    hostOpts: { ensure: () => { throw hostError('mini-board/unavailable'); } },
+    hostOpts: { ensure: () => { throw hostError('mini-board/host-unavailable'); } },
     dispatcherOpts: { now: () => clock },
   });
   await envHost.dispatcher.runOnce();
   assert.equal(envHost.calls.ensure.length, 1, '宿主级错误立即整轮停止');
-  assert.equal(envHost.dispatcher.getReservations().length, 0, 'unavailable 确定未提交，释放席位');
+  assert.equal(envHost.dispatcher.getReservations().length, 1, '宿主不可用时保留原预留供恢复');
   assert.deepEqual(envHost.state.schedules.map((s) => s.ms), [5000], '指数退避 5s 起');
   assert.equal(envHost.dispatcher.getBackoffMs(), 5000);
 
@@ -478,8 +478,7 @@ test('调度器：任务级错误跳过该单继续下一单；宿主级错误�
   clock += 5000; // 越过 backoffUntil
   await envHost.dispatcher.runOnce();
   assert.equal(envHost.dispatcher.getBackoffMs(), 10000);
-  envHost.state.tasks = [makeTask({ id: 't9', roles })];
-  envHost.host.ensureMiniBoardRoom = async (spec) => ({ status: 'created', room: { id: 'g-t9' } });
+  envHost.host.ensureMiniBoardRoom = async (spec) => ({ status: 'created', room: { id: 'g-' + spec.taskId } });
   clock += 10000; // 越过第二次退避期
   await envHost.dispatcher.runOnce();
   assert.equal(envHost.dispatcher.getBackoffMs(), 0, '成功轮重置退避');
@@ -503,10 +502,11 @@ test('调度器：unconfirmed 保留预留，下轮原键对账（同 spec / 同
   const resv = env.dispatcher.getReservations();
   assert.equal(resv.length, 1, 'unconfirmed 必须保留预留席位');
   assert.equal(resv[0].phase, 'creating');
-  assert.equal(env.dispatcher.getBackoffMs(), 5000);
+  assert.equal(resv[0].nextRetryAt, clock + 5000);
+  assert.equal(env.dispatcher.getBackoffMs(), 0);
 
   // 缺陷 3：退避期内 runOnce 被拦截，对账不得提前发生
-  assert.deepEqual(await env.dispatcher.runOnce(), { skipped: 'backoff' });
+  assert.equal((await env.dispatcher.runOnce()).reason, 'ok');
   assert.equal(env.calls.ensure.length, 1, '退避期内不得重打宿主对账');
 
   failFirst = false;
@@ -540,7 +540,7 @@ test('调度器：首发 unconfirmed 保留 requestId，重试同键同文', asy
   assert.equal(env.dispatcher.getReservations()[0].phase, 'sending');
 
   // 缺陷 3：退避期内 runOnce 被拦截
-  assert.deepEqual(await env.dispatcher.runOnce(), { skipped: 'backoff' });
+  assert.equal((await env.dispatcher.runOnce()).reason, 'ok');
   assert.equal(env.calls.send.length, 1, '退避期内不得重打宿主');
 
   failSend = false;
@@ -580,7 +580,7 @@ test('调度器：退出 crazy 停止新单，但在途单按原任务对账收�
     tasks: [makeTask({ id: 't1', roles }), makeTask({ id: 't2', createdAt: '2026-01-02T00:00:00Z', roles })],
     hostOpts: {
       ensure: (spec) => {
-        if (failFirst) { failFirst = false; throw hostError('mini-board/unconfirmed'); }
+        if (failFirst) { failFirst = false; env2.setMode('normal'); throw hostError('mini-board/unconfirmed'); }
         return { status: 'existing', room: { id: 'g-' + spec.taskId } };
       },
     },
@@ -642,7 +642,7 @@ test('调度器常量：错误码分级与默认上限符合签批契约', () =>
 // 四、阶段二 A 返工回归（@codex 5 处缺陷闭环，antigravity 签批施工）
 // =====================================================================
 
-test('缺陷1回归：共享门禁 acquireSlot 容量上限 3，第 4 席被拒（手动+自动不超 3）', async () => {
+test('缺陷1回归：共享门禁 acquireSlot 容量上限 3，第 4 个自动预留被拒', async () => {
   const roles = { owner: ['Zeta'], rd: ['Eta'], qa: ['Theta'] };
   const env = makeDispatcher({
     tasks: [
@@ -650,7 +650,7 @@ test('缺陷1回归：共享门禁 acquireSlot 容量上限 3，第 4 席被拒�
       makeTask({ id: 't3', roles }), makeTask({ id: 't4', roles }),
     ],
   });
-  // 手动与自动共用 acquireSlot：连续占 3 席成功
+  // 连续取得 3 个自动预留
   const g1 = await env.dispatcher.acquireSlot(makeTask({ id: 't1', roles }), { spec: { taskId: 't1' } });
   const g2 = await env.dispatcher.acquireSlot(makeTask({ id: 't2', roles }), { spec: { taskId: 't2' } });
   const g3 = await env.dispatcher.acquireSlot(makeTask({ id: 't3', roles }), { spec: { taskId: 't3' } });
@@ -729,7 +729,11 @@ test('缺陷2回归：文件化 reservationStore 跨实例重启恢复在途预�
     dispatcherOpts: { now: () => clock, reservationStore: makeStore() },
   });
   await env2.dispatcher.runOnce();
-  assert.ok(env2.calls.ensure.length >= 1, '重启后必须对账在途预留');
+  assert.equal(env2.calls.ensure.length, 0, '重启尊重已落盘的重试截止时间');
+  clock = persisted[0].nextRetryAt;
+  await env2.dispatcher.runOnce();
+  assert.equal(env2.calls.ensure.length, 1);
+  assert.deepEqual(env2.calls.ensure[0], env1.calls.ensure[0]);
   assert.equal(env2.state.markDoing.length, 1, '对账收尾后推进 doing');
   assert.equal(env2.dispatcher.getReservations().length, 0, '对账完成释放预留');
 });
@@ -808,7 +812,8 @@ test('缺陷3回归：退出 crazy 后在途对账持续失败 → 继续按退�
   await env.dispatcher.runOnce(); // 对账轮：在途单仍须对账，但 ensure 仍 unconfirmed → 保留 + 续约
   assert.equal(env.dispatcher.getReservations().length, 1, '对账未成功，预留必须保留');
   assert.equal(env.calls.ensure.length, 2, '退出 crazy 后在途对账仍发起');
-  assert.equal(env.dispatcher.getBackoffMs(), 10000, '对账失败按退避续约（5s→10s）');
+  assert.equal(env.dispatcher.getReservations()[0].nextRetryAt, clock + 10000);
+  assert.equal(env.dispatcher.getBackoffMs(), 0);
   assert.ok(env.state.schedules.length >= 2, '续约退避定时器已安排');
 });
 
@@ -818,7 +823,7 @@ test('缺陷3回归：真实定时器退避——退避期内不打宿主，到�
   const host = {
     ensureMiniBoardRoom: async () => {
       state.ensureCalls += 1;
-      if (state.fail) throw hostError('mini-board/unavailable');
+      if (state.fail) throw hostError('mini-board/host-unavailable');
       return { status: 'created', room: { id: 'g-t1' } };
     },
     sendMiniBoardFirstMessage: async (input) => ({ status: 'confirmed', groupId: input.groupId, requestId: input.requestId }),
@@ -1021,7 +1026,7 @@ test('缺陷2边界回归：creating 持久化 await 期间切回 normal → 恢
   assert.equal(env.dispatcher.getReservations().length, 0, '预留被直接释放');
 });
 
-test('缺陷3边界回归：首次 ensure unconfirmed、重试 unavailable → 保席不丢、本轮终止不重入、退避续约、恢复原键完成', async () => {
+test('缺陷3边界回归：首次 ensure unconfirmed、重试 unavailable → 保席不丢、单任务退避续约、恢复原键完成', async () => {
   const roles = { owner: ['Zeta'], rd: ['Eta'], qa: ['Theta'] };
   let ensureMode = 'unconfirmed';
   let clock = 1_000_000;
@@ -1041,21 +1046,21 @@ test('缺陷3边界回归：首次 ensure unconfirmed、重试 unavailable → �
   assert.equal(env.dispatcher.getReservations().length, 1, 'unconfirmed 必须保席');
   assert.equal(env.dispatcher.getReservations()[0].ensureAmbiguous, true, '必须标记结果不明');
   assert.equal(env.calls.ensure.length, 1);
-  const backoff1 = env.dispatcher.getBackoffMs();
+  const backoff1 = env.dispatcher.getReservations()[0].nextRetryAt - clock;
   assert.ok(backoff1 > 0, '触发退避');
 
   // 第 2 轮（越过退避期）：重试 ensure unavailable → 无法证明首次未建群，席位绝不释放
   ensureMode = 'unavailable';
   clock += backoff1 + 1;
   const res2 = await env.dispatcher.runOnce();
-  assert.equal(res2.reason, 'reconcile-error', '宿主级对账失败立即结束本轮');
+  assert.equal(res2.reason, 'ok');
   assert.equal(env.dispatcher.getReservations().length, 1, '后续 unavailable 不得释放席位（首次已结果不明）');
   assert.equal(env.calls.ensure.length, 2, '对账重试用原键，且本轮不重入准入');
-  assert.ok(env.dispatcher.getBackoffMs() > backoff1, '宿主级对账失败退避续约');
+  assert.equal(env.dispatcher.getReservations()[0].nextRetryAt, clock + 2 * backoff1);
 
   // 第 3 轮（越过退避期）：宿主恢复 → 原键完成对账并释放
   ensureMode = 'ok';
-  clock += env.dispatcher.getBackoffMs() + 1;
+  clock = env.dispatcher.getReservations()[0].nextRetryAt;
   await env.dispatcher.runOnce();
   assert.equal(env.dispatcher.getReservations().length, 0, '恢复后原键完成对账并释放');
   assert.equal(env.state.markDoing.length, 1);
@@ -1101,7 +1106,7 @@ test('跨重启缺口1回归：重启后先调 acquireSlot（未 runOnce）面�
   assert.equal(env.calls.ensure.length, 0, '绝不发起宿主调用');
 });
 
-test('跨重启缺口2回归：恢复 creating(ensureAmbiguous:false) 遇 unavailable → 保席不释放、终止本轮退避、恢复原键完成', async () => {
+test('跨重启缺口2回归：恢复 creating(ensureAmbiguous:false) 遇 unavailable → 保席不释放、单任务退避、恢复原键完成', async () => {
   const roles = { owner: ['Zeta'], rd: ['Eta'], qa: ['Theta'] };
   const dir = tmpDir('resv-gap2-');
   const file = path.join(dir, 'reservations.json');
@@ -1129,14 +1134,14 @@ test('跨重启缺口2回归：恢复 creating(ensureAmbiguous:false) 遇 unavai
   });
   // 第 1 轮：恢复 creating 默认结果不明 → 遇 unavailable 保席不释放、终止本轮退避
   const res1 = await env.dispatcher.runOnce();
-  assert.equal(res1.reason, 'reconcile-error', '对账宿主级失败立即结束本轮');
+  assert.equal(res1.reason, 'ok');
   assert.equal(env.dispatcher.getReservations().length, 1, '恢复 creating 遇 unavailable 必须保席');
   assert.equal(env.dispatcher.getReservations()[0].ensureAmbiguous, true, '恢复 creating 默认视为结果不明');
   assert.equal(env.calls.ensure.length, 1, '对账重试用原键一次');
-  assert.ok(env.dispatcher.getBackoffMs() > 0, '触发退避');
+  assert.equal(env.dispatcher.getReservations()[0].nextRetryAt, clock + 5000);
   // 第 2 轮（越过退避期）：宿主恢复 → 原键完成对账并释放
   ensureMode = 'ok';
-  clock += env.dispatcher.getBackoffMs() + 1;
+  clock = env.dispatcher.getReservations()[0].nextRetryAt;
   await env.dispatcher.runOnce();
   assert.equal(env.dispatcher.getReservations().length, 0, '恢复后原键完成对账并释放');
   assert.equal(env.state.markDoing.length, 1);
@@ -1206,4 +1211,182 @@ test('加载原子性回归2：磁盘第 2 条解析抛错 → releaseSlot 中�
   assert.equal(res.reason, 'reservation-store-unavailable');
   assert.equal(writeCount, 0, 'runOnce 后仍绝不得写盘');
   assert.equal(env.calls.ensure.length, 0);
+});
+
+test('单任务首发失败不阻塞其他候选，连续失败隔离后熔断自动准入', async () => {
+  const roles = { owner: ['Zeta'], rd: ['Eta'], qa: ['Theta'] };
+  let clock = 1000;
+  let saved = [];
+  const env = makeDispatcher({
+    tasks: ['a', 'b'].map(id => makeTask({ id, roles })),
+    hostOpts: { send(input) {
+      if (input.taskId === 'a') throw hostError('mini-board/unconfirmed');
+      return { ...input, status: 'confirmed' };
+    } },
+    dispatcherOpts: {
+      now: () => clock,
+      reservationStore: { read: () => saved, write: list => { saved = structuredClone(list); } },
+    },
+  });
+  await env.dispatcher.runOnce();
+  assert.deepEqual(env.state.markDoing.map(task => task.taskId), ['b']);
+  for (let i = 0; i < 2; i++) {
+    clock = saved[0].nextRetryAt;
+    await env.dispatcher.runOnce();
+  }
+  const [isolated] = saved;
+  assert.equal(isolated.quarantined, true);
+  assert.equal(isolated.attempts, 3);
+  assert.equal(isolated.phase, 'sending');
+  assert.equal(isolated.groupId, 'g-a');
+  assert.equal(isolated.requestId, 'mini-board:a:g-a');
+  assert.equal(env.calls.ensure.filter(spec => spec.taskId === 'a').length, 1);
+  assert.ok(env.eventsOfType('circuit-break').some(event => event.taskId === 'a'));
+  assert.ok(env.logger.warns.some(record => record.includes('circuit-break')));
+  env.state.tasks.push(makeTask({ id: 'c', roles }));
+  await env.dispatcher.runOnce();
+  assert.equal(env.calls.ensure.some(spec => spec.taskId === 'c'), false);
+  const rejected = await env.dispatcher.acquireSlot({ id: 'c' });
+  assert.match(rejected.reason, /^quarantine-circuit-break/);
+  await env.dispatcher.createManualGroup({ id: 'c' }, { spec: { taskId: 'c' } });
+  assert.deepEqual(env.state.markDoing.map(task => task.taskId), ['b', 'c']);
+  env.dispatcher.close();
+});
+
+for (const [description, fields, stops] of [
+  ['建群结果不明', { phase: 'creating', ensureAmbiguous: true }, true],
+  ['首发错误码', { phase: 'reserved', quarantine: { code: 'mini-board/unconfirmed' } }, true],
+  ['确证未建群', { phase: 'reserved', quarantine: { code: 'mini-board/unavailable' } }, false],
+]) {
+  test(`重启恢复隔离的自动预留：${description}`, async () => {
+    const roles = { owner: ['Zeta'], rd: ['Eta'], qa: ['Theta'] };
+    const tasks = [
+      makeTask({ id: 'a', roles }), makeTask({ id: 'b', roles }),
+      ...['c', 'd'].map(id => makeTask({ id, roles, status: 'doing' })),
+    ];
+    const record = { taskId: 'a', source: 'automatic', quarantined: true, ...fields };
+    const env = makeDispatcher({
+      tasks,
+      dispatcherOpts: { reservationStore: { read: () => [record], write() {} } },
+    });
+    await env.dispatcher.runOnce();
+    assert.deepEqual(env.calls.ensure.map(spec => spec.taskId), stops ? [] : ['b']);
+    assert.equal(env.eventsOfType('circuit-break').length > 0, stops);
+    assert.equal(env.dispatcher.getReservations().some(reservation => reservation.taskId === 'a'), true);
+    env.dispatcher.close();
+  });
+}
+
+test('旧首发回调无法推进或释放重建后的预留', async () => {
+  const roles = { owner: ['Zeta'], rd: ['Eta'], qa: ['Theta'] };
+  let finishOldSend;
+  const env = makeDispatcher({
+    tasks: [makeTask({ id: 'a', roles })],
+    hostOpts: { send: input => new Promise(resolve => {
+      finishOldSend = () => resolve({ ...input, status: 'confirmed' });
+    }) },
+  });
+  const round = env.dispatcher.runOnce();
+  await flush();
+  assert.equal(typeof finishOldSend, 'function');
+  const old = env.dispatcher.getReservations()[0];
+  await env.dispatcher.releaseSlot('a', old.attemptId);
+  const replacement = await env.dispatcher.acquireSlot({ id: 'a' }, { source: 'manual', spec: { taskId: 'a' } });
+  assert.equal(replacement.ok, true);
+  assert.notEqual(replacement.reservation.attemptId, old.attemptId);
+  await env.dispatcher.releaseSlot('a', old.attemptId);
+  finishOldSend();
+  await round;
+  assert.deepEqual(env.state.markDoing, []);
+  assert.deepEqual(env.dispatcher.getReservations(), [replacement.reservation]);
+  assert.equal(env.eventsOfType('stale-attempt').length, 1);
+  assert.equal(env.eventsOfType('stale-release-skipped').length, 1);
+  env.dispatcher.close();
+});
+
+function isolatedTakeoverFixture(t) {
+  const dir = tmpDir('mini-board-takeover-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'reservations.json');
+  const store = {
+    read: () => JSON.parse(fs.readFileSync(file, 'utf8')),
+    write: list => fs.writeFileSync(file, JSON.stringify(list)),
+  };
+  const first = { taskId: 'blocked', groupId: 'existing-room', requestId: 'mini-board:blocked:existing-room', text: '原始首发' };
+  store.write([{
+    taskId: first.taskId, groupId: first.groupId, requestId: first.requestId, firstText: first.text,
+    source: 'automatic', phase: 'sending', ensureAmbiguous: true, quarantined: true,
+    quarantine: { code: 'mini-board/unconfirmed' },
+  }]);
+  const roles = { owner: ['Zeta'], rd: ['Eta'], qa: ['Theta'] };
+  const tasks = ['blocked', 'next'].map(id => makeTask({ id, roles }));
+  return { store, first, tasks };
+}
+
+test('接管待首发确认和看板回写期间保持熔断，落盘完成后恢复自动调度', async t => {
+  const { store, first, tasks } = isolatedTakeoverFixture(t);
+  let confirm;
+  let finishWrite;
+  const env = makeDispatcher({
+    tasks,
+    hostOpts: { send(input) {
+      if (input.taskId !== first.taskId) return { ...input, status: 'confirmed' };
+      assert.deepEqual(input, first);
+      return new Promise(resolve => { confirm = () => resolve({ ...input, status: 'confirmed' }); });
+    } },
+    dispatcherOpts: {
+      reservationStore: store,
+      async markTaskDoing(info) {
+        if (info.taskId === first.taskId) await new Promise(resolve => { finishWrite = resolve; });
+        tasks.find(task => task.id === info.taskId).status = 'doing';
+      },
+    },
+  });
+  t.after(() => env.dispatcher.close());
+  const takeover = env.dispatcher.createManualGroup(tasks[0], {});
+  await flush();
+  assert.equal(typeof confirm, 'function');
+  assert.equal(store.read()[0].circuitBreakHold, true);
+  assert.equal((await env.dispatcher.runOnce()).admitted, 0);
+  assert.equal(env.calls.ensure.length, 0);
+  assert.match((await env.dispatcher.acquireSlot(tasks[1])).reason, /^quarantine-circuit-break/);
+  confirm();
+  await flush();
+  assert.equal(typeof finishWrite, 'function');
+  assert.equal((await env.dispatcher.runOnce()).admitted, 0);
+  finishWrite();
+  await takeover;
+  assert.deepEqual(store.read(), []);
+  assert.equal(tasks[0].status, 'doing');
+  assert.equal((await env.dispatcher.runOnce()).admitted, 1);
+  assert.equal(tasks[1].status, 'doing');
+});
+
+test('接管冲突持久保留原预留，重启后继续熔断且其他手动操作仍可用', async t => {
+  const { store, first, tasks } = isolatedTakeoverFixture(t);
+  const conflict = hostError('mini-board/conflict', '绑定群冲突');
+  const env = makeDispatcher({
+    tasks, dispatcherOpts: { reservationStore: store },
+    hostOpts: { send(input) { assert.deepEqual(input, first); throw conflict; } },
+  });
+  await assert.rejects(env.dispatcher.createManualGroup(tasks[0], {}), error => error === conflict);
+  const [saved] = store.read();
+  assert.equal(saved.groupId, first.groupId);
+  assert.equal(saved.requestId, first.requestId);
+  assert.equal(saved.firstText, first.text);
+  assert.equal(saved.quarantined, true);
+  assert.equal(saved.quarantine.code, conflict.code);
+  assert.equal(saved.circuitBreakHold, true);
+  assert.equal(saved.nextRetryAt, 0);
+  env.dispatcher.close();
+
+  const restarted = makeDispatcher({ tasks, dispatcherOpts: { reservationStore: store } });
+  t.after(() => restarted.dispatcher.close());
+  assert.equal((await restarted.dispatcher.runOnce()).admitted, 0);
+  assert.deepEqual(restarted.calls.ensure, []);
+  assert.deepEqual(restarted.calls.send, []);
+  assert.match((await restarted.dispatcher.acquireSlot(tasks[1])).reason, /^quarantine-circuit-break/);
+  await restarted.dispatcher.createManualGroup(tasks[1], { spec: { taskId: tasks[1].id } });
+  assert.equal(tasks[1].status, 'doing');
+  assert.deepEqual(store.read(), [saved]);
 });

@@ -287,7 +287,7 @@ test('桥接可用：严格 confirmed 推进 doing；幂等；created_unsent 禁
 });
 
 // ---------- 5. crazy 容量门禁 ----------
-test('crazy 门禁：手动建群/直改 doing/POST 建单均受 doing+预留<=3 约束；非 crazy 解除', async () => {
+test('手动建群与状态写入可超过 3，自动调度在 doing 降至 2 后恢复', async () => {
   const dataFile = tmpDataFile('mini-board-wiring-gate-');
   const humanStatusFile = path.join(tmpDir('mini-board-wiring-human-'), 'human-status.json');
   writeHumanStatus(humanStatusFile, 'crazy');
@@ -313,35 +313,37 @@ test('crazy 门禁：手动建群/直改 doing/POST 建单均受 doing+预留<=3
     }
     assert.equal(api.store.list().filter((t) => t.status === 'doing').length, 3);
 
-    // 第 4 个直改 doing：409。
     const t4 = api.store.create({ title: 'g4' });
     const patch = await apiCall(api, 'PATCH', '/api/tasks/' + t4.id, { status: 'doing' });
-    assert.equal(patch.statusCode, 409);
-    assert.equal(api.store.get(t4.id).status, 'todo');
+    assert.equal(patch.statusCode, 200);
+    assert.equal(api.store.get(t4.id).status, 'doing');
 
-    // 第 4 个建群：409。
     const t5 = api.store.create({ title: 'g5', roles: { owner: ['a'], rd: ['b'], qa: ['c'] } });
     const cg = await apiCall(api, 'POST', '/api/tasks/' + t5.id + '/create-group', {});
-    assert.equal(cg.statusCode, 409);
+    assert.equal(cg.statusCode, 200);
+    assert.equal(cg.body.task.status, 'doing');
 
-    // 第 4 个 POST /api/tasks status=doing：409。
     const created = await apiCall(api, 'POST', '/api/tasks', { title: 'g6', status: 'doing', roles: { owner: ['a'], rd: ['b'], qa: ['c'] } });
-    assert.equal(created.statusCode, 409);
+    assert.equal(created.statusCode, 201);
 
-    // 第 4 个 mini_board_update 直改 doing：isError 且消息带 409（需真实 dsh-tools）。
     if (TOOLS_AVAILABLE) {
       await waitForRegistered(registered, 3);
       const upd = findTool(registered, 'mini_board_update');
-      const out = JSON.parse(await upd.execute({ id: t4.id, status: 'doing' }, {}));
-      assert.ok(out.error, 'mini_board_update 应返回错误');
-      assert.match(String(out.error), /409/);
+      const toolTask = api.store.create({ title: 'tool 手动改状态' });
+      await upd.execute({ id: toolTask.id, status: 'doing' }, {});
+      assert.equal(api.store.get(toolTask.id).status, 'doing');
     }
 
-    // 非 crazy：门禁解除。
-    writeHumanStatus(humanStatusFile, 'normal');
-    const patch2 = await apiCall(api, 'PATCH', '/api/tasks/' + t4.id, { status: 'doing' });
-    assert.equal(patch2.statusCode, 200);
-    assert.equal(api.store.get(t4.id).status, 'doing');
+    const queued = api.store.create({ title: '等待调度', roles: { owner: ['a'], rd: ['b'], qa: ['c'] } });
+    await api.crazyDispatcher.runOnce();
+    assert.equal(api.store.get(queued.id).status, 'todo');
+    const doing = api.store.list({ status: 'doing' });
+    for (const task of doing.slice(2)) {
+      api.store.update(task.id, { status: 'done' });
+    }
+    api.crazyDispatcher.wake();
+    await waitFor(() => api.store.get(queued.id).status === 'doing');
+    assert.equal(api.store.list({ status: 'doing' }).length, 3);
   } finally {
     disposeAll(effectDisposers);
   }
@@ -484,19 +486,21 @@ function realRoomBridge(onSend = () => {}) {
   };
 }
 
-test('PATCH 与宿主工具重开已绑群 done 任务也受 3 席限制', async () => {
+test('PATCH 与宿主工具可在自动满员时重开已绑群任务', async () => {
   const { api, registered, effectDisposers } = bridgeFixture({ mode: 'crazy' });
   try {
     for (let i = 0; i < 3; i++) api.store.create({ title: 'doing ' + i, status: 'doing' });
     const done = api.store.create({ title: '旧任务', status: 'done' });
     api.store.update(done.id, { group: { id: 'old-room', status: 'created' } });
     const res = await apiCall(api, 'PATCH', '/api/tasks/' + done.id, { status: 'doing' });
-    assert.equal(res.statusCode, 409);
+    assert.equal(res.statusCode, 200);
+    const doneByTool = api.store.create({ title: '旧任务 tool', status: 'done' });
+    api.store.update(doneByTool.id, { group: { id: 'old-room-tool', status: 'created' } });
     await waitForRegistered(registered, 3);
-    const output = JSON.parse(await findTool(registered, 'mini_board_update').execute({ id: done.id, status: 'doing' }, {}));
-    assert.match(output.error, /409/);
-    assert.equal(api.store.get(done.id).status, 'done');
-    assert.equal(api.store.list({ status: 'doing' }).length, 3);
+    await findTool(registered, 'mini_board_update').execute({ id: doneByTool.id, status: 'doing' }, {});
+    assert.equal(api.store.get(done.id).status, 'doing');
+    assert.equal(api.store.get(doneByTool.id).status, 'doing');
+    assert.equal(api.store.list({ status: 'doing' }).length, 5);
     assert.deepEqual(api.reservationStore.read(), []);
   } finally {
     disposeAll(effectDisposers);
@@ -593,6 +597,43 @@ test('宿主工具标 done 立即补位，首发写入真实解析的 Owner、RD
     assert.match(sent[0].text, /测试 QA/);
     assert.match(notices[0], /Owner Owner，RD Dev，QA QA/);
     assert.deepEqual(api.store.get(target.id).roles, wiringRoles);
+  } finally {
+    disposeAll(effectDisposers);
+  }
+});
+
+test('调度 stdout 输出限频和结构化事件，不打印首发正文或宿主错误正文', async t => {
+  const logs = [];
+  const write = process.stdout.write.bind(process.stdout);
+  t.mock.method(process.stdout, 'write', (chunk, ...args) => {
+    if (typeof chunk === 'string' && chunk.startsWith('[dsh-mini-board][crazy] ')) {
+      logs.push(chunk);
+      return true;
+    }
+    return write(chunk, ...args);
+  });
+  const marker = 'private-first-message-marker';
+  let sent = 0;
+  let clock = Date.now();
+  t.mock.method(Date, 'now', () => clock);
+  const { api, effectDisposers } = bridgeFixture({
+    roster: realRoomBridge(async input => {
+      assert.match(input.text, new RegExp(marker));
+      sent++;
+      clock += 100;
+      throw Object.assign(new Error(input.text), { code: 'mini-board/unconfirmed' });
+    }),
+  });
+  try {
+    assert.ok(await waitFor(() => logs.find(line => /reason=not-crazy/.test(line))));
+    clock += 100;
+    const task = api.store.create({ title: marker, roles: wiringRoles });
+    const res = await apiCall(api, 'POST', '/api/tasks/' + task.id + '/create-group', {});
+    assert.equal(res.statusCode, 503);
+    assert.equal(sent, 1);
+    assert.ok(logs.some(line => /source=manual.*phase=reserved/.test(line)));
+    assert.ok(logs.some(line => /限频，合并 [1-9]/.test(line)));
+    assert.ok(logs.every(line => !line.includes(marker)));
   } finally {
     disposeAll(effectDisposers);
   }

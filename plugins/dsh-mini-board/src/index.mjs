@@ -93,6 +93,9 @@ export const Config = Schema ? Schema.object({
   humanStatusFile: Schema.string()
     .default(DEFAULT_HUMAN_STATUS_FILE)
     .description('dsh-human-status 状态文件路径（只读监视 crazy 自动补位；测试必须注入隔离路径）'),
+  crazyQuarantineAfter: Schema.number()
+    .default(3)
+    .description('疯狂自动补位单任务连续失败隔离阈值（默认 3；隔离后释放自动并发占位、不再阻塞整轮，手动重新创建可原键接管）'),
 }) : undefined;
 
 /**
@@ -172,6 +175,9 @@ export function apply(ctx, userConfig = {}) {
     bots: Array.isArray(userConfig.bots) && userConfig.bots.length ? userConfig.bots : DEFAULT_BOTS,
     dispatchCommand: userConfig.dispatchCommand || '',
     humanStatusFile: userConfig.humanStatusFile || DEFAULT_HUMAN_STATUS_FILE,
+    // t_55651bd9：单任务隔离阈值（连续失败次数），默认 3；非法值一律回落默认。
+    crazyQuarantineAfter: Number.isFinite(Number(userConfig.crazyQuarantineAfter)) && Number(userConfig.crazyQuarantineAfter) >= 1
+      ? Math.floor(Number(userConfig.crazyQuarantineAfter)) : 3,
   };
   const basePath = config.basePath;
   const store = new TaskStore(config.dataFile);
@@ -179,6 +185,39 @@ export function apply(ctx, userConfig = {}) {
   const note = (level, m) => {
     try { ctx?.logger?.[level]?.('[dsh-mini-board] ' + m); } catch { /* best effort */ }
   };
+
+  // ---- 疯狂调度器 stdout 日志（t_55651bd9 日志黑洞修复） ----
+  // 实证：调度器事件经 note()→ctx.logger 无任何输出，且 createCrazyDispatcher 收到
+  // no-op logger，卡死证据只能靠 data 文件重建。现直连 process.stdout.write——宿主
+  // launch_*.log 已实证收集 node 进程 stdout。限频（最小间隔 50ms，超限合并计数）；
+  // 事件字段已由调度器源头白名单过滤（crazy-dispatcher LOG_SAFE_KEYS），本层仅二次
+  // 截断兜底，严禁打印首发正文。
+  const CRAZY_LOG_MIN_INTERVAL_MS = 50;
+  let crazyLogLastAt = 0;
+  let crazyLogSuppressed = 0;
+  function crazyStdoutWrite(prefix, text) {
+    const now = Date.now();
+    if (now - crazyLogLastAt < CRAZY_LOG_MIN_INTERVAL_MS) {
+      crazyLogSuppressed += 1;
+      return;
+    }
+    let out = '[dsh-mini-board][crazy] ';
+    if (crazyLogSuppressed > 0) {
+      out += '(限频，合并 ' + crazyLogSuppressed + ' 行) ';
+      crazyLogSuppressed = 0;
+    }
+    crazyLogLastAt = now;
+    try { process.stdout.write(out + prefix + ' ' + text + '\n'); } catch { /* best effort */ }
+  }
+  function crazyEventLog(event) {
+    if (!event || typeof event !== 'object') return;
+    const parts = [];
+    for (const key of Object.keys(event)) {
+      const value = event[key];
+      parts.push(key + '=' + (typeof value === 'string' ? value.slice(0, 200) : String(value)));
+    }
+    crazyStdoutWrite(String(event.type ?? 'event'), parts.join(' '));
+  }
 
   // P0 修复（2026-12-13）：Cordis 严格 ctx Proxy 在未注入 dsh 服务时，直接读取
   // dsh 属性会立即抛 cannot get property "dsh" without inject（现网建群 400 的
@@ -377,6 +416,7 @@ export function apply(ctx, userConfig = {}) {
       case 'mini-board/conflict':
       case 'mini-board/cancelled': return 409;
       case 'mini-board/room-gone': return 410;
+      case 'mini-board/host-unavailable':
       case 'mini-board/unavailable':
       case 'mini-board/unconfirmed': return 503;
       default: return 0;
@@ -473,6 +513,11 @@ export function apply(ctx, userConfig = {}) {
       if (!latest || (hasRealGroup(latest) && latest.groupId !== groupId)) {
         throw httpError('首发已确认，任务或关联群已变更，待核对', 503, 'mini-board/unconfirmed');
       }
+      if (latest.status !== 'todo' && latest.groupId === groupId
+        && latest.group?.requestId === group.requestId && latest.group?.goalSent === true) {
+        if (latest.groupMovePending) await retryGroupMove(latest);
+        return store.get(id) ?? latest;
+      }
       const bindingPatch = { group, groupId, roles };
       if (latest.status === 'todo') bindingPatch.status = 'doing';
       if (latest.status === 'done' && hasRealGroup({ groupId, group })) {
@@ -483,13 +528,9 @@ export function apply(ctx, userConfig = {}) {
           at: new Date().toISOString(),
         };
       }
-      let updated;
-      try {
-        updated = await updateBoardTask(id, bindingPatch, { confirmedGroup: true });
-      } catch (error) {
-        if (error?.code !== 'mini-board/conflict') throw error;
-        throw Object.assign(new Error('首发已确认，等待看板容量恢复', { cause: error }), { code: 'mini-board/unconfirmed' });
-      }
+      // t_55651bd9：withBoardGate 已无容量门禁——confirmedGroup 回写不再因容量被拦；
+      // 写失败原样上抛，由调度器按单任务退避/隔离分级（不再制造「等待容量恢复」语义）。
+      const updated = await updateBoardTask(id, bindingPatch, { confirmedGroup: true });
       if (!updated) throw httpError('首发已确认，任务回写待核对', 503, 'mini-board/unconfirmed');
       if (bindingPatch.groupMovePending) {
         await retryGroupMove(store.get(id));
@@ -513,7 +554,8 @@ export function apply(ctx, userConfig = {}) {
   });
 
   // 疯狂补位调度器：全部依赖注入阶段二 A 锁定模块；宿主桥接缺失时包装层按
-  // mini-board/unavailable 拒绝（调度器据此安全释放/退避，绝不清零磁盘快照）。
+  // mini-board/host-unavailable 拒绝（t_55651bd9：宿主明确整体不可用 → 调度器
+  // 轮级退避并阻止新准入，绝不清零磁盘快照）。
   const crazyDispatcher = createCrazyDispatcher({
     humanStatus: {
       readStatus: () => humanStatusWatcher.readStatus(),
@@ -522,19 +564,20 @@ export function apply(ctx, userConfig = {}) {
     },
     listTasks: () => store.list(),
     listBots: () => resolveBridgeRoster(),
+    isHostAvailable: bridgeAvailable,
     lastAssigneeStore: { read: () => lastAssigneeStore.read() },
     host: {
       ensureMiniBoardRoom: (spec) => {
         const bridge = getBridge();
         if (!bridge) {
-          return Promise.reject(httpError('mini-board/unavailable: 宿主桥接未注入', 503, 'mini-board/unavailable'));
+          return Promise.reject(httpError('mini-board/host-unavailable: 宿主桥接未注入', 503, 'mini-board/host-unavailable'));
         }
         return Promise.resolve(bridge.ensureMiniBoardRoom(spec));
       },
       sendMiniBoardFirstMessage: (input) => {
         const bridge = getBridge();
         if (!bridge) {
-          return Promise.reject(httpError('mini-board/unavailable: 宿主桥接未注入', 503, 'mini-board/unavailable'));
+          return Promise.reject(httpError('mini-board/host-unavailable: 宿主桥接未注入', 503, 'mini-board/host-unavailable'));
         }
         return Promise.resolve(bridge.sendMiniBoardFirstMessage(input));
       },
@@ -543,7 +586,13 @@ export function apply(ctx, userConfig = {}) {
     buildGroupName: (task) => ('[' + task.id + '] ' + task.title).slice(0, 60),
     buildNotice: (task, resolved) => buildAssignedNotice(task, resolved.roles),
     buildFirstMessage: (task, resolved) => buildGroupGoal({ ...task, roles: resolved.roles }, basePath),
-    onEvent: (event) => note('info', 'crazy-dispatcher ' + String((event && event.type) || '') + ((event && event.taskId) ? ' ' + event.taskId : '')),
+    // t_55651bd9：单任务隔离阈值（可配置 crazyQuarantineAfter，默认 3）。
+    quarantineAfterFailures: config.crazyQuarantineAfter,
+    // t_55651bd9 日志黑洞修复：事件经 onEvent → 限频 stdout（宿主 launch_*.log
+    // 实证收集 stdout），携带任务 ID / 来源 / 阶段 / 错误码 / 重试与隔离状态；
+    // 事件已在调度器源头白名单过滤，本层仅二次截断，严禁打印首发正文。logger
+    // 保持 drop 兜底（onEvent 已覆盖全部事件，避免每事件双行）。
+    onEvent: crazyEventLog,
     logger: { info: () => {}, warn: () => {} },
     reservationStore: {
       read: () => reservationStore.read(),

@@ -79,11 +79,26 @@ async function startHost(home) {
           assert.equal(rt.takeOwnerComposerPrompt(sessionId, requestId), false)
           assert.equal(disk().miniBoardRooms['task:' + spec.taskId].firstMessage.requestId, requestId)
           if (harness.promptMode === 'no-ledger') return
+          if (harness.promptMode === 'inbox-only') {
+            const pending = { id: requestId, source: { kind: 'user', rpcId: requestId } }
+            rt.ctx.get = key => key === 'agents'
+              ? new Map([[sessionId, { inbox: { nextTurn: [pending] } }]])
+              : undefined
+            rt.confirmSessionFlushed = async () => true
+            return
+          }
           const book = 'group-' + room.id
-          rt.ledger.append(book, {
-            seq: rt.ledger.lastSeq(book) + 1, who: 'Mini Board', rpcId: requestId,
+          const native = harness.promptMode !== 'ledger'
+          const row = rt.ledger.append(book, {
+            seq: rt.ledger.lastSeq(book) + 1, who: 'User', rpcId: requestId,
             text: content[0].text, time: Date.now(),
+            ...(native ? { session: true, messageId: 'first-inbox-id', eventSeq: 10, eventSession: sessionId } : {}),
           })
+          if (harness.promptMode === 'unpersisted') {
+            assert.equal(rt.ledger.isPersisted(book, row), false)
+            harness.pendingLedgerWrite = rt.ledger.written(book)
+            return
+          }
           await rt.ledger.flush(book)
           if (harness.promptMode === 'lost-response') throw new Error('controller response lost')
         },
@@ -209,7 +224,12 @@ bridgeTest('first message survives a lost response and replay after a Session pa
   })
   assert.deepEqual(next.prompts, [])
   const records = next.rt.ledger.open('group-' + room.id).records
-  assert.equal(records.filter(record => record.rpcId === input.requestId).length, 1)
+  const matches = records.filter(record => record.rpcId === input.requestId)
+  assert.equal(matches.length, 1)
+  assert.equal(matches[0].session, true)
+  assert.equal(matches[0].eventSession, room.id)
+  assert.equal(matches[0].messageId, 'first-inbox-id')
+  assert.equal(next.rt.ledger.isPersisted('group-' + room.id, matches[0]), true)
 })
 
 bridgeTest('first message confirmation requires a durable record in the bound room', async t => {
@@ -235,6 +255,57 @@ bridgeTest('persisted cancellation by target sequence takes priority over a pers
   await h.rt.ledger.flush(book)
   await assert.rejects(h.bridge.sendMiniBoardFirstMessage(input), code('cancelled'))
   assert.equal(h.prompts.length, 1)
+})
+
+for (const promptMode of ['unpersisted', 'inbox-only']) {
+  bridgeTest(`first message remains unconfirmed for ${promptMode} evidence`, async t => {
+    const h = await open(t)
+    const { room } = await h.bridge.ensureMiniBoardRoom(spec)
+    h.promptMode = promptMode
+    try {
+      await assert.rejects(h.bridge.sendMiniBoardFirstMessage(inputFor(room.id)), code('unconfirmed'))
+    } finally {
+      await h.pendingLedgerWrite
+    }
+    assert.equal(h.prompts.length, 1)
+  })
+}
+
+for (const [identity, fields] of [
+  ['messageId', () => ({ messageId: 'first-inbox-id' })],
+  ['targetSeq', () => ({ targetSeq: 1 })],
+  ['Session event', roomId => ({ eventSeq: 10, eventSession: roomId })],
+]) {
+  bridgeTest(`native first message cancellation matches by ${identity}`, async t => {
+    const h = await open(t)
+    const { room } = await h.bridge.ensureMiniBoardRoom(spec)
+    const input = inputFor(room.id)
+    h.promptMode = 'native'
+    assert.equal((await h.bridge.sendMiniBoardFirstMessage(input)).replayed, false)
+    const book = 'group-' + room.id
+    h.rt.ledger.append(book, { seq: 2, who: 'User', text: 'unrelated', time: Date.now() })
+    h.rt.ledger.append(book, { event: 'dispatched', all: true, cancelled: true, targetSeq: 10 })
+    await h.rt.ledger.flush(book)
+    assert.equal((await h.bridge.sendMiniBoardFirstMessage(input)).replayed, true,
+      'ledger targetSeq must not match a numeric Session eventSeq')
+    h.rt.ledger.append(book, { event: 'dispatched', all: true, cancelled: true, ...fields(room.id) })
+    await h.rt.ledger.flush(book)
+    await assert.rejects(h.bridge.sendMiniBoardFirstMessage(input), code('cancelled'))
+    assert.equal(h.prompts.length, 1)
+  })
+}
+
+bridgeTest('superseded native row cannot confirm the first message', async t => {
+  const h = await open(t)
+  const { room } = await h.bridge.ensureMiniBoardRoom(spec)
+  const book = 'group-' + room.id
+  const input = inputFor(room.id)
+  h.promptMode = 'lost-response'
+  await assert.rejects(h.bridge.sendMiniBoardFirstMessage(input), code('unconfirmed'))
+  h.rt.ledger.append(book, { event: 'supersede', targetSeq: 1 })
+  await h.rt.ledger.flush(book)
+  h.promptMode = 'no-ledger'
+  await assert.rejects(h.bridge.sendMiniBoardFirstMessage(input), code('unconfirmed'))
 })
 
 bridgeTest('read-only second host and a lost write lease cannot create or send', async t => {

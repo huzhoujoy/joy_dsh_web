@@ -10,18 +10,35 @@
  *  - 每次调用宿主前实时重读 humanStatus：退出 crazy 立刻停止新单准入；
  *    在途单（已预留席位）仍按原任务、原键对账收尾，绝不丢弃；
  *  - FIFO 选单：createdAt 升序，相同按 id 升序，无有效 createdAt 的旧单排末尾；
- *  - 容量门禁：doing 数 + 未计入 doing 的在途预留 <= 3（maxConcurrent 可调）；
- *    存量 doing 已超上限时暂停准入，随看板自然收敛恢复；
+ *  - 容量门禁（t_55651bd9 新契约）：仅【疯狂】自动调度新单准入时检查一次——
+ *    doing 数 + 未计入 doing 的活跃自动预留 < 3（maxConcurrent 可调，>= 3 停止
+ *    自动调度）；所有手动路径（手动建群 / 拖列 / 直建 / 重开 / confirmedGroup
+ *    回写）全面豁免容量限制（允许超过 3），仅保留同单去重与状态合法性校验；
+ *    存量 doing 已超上限时暂停自动准入，随看板自然收敛恢复；
+ *    防雪崩红线（2026-12-15 雪崩事故）：已建群或确认不确定的隔离自动预留
+ *    （groupId 存在 / sending / ensureAmbiguous / unconfirmed 隔离）绝不释放
+ *    自动并发占位，且触发熔断停止全部自动准入并显式告警（宁可停调告警，绝不
+ *    无限拉新群雪崩）；仅确证未建群、未发消息的隔离失败才可释放自动并发占位；
+ *    手动操作完全豁免容量与熔断；
  *  - 角色解析：任务显式角色优先（Owner 可沿用 assignee）；空角色先取后端
  *    last-assignee-store，再按 last-assignee.mjs 规则从已分配历史回退
  *    （排除当前候选和排队中的 todo 任务）；显式人选失效/同名歧义，或回退后
  *    仍有角色无任何可用配置 → 跳过该单、保持 todo、记录明确原因（零假默认值）；
  *  - 群成员校验：有效 Owner（群主）+ 2-12 个互不相同的可入群 Bot（与宿主
  *    checkMembers / checkNoPrivate 同口径：private Bot 不可入群）；
- *  - 故障分级：任务级错误（mini-board/invalid、conflict、room-gone、cancelled）
- *    跳过该单检查下一单；宿主级错误（unavailable、unconfirmed）或未知错误整轮
- *    指数退避；unconfirmed / 未知结果保留席位预留，下轮用原键（同 spec / 同
- *    requestId 同文）对账重试，严禁盲目重建或生成替代群 ID。
+ *  - 故障分级（t_55651bd9 单任务隔离）：任务级错误（mini-board/invalid、
+ *    conflict、room-gone、cancelled）跳过该单检查下一单；单任务失败
+ *    （unconfirmed / 未知 / unavailable 等）按任务维度指数退避（nextRetryAt
+ *    落盘），不再中止整轮，其余候选继续扫描；连续失败达到
+ *    quarantineAfterFailures（默认 3）先持久化隔离状态 / 错误码 / 原建群首发键；
+ *    已建群/确认不确定的隔离绝不释放自动并发占位并触发熔断停调自动准入
+ *    （见防雪崩红线）；手动接管此类预留时以 circuitBreakHold 持久保持熔断，
+ *    直至同键确认、看板回写并释放预留，仅确证未建群/未发消息的隔离才释放自动并发占位
+ *    （同单仍去重，恢复只走原键——手动接管）；仅当预留存储
+ *    不可读写或宿主明确整体不可用（mini-board/host-unavailable）才整轮退避并
+ *    阻止新准入；unconfirmed / 未知结果保留席位预留，下轮用原键（同 spec / 同
+ *    requestId 同文）对账重试，严禁盲目重建或生成替代群 ID；迟到结果须校验
+ *    尝试标识（attemptId），陈旧回调不得覆盖新尝试状态。
  *
  * 宿主桥接错误约定：host 函数 reject 的 Error 带 .code（契约错误码字符串）。
  * @module crazy-dispatcher
@@ -32,8 +49,12 @@ import { normalizeAssigneeRoleList, extractLastAssigneeFromTasks } from './last-
 export const HOST_TASK_ERROR_CODES = ['mini-board/invalid', 'mini-board/conflict', 'mini-board/room-gone', 'mini-board/cancelled'];
 /** 宿主级错误：整轮指数退避（unconfirmed 另须保留预留待原键对账）。 */
 export const HOST_ROUND_ERROR_CODES = ['mini-board/unavailable', 'mini-board/unconfirmed'];
-/** 容量门禁默认上限（与看板「doing + 在途预留 <= 3」契约一致）。 */
+/** t_55651bd9：宿主桥接未注入 = 宿主明确整体不可用，整轮退避并阻止新准入（区别于单任务 unavailable）。 */
+export const HOST_UNAVAILABLE_CODE = 'mini-board/host-unavailable';
+/** 容量门禁默认上限（t_55651bd9：自动准入「doing + 活跃自动预留 < 3」契约；手动路径全面豁免）。 */
 export const DEFAULT_MAX_CONCURRENT = 3;
+/** t_55651bd9：单任务连续失败隔离阈值默认值（隔离后释放自动并发占位，不再阻塞整轮）。 */
+export const DEFAULT_QUARANTINE_AFTER_FAILURES = 3;
 /** 群成员数下限/上限（宿主 checkMembers：至少 2 个、至多 ROOM_MAX_MEMBERS=12）。 */
 export const MIN_GROUP_MEMBERS = 2;
 export const MAX_GROUP_MEMBERS = 12;
@@ -127,9 +148,11 @@ function extractGroupId(result) {
  * @param {function} [options.onEvent] 观测事件回调 (event) => void
  * @param {object} [options.reservationStore] 缺陷 2：预留持久化 { read(), write(list) }
  *   （同步或异步均可）；注入后跨重启自动加载并对账在途预留。缺省仅内存。
- * @param {number} [options.maxConcurrent=3] 容量门禁上限
+ * @param {number} [options.maxConcurrent=3] 容量门禁上限（t_55651bd9：仅约束自动准入）
+ * @param {number} [options.quarantineAfterFailures=3] t_55651bd9：单任务连续失败隔离阈值
  * @param {number} [options.minMembers=2] / [options.maxMembers=12] 群成员数校验区间
  * @param {number} [options.backoffBaseMs=5000] / [options.backoffMaxMs=60000] 指数退避区间
+ *   （t_55651bd9：同区间复用为单任务重试退避，经 nextRetryAt 落盘）
  * @param {function} [options.schedule] 定时唤醒注入 (fn, ms) => timer（默认 setTimeout + unref）
  * @returns {{wake: function, runOnce: function, close: function, acquireSlot: function,
  *   releaseSlot: function, getReservations: function, getBackoffMs: function, isClosed: function}}
@@ -153,6 +176,9 @@ export function createCrazyDispatcher(options = {}) {
   const maxMembers = Number.isFinite(opts.maxMembers) && opts.maxMembers > 0 ? opts.maxMembers : MAX_GROUP_MEMBERS;
   const backoffBaseMs = Number.isFinite(opts.backoffBaseMs) && opts.backoffBaseMs > 0 ? opts.backoffBaseMs : 5000;
   const backoffMaxMs = Number.isFinite(opts.backoffMaxMs) && opts.backoffMaxMs > 0 ? opts.backoffMaxMs : 60000;
+  // t_55651bd9：单任务隔离阈值（连续失败次数；隔离后释放自动并发占位，不再阻塞整轮）。
+  const quarantineAfterFailures = Number.isFinite(opts.quarantineAfterFailures) && opts.quarantineAfterFailures >= 1
+    ? Math.floor(opts.quarantineAfterFailures) : DEFAULT_QUARANTINE_AFTER_FAILURES;
   const scheduleFn = typeof opts.schedule === 'function' ? opts.schedule : (fn, ms) => {
     const t = setTimeout(fn, ms);
     if (t && typeof t.unref === 'function') t.unref();
@@ -178,6 +204,18 @@ export function createCrazyDispatcher(options = {}) {
   let gateChain = Promise.resolve(); // 缺陷 1：容量门禁互斥锁（Promise 链串行）
   let persistChain = Promise.resolve(); // 缺陷 2：预留落盘串行链
   let persistedLoaded = false; // 缺陷 2：持久化预留是否已加载（懒加载一次）
+  // t_55651bd9：尝试标识（陈旧回调防护）。每次驱动获得唯一 attemptId；手动接管
+  // 隔离预留后，旧尝试的回写 / 释放 / 隔离回调按 attemptId 校验丢弃。
+  let attemptSeq = 0;
+  function newAttemptId() {
+    attemptSeq += 1;
+    return nowFn() + ':' + attemptSeq;
+  }
+  /** 尝试标识仍为当前（预留未被接管 / 新驱动替换）。 */
+  function isCurrentAttempt(taskId, attemptId) {
+    const current = reservations.get(String(taskId));
+    return Boolean(current) && current.attemptId === attemptId;
+  }
 
   /** 缺陷 1：共享门禁互斥——串行执行 fn，保证「重读+重验+容量+占位」原子化。 */
   function withGate(fn) {
@@ -186,13 +224,38 @@ export function createCrazyDispatcher(options = {}) {
     return result;
   }
 
+  // t_55651bd9：日志白名单——事件只携带诊断字段；首发正文 / 群规格 / 成员明细等
+  // 一律不进日志与事件回调（纵深防御：即便未来日志调用点误传正文）。
+  const LOG_SAFE_KEYS = new Set([
+    'type', 'at', 'taskId', 'code', 'phase', 'reason', 'source', 'mode', 'problem',
+    'attempts', 'nextRetryAt', 'quarantined', 'circuitBreakHold', 'ensureAmbiguous', 'groupId', 'requestId',
+    'outcome', 'backoffMs', 'attempt', 'backoffUntil', 'count', 'doing', 'reserved',
+    'admitted', 'rolledBack', 'released',
+  ]);
+  function safeDetail(detail) {
+    if (detail == null || typeof detail !== 'object') return null;
+    const out = {};
+    for (const key of Object.keys(detail)) {
+      if (!LOG_SAFE_KEYS.has(key)) continue;
+      const value = detail[key];
+      if (typeof value === 'string') {
+        out[key] = key === 'reason' ? value.split(/[:\s]/, 1)[0] : value.slice(0, 200);
+      } else if (typeof value === 'number' || typeof value === 'boolean') {
+        out[key] = value;
+      }
+    }
+    return out;
+  }
+
   function log(type, detail) {
-    const event = { type, at: nowFn(), ...(detail && typeof detail === 'object' ? detail : {}) };
+    const safe = safeDetail(detail);
+    const event = { type, at: nowFn(), ...(safe && typeof safe === 'object' ? safe : {}) };
     if (onEvent) { try { onEvent(event); } catch (err) { /* noop */ } }
     const fn = type === 'skip' || type === 'task-error' || type === 'host-error' || type === 'unconfirmed' || type === 'backoff'
+      || type === 'quarantined' || type === 'stale-attempt' || type === 'stale-release-skipped' || type === 'circuit-break'
       ? (typeof logger.warn === 'function' ? logger.warn : null)
       : (typeof logger.info === 'function' ? logger.info : (typeof logger.log === 'function' ? logger.log : null));
-    if (fn) { try { fn.call(logger, '[crazy-dispatcher] %s %s', type, detail == null ? '' : JSON.stringify(detail)); } catch (err) { /* noop */ } }
+    if (fn) { try { fn.call(logger, '[crazy-dispatcher] %s %s', type, safe == null ? '' : JSON.stringify(safe)); } catch (err) { /* noop */ } }
   }
 
   // ---------- 缺陷 2：预留持久化（跨重启恢复对账） ----------
@@ -221,6 +284,16 @@ export function createCrazyDispatcher(options = {}) {
       // 缺陷 3 边界：ensure 是否曾出现「结果不明」（unconfirmed/未知）。一旦为真，
       // 后续任何 unavailable 都无法证明「首次未建群」，绝不得再释放席位。
       ensureAmbiguous,
+      // t_55651bd9 单任务隔离字段：旧格式记录缺失时取默认值（attempts=0、未隔离、
+      // 无重试期限）——升级加载后先获得一次自然对账机会。
+      attempts: Number.isInteger(raw.attempts) && raw.attempts >= 0 ? raw.attempts : 0,
+      nextRetryAt: Number.isFinite(raw.nextRetryAt) && raw.nextRetryAt > 0 ? raw.nextRetryAt : 0,
+      quarantined: raw.quarantined === true,
+      quarantine: raw.quarantine && typeof raw.quarantine === 'object' ? raw.quarantine : null,
+      // 防雪崩熔断保持标记：手动接管原触发熔断的自动隔离预留时置位并跨重启保留；
+      // 随预留释放（删除）自然消失。旧格式记录缺失 → false。
+      circuitBreakHold: raw.circuitBreakHold === true,
+      attemptId: typeof raw.attemptId === 'string' && raw.attemptId !== '' ? raw.attemptId : null,
     };
   }
 
@@ -277,12 +350,17 @@ export function createCrazyDispatcher(options = {}) {
     return persistChain;
   }
 
-  /** 更新单条预留的易变字段并落盘（phase/groupId/requestId 推进）。 */
-  function updateReservation(taskId, patch) {
+  /** 更新单条预留的易变字段并落盘（phase/groupId/requestId/attempts 推进）。
+   *  t_55651bd9：expectedAttemptId 给定时必须与预留当前尝试标识在锁内一致，
+   *  不符抛 mini-board/stale-attempt——陈旧回调不得覆盖新尝试的状态。 */
+  function updateReservation(taskId, patch, expectedAttemptId) {
     return withGate(async () => {
       const key = String(taskId);
       const previous = reservations.get(key);
       if (!previous) throw new Error('In-flight group reservation is missing');
+      if (expectedAttemptId !== undefined && previous.attemptId !== expectedAttemptId) {
+        throw Object.assign(new Error('stale attempt: reservation superseded by a newer drive'), { code: 'mini-board/stale-attempt' });
+      }
       const next = { ...previous, ...patch };
       reservations.set(key, next);
       try {
@@ -499,50 +577,90 @@ export function createCrazyDispatcher(options = {}) {
     };
   }
 
-  // ---------- 容量门禁 ----------
-  // doing 数 + 「未计入 doing 的在途预留」<= maxConcurrent。预留若对应任务已是
-  // doing（mark 成功但释放前崩溃的极窄窗口）不重复计数。
-  function capacity(tasks, omitReservationId) {
+  // ---------- 容量门禁（t_55651bd9 新契约 + 防雪崩熔断） ----------
+  // 仅自动准入检查：doing 数 + 「未计入 doing 的活跃自动预留」< maxConcurrent
+  // （>= maxConcurrent 即停止自动调度）。手动预留不占自动席位；
+  // 预留若对应任务已是 doing（mark 成功但释放前崩溃的极窄窗口）不重复计数。
+  // 防雪崩红线（2026-12-15 雪崩事故）：已建群或确认不确定的隔离自动预留
+  // （groupId 存在 / sending / ensureAmbiguous / unconfirmed 隔离）说明宿主确认
+  // 链路异常——此类预留绝不释放自动并发占位，且直接熔断停止全部自动准入并
+  // 显式告警（宁可停调告警，绝不允许无限拉新群雪崩）；仅确证未建群、未发消息
+  // 的隔离失败可释放自动并发占位。手动操作完全豁免容量与熔断；手动接管原触发
+  // 熔断的预留时以 circuitBreakHold 持久保持熔断，直至同键确认、看板回写并释放
+  // 预留——接管本身绝不提前解除熔断（防接管竞态在首发未确认时放行自动新单）。
+  function isQuarantineGroupCreatedOrUncertain(r) {
+    return Boolean(r.groupId)
+      || r.phase === 'sending'
+      || r.ensureAmbiguous === true
+      || (r.quarantine && typeof r.quarantine === 'object' && r.quarantine.code === 'mini-board/unconfirmed');
+  }
+  function requiresGroupReconciliation(reservation) {
+    return reservation.circuitBreakHold === true || isQuarantineGroupCreatedOrUncertain(reservation);
+  }
+
+  function capacity(tasks) {
     const taskList = Array.isArray(tasks) ? tasks : [];
     const doing = taskList.filter((t) => t && t.status === 'doing').length;
     if (doing > maxConcurrent) {
-      return { admit: false, doing, reserved: reservations.size, reason: 'doing-above-cap: ' + doing + ' > ' + maxConcurrent + '（暂停准入，自然收敛）' };
+      return { admit: false, doing, reserved: 0, reason: 'doing-above-cap: ' + doing + ' > ' + maxConcurrent + '（暂停自动准入，自然收敛）' };
     }
-    const reservedNotDoing = [...reservations.values()].filter((r) => {
-      if (r.taskId === omitReservationId) return false;
+    // 防雪崩熔断：存在「已建群/确认不确定」的隔离自动预留 → 停止全部自动准入。
+    // circuitBreakHold（手动接管保持标记）未释放期间同样保持熔断——同键首发确认、
+    // 看板回写并 releaseSlot 删除预留之前，熔断绝不因 source 改为 manual 而解除。
+    const circuitBreak = [...reservations.values()].find((r) =>
+      r.circuitBreakHold === true
+      || (r.source !== 'manual' && r.quarantined === true && isQuarantineGroupCreatedOrUncertain(r)));
+    if (circuitBreak) {
+      log('circuit-break', {
+        taskId: circuitBreak.taskId,
+        code: (circuitBreak.quarantine && circuitBreak.quarantine.code) || 'quarantine',
+        phase: circuitBreak.phase,
+        groupId: circuitBreak.groupId,
+        circuitBreakHold: circuitBreak.circuitBreakHold === true,
+        message: '存在已建群/确认不确定的隔离自动预留（或手动接管熔断保持中），停止全部自动准入，待同键确认完成或人工处置',
+      });
+      return { admit: false, doing, reserved: 1, reason: 'quarantine-circuit-break: 存在已建群/确认不确定的隔离自动预留（' + circuitBreak.taskId + '），停止自动准入，待人工处置' };
+    }
+    const activeAutoReserved = [...reservations.values()].filter((r) => {
+      if (r.source === 'manual') return false; // 手动建群不占自动并发席位
+      if (r.quarantined === true) return false; // 仅确证未建群/未发消息的隔离才释放自动并发占位（已建群/不确定者上方已熔断）
       const t = taskList.find((x) => x && String(x.id) === String(r.taskId));
       return !(t && t.status === 'doing');
     }).length;
-    // 不变量：doing + 在途预留（未计入 doing）+ 本次新预留 <= maxConcurrent
-    if (doing + reservedNotDoing >= maxConcurrent) {
-      return { admit: false, doing, reserved: reservedNotDoing, reason: 'at-cap: doing ' + doing + ' + 预留 ' + reservedNotDoing + ' >= ' + maxConcurrent };
+    // 不变量（仅自动）：doing + 活跃自动预留（未计入 doing）+ 本次新预留 <= maxConcurrent
+    if (doing + activeAutoReserved >= maxConcurrent) {
+      return { admit: false, doing, reserved: activeAutoReserved, reason: 'at-cap: doing ' + doing + ' + 活跃自动预留 ' + activeAutoReserved + ' >= ' + maxConcurrent };
     }
-    return { admit: true, doing, reserved: reservedNotDoing, reason: '' };
+    return { admit: true, doing, reserved: activeAutoReserved, reason: '' };
   }
 
   // A board write may acquire this gate after its room lock. The callback only
   // loads reservations and changes local state. Host calls stay outside it.
+  // t_55651bd9 新契约：容量门禁整体移出看板门禁——所有手动路径（拖列 / 直建 /
+  // 重开 / confirmedGroup 回写）豁免容量限制（允许超过 maxConcurrent），自动并发
+  // 只在 acquireSlot 准入时检查一次。仅保留同单去重：任务存在在途（含已隔离）预留
+  // 时拦截非 consume 的写 doing；预留存储不可读时去重校验同样 fail-closed
+  //（这是防重复建群的完整性校验，不是容量限制）。
   function withBoardGate(write, { mayEnterDoing = false } = {}) {
     return withGate(async () => {
       const loaded = !mayEnterDoing || await loadReservationsRaw();
       return write(({ taskId, consumeReservation = false } = {}) => {
         if (!isCrazyNow()) return;
         if (!loaded) {
-          throw Object.assign(new Error('预留存储不可用，无法校验看板容量'), { code: 'mini-board/unavailable' });
+          throw Object.assign(new Error('预留存储不可用，无法校验同单去重'), { code: 'mini-board/unavailable' });
         }
         if (!consumeReservation && taskId != null && reservations.has(String(taskId))) {
           throw Object.assign(new Error('该任务已有在途建群，等待首发确认'), { code: 'mini-board/conflict' });
         }
-        const cap = capacity(listTasks(), consumeReservation ? String(taskId) : undefined);
-        if (!cap.admit) throw Object.assign(new Error('疯狂模式容量已满：' + cap.reason), { code: 'mini-board/conflict' });
       });
     });
   }
 
   // ---------- 缺陷 1：共享门禁 acquireSlot / releaseSlot ----------
-  // 锁内：重读最新任务 → 重验候选仍为 todo 且无真实群且未被预留 → 容量校验 →
-  // 原子写入持久化预留（phase='reserved'）→ 释放锁。宿主调用（ensure/首发）在锁外。
-  // 阶段二 B 的手动创群、直改 doing 与维护巡检可复用同一门禁，保证总量 <= 3。
+  // 锁内：重读最新任务 → 重验候选仍为 todo 且无真实群且未被预留 →（仅自动）容量
+  // 校验 → 原子写入持久化预留（phase='reserved'）→ 释放锁。宿主调用（ensure/首发）
+  // 在锁外。t_55651bd9：容量校验仅自动准入；手动建群全面豁免。已隔离预留可被手动
+  // 接管恢复（保留原建群/首发键），同单始终去重。
   /**
    * @param {{id: unknown}} task 候选任务（至少含 id；锁内会以最新任务面重验）
    * @param {{spec?: object, firstText?: string, members?: object[], roles?: object}} reservationData
@@ -572,10 +690,48 @@ export function createCrazyDispatcher(options = {}) {
         return { ok: false, reason: 'not-admissible: 已非 todo 或已绑定真实群' };
       }
       const existing = reservations.get(wantedId);
-      if (existing) return { ok: false, reason: 'already-reserved: 同单去重', reservation: existing };
-      const cap = capacity(tasks);
-      if (!cap.admit && (data.source !== 'manual' || isCrazyNow())) {
-        return { ok: false, reason: cap.reason, capacity: true };
+      if (existing) {
+        // t_55651bd9：手动接管已隔离预留（恢复只走原键）——保留原建群/首发键
+        //（groupId/requestId），清隔离、重置计数、换发新尝试标识；已有 groupId 则
+        // 直接 'sending' 同键对账回写，否则回 'reserved' 重新 ensure（宿主幂等）。
+        // 自动路径不接管已隔离预留（自动并发占位已释放，重新准入走正常容量）。
+        // 防雪崩红线：接管原触发自动熔断的预留（非 manual 且已建群/确认不确定）时
+        // 置 circuitBreakHold 并持久保留——同键首发确认、看板回写并释放整条预留之前
+        // capacity() 熔断绝不解除；接管期间再次确认失败重隔离也不得丢失该标记
+        //（updateReservation 展开 previous，标记天然保留）。
+        if (existing.quarantined === true && data.source === 'manual') {
+          const holdBreak = existing.source !== 'manual' && isQuarantineGroupCreatedOrUncertain(existing);
+          const takeover = {
+            ...existing,
+            source: 'manual',
+            quarantined: false,
+            quarantine: null,
+            attempts: 0,
+            nextRetryAt: 0,
+            attemptId: newAttemptId(),
+            startedAt: nowFn(),
+            circuitBreakHold: Boolean(existing.circuitBreakHold) || holdBreak,
+          };
+          reservations.set(wantedId, takeover);
+          try {
+            await persistReservations();
+          } catch (err) {
+            reservations.set(wantedId, existing);
+            log('host-error', { code: 'reservation-write-failed', taskId: wantedId, message: String((err && err.message) || err), rolledBack: true });
+            return { ok: false, reason: 'reservation-write-failed: 占位写入失败已回滚' };
+          }
+          log('quarantine-takeover', { taskId: wantedId, source: 'manual', groupId: takeover.groupId, requestId: takeover.requestId, phase: takeover.phase, circuitBreakHold: takeover.circuitBreakHold });
+          return { ok: true, reservation: takeover };
+        }
+        return { ok: false, reason: 'already-reserved: 同单去重', reservation: existing };
+      }
+      // t_55651bd9 新契约 + 防雪崩：容量门禁与熔断仅自动准入检查；手动建群全面
+      // 豁免（允许超过上限，且不触发熔断告警）。
+      if (data.source !== 'manual') {
+        const cap = capacity(tasks);
+        if (!cap.admit) {
+          return { ok: false, reason: cap.reason, capacity: true };
+        }
       }
       const reservation = {
         taskId: wantedId,
@@ -589,6 +745,13 @@ export function createCrazyDispatcher(options = {}) {
         startedAt: nowFn(),
         source: data.source === 'manual' ? 'manual' : 'automatic',
         ensureAmbiguous: false,
+        // t_55651bd9 单任务隔离初值。
+        attempts: 0,
+        nextRetryAt: 0,
+        quarantined: false,
+        quarantine: null,
+        circuitBreakHold: false,
+        attemptId: newAttemptId(),
       };
       reservations.set(wantedId, reservation);
       try {
@@ -600,13 +763,15 @@ export function createCrazyDispatcher(options = {}) {
         log('host-error', { code: 'reservation-write-failed', taskId: wantedId, message: String((err && err.message) || err), rolledBack: true });
         return { ok: false, reason: 'reservation-write-failed: 占位写入失败已回滚' };
       }
-      log('reserve', { taskId: wantedId, memberIds: reservation.spec && reservation.spec.memberIds, adminId: reservation.spec && reservation.spec.adminId });
+      log('reserve', { taskId: wantedId, source: reservation.source, phase: reservation.phase });
       return { ok: true, reservation };
     });
   }
 
-  /** 释放预留（锁内先加载再移除 + 落盘）。任务级失败/未建群退出/确认完成后调用。 */
-  function releaseSlot(taskId) {
+  /** 释放预留（锁内先加载再移除 + 落盘）。任务级失败/未建群退出/确认完成后调用。
+   *  t_55651bd9：expectedAttemptId 可选——已有更新尝试接管（attemptId 变化）时，
+   *  陈旧释放跳过且不删除新预留。 */
+  function releaseSlot(taskId, expectedAttemptId) {
     const id = String(taskId);
     return withGate(async () => {
       // 跨重启缺口 1：先加载磁盘预留再操作，避免重启后内存为空时快照写覆盖磁盘既有预留。
@@ -615,6 +780,10 @@ export function createCrazyDispatcher(options = {}) {
       if (!await loadReservationsRaw()) return;
       const previous = reservations.get(id);
       if (!previous) return;
+      if (expectedAttemptId !== undefined && previous.attemptId !== expectedAttemptId) {
+        log('stale-release-skipped', { taskId: id });
+        return;
+      }
       reservations.delete(id);
       try {
         await persistReservations();
@@ -642,7 +811,7 @@ export function createCrazyDispatcher(options = {}) {
    *  - 'creating'：ensure 已发起未确认（结果未知、群可能已存在）→ 原键重试 ensure；
    *    拿到真实群 ID 后立即持久化 groupId/requestId 并推进 'sending'。
    *  - 'sending'：ensure 已确认 → 首发同键同文；仅严格 confirmed 才推进 doing 并释放。
-   * @returns {Promise<'done'|'task-drop'|'host-drop'|'crazy-release'|'kept'|'gone'>}
+   * @returns {Promise<'done'|'task-drop'|'host-drop'|'host-unavailable'|'crazy-release'|'kept'|'quarantined'|'stale'|'gone'>}
    */
   function driveReservation(taskId) {
     const current = activeDrives.get(taskId);
@@ -658,15 +827,21 @@ export function createCrazyDispatcher(options = {}) {
   async function advanceReservation(taskId, onFailure) {
     let res = reservations.get(taskId);
     if (!res) return 'gone';
-    if (!host) {
-      log('skip', { taskId, reason: 'host-unavailable: 无法驱动，保留预留' });
-      return 'kept';
+    if (!host || opts.isHostAvailable?.() === false) {
+      // t_55651bd9：宿主桥接未注入 = 宿主明确整体不可用 → 轮级退避并阻止新准入
+      //（不计入单任务隔离计数；存储/宿主恢复后按原键自然对账）。
+      log('host-error', { taskId, code: HOST_UNAVAILABLE_CODE, message: '宿主桥接未注入，无法驱动' });
+      return 'host-unavailable';
     }
+    // t_55651bd9：本次驱动的尝试标识——手动接管替换预留后，旧回调按 attemptId 丢弃。
+    const attemptId = newAttemptId();
+    res = { ...res, attemptId };
+    reservations.set(taskId, res);
     const phaseAtEntry = res.phase; // 缺陷 2 边界：区分「本次首次发起 ensure」与「对账重试」
     try {
       // 'reserved' 且已退出 crazy：ensure 未发起、不会建群 → 释放预留。
-      if (res.source !== 'manual' && res.phase === 'reserved' && !isCrazyNow()) {
-        await releaseSlot(taskId);
+      if (res.source !== 'manual' && res.phase === 'reserved' && !requiresGroupReconciliation(res) && !isCrazyNow()) {
+        await releaseSlot(taskId, attemptId);
         log('released', { taskId, reason: 'exited-crazy-before-create: 退出后释放预留，防误建群' });
         return 'crazy-release';
       }
@@ -674,11 +849,11 @@ export function createCrazyDispatcher(options = {}) {
       // 中途崩溃能按原键对账、绝不丢席产生孤群。
       if (res.phase === 'reserved' || res.phase === 'creating') {
         const isFirstEnsure = phaseAtEntry === 'reserved'; // 本次才从 reserved 推进、请求尚未发出
-        res = await updateReservation(taskId, { phase: 'creating' });
+        res = await updateReservation(taskId, { phase: 'creating' }, attemptId);
         // 缺陷 2 边界：落盘 await 期间用户可能退出 crazy；请求尚未发出，同步复查——
         // 若已退出立即释放预留并中止，绝不调用宿主（仅首次 ensure；对账重试不受影响）。
-        if (res.source !== 'manual' && isFirstEnsure && !isCrazyNow()) {
-          await releaseSlot(taskId);
+        if (res.source !== 'manual' && isFirstEnsure && !requiresGroupReconciliation(res) && !isCrazyNow()) {
+          await releaseSlot(taskId, attemptId);
           log('released', { taskId, reason: 'exited-crazy-before-ensure: 落盘等待期间退出，释放预留防误建群' });
           return 'crazy-release';
         }
@@ -687,7 +862,7 @@ export function createCrazyDispatcher(options = {}) {
         if (!groupId) throw Object.assign(new Error('宿主未返回真实群 ID'), { code: 'mini-board/unconfirmed' });
         const requestId = 'mini-board:' + taskId + ':' + groupId;
         // 建群成功立即持久化真实群 ID 与首发键（缺陷 2）。
-        res = await updateReservation(taskId, { phase: 'sending', groupId, requestId });
+        res = await updateReservation(taskId, { phase: 'sending', groupId, requestId }, attemptId);
         log('room-created', { taskId, groupId, requestId });
       }
       // 'sending'：首发同键同文；仅严格 confirmed 才推进（{status:'pending'} 等视为未确认）。
@@ -700,6 +875,14 @@ export function createCrazyDispatcher(options = {}) {
       if (!isConfirmedSend(sendRes, res.groupId, res.requestId)) {
         throw Object.assign(new Error('首发回包未确认: ' + String(sendRes && sendRes.status)), { code: 'mini-board/unconfirmed' });
       }
+      // t_55651bd9：回写前校验尝试标识仍为当前（发送 await 期间被接管 → 丢弃陈旧回调）。
+      if (!isCurrentAttempt(taskId, attemptId)) {
+        log('stale-attempt', { taskId, phase: 'pre-mark' });
+        return 'stale';
+      }
+      if (!markTaskDoing && res.circuitBreakHold === true) {
+        throw Object.assign(new Error('看板回写服务不可用'), { code: 'mini-board/unconfirmed' });
+      }
       if (markTaskDoing) {
         await markTaskDoing({
           taskId,
@@ -711,42 +894,116 @@ export function createCrazyDispatcher(options = {}) {
           firstText: res.firstText,
         });
       }
-      await releaseSlot(taskId); // 任务已计入 doing，释放预留
+      // t_55651bd9：回写后再次校验尝试标识（markTaskDoing await 期间可能发生接管）。
+      if (!isCurrentAttempt(taskId, attemptId)) {
+        log('stale-attempt', { taskId, phase: 'post-mark' });
+        return 'stale';
+      }
+      await releaseSlot(taskId, attemptId); // 任务已计入 doing，释放预留
       log('confirmed', { taskId, groupId: res.groupId, requestId: res.requestId });
       return 'done';
     } catch (err) {
       onFailure(err);
-      const kind = classifyHostError(err);
       const code = errorCode(err);
+      // t_55651bd9：陈旧回调——预留已被接管/新驱动替换，本链路静默退出
+      //（不回写、不释放、不隔离，新尝试自行推进）。
+      if (code === 'mini-board/stale-attempt') {
+        log('stale-attempt', { taskId, phase: res.phase, message: '预留已被更新尝试替换' });
+        return 'stale';
+      }
+      const kind = classifyHostError(err);
       if (kind === 'task') {
-        await releaseSlot(taskId); // 群已消失/取消/规格冲突：释放席位，任务保持 todo 交人工
+        if (requiresGroupReconciliation(res)) {
+          // A task error alone cannot settle a reservation whose group may already exist.
+          const attempts = res.attempts + 1;
+          await updateReservation(taskId, {
+            attempts,
+            circuitBreakHold: true,
+            quarantined: true,
+            quarantine: { at: nowFn(), attempts, code },
+            nextRetryAt: 0,
+          }, attemptId);
+          log('circuit-break', { taskId, phase: res.phase, code, circuitBreakHold: true });
+          return 'quarantined';
+        }
+        await releaseSlot(taskId, attemptId); // 确认未创建群，任务保持 todo 交人工
         log('task-error', { taskId, phase: res.phase, code, message: String((err && err.message) || err) });
         return 'task-drop';
+      }
+      // t_55651bd9：宿主明确整体不可用（桥接未注入等）→ 轮级：保留预留、整轮退避、
+      // 阻止新准入；不计入单任务隔离计数。
+      if (code === HOST_UNAVAILABLE_CODE) {
+        log('host-error', { taskId, phase: res.phase, code, message: String((err && err.message) || err) });
+        return 'host-unavailable';
       }
       // 缺陷 3 边界：ensure 一旦结果不明（unconfirmed 或未知错误），群就可能已存在；
       // 标记 ensureAmbiguous 并落盘，此后任何 unavailable 都无法证明「首次未建群」。
       if (code !== 'mini-board/unavailable') {
         try {
-          await updateReservation(taskId, { ensureAmbiguous: true });
+          res = await updateReservation(taskId, { ensureAmbiguous: true }, attemptId);
         } catch (persistErr) {
+          if (errorCode(persistErr) === 'mini-board/stale-attempt') {
+            log('stale-attempt', { taskId, phase: res.phase, message: '标记歧义期间预留已被替换' });
+            return 'stale';
+          }
           // creating is also considered ambiguous when loaded after a restart.
           res.ensureAmbiguous = true;
           log('host-error', { taskId, phase: res.phase, message: String(persistErr?.message ?? persistErr) });
         }
       }
       // 缺陷 3：仅当「ensure 从未结果不明 且 无 groupId 且 本次明确 unavailable（确定未提交）」
-      // 才释放席位安全；否则保留原键预留、立即结束本轮并退避，严禁丢席或同轮重入。
-      if (code === 'mini-board/unavailable' && !res.groupId && !res.ensureAmbiguous) {
-        await releaseSlot(taskId);
+      // 才释放席位安全；否则保留原键预留待单任务退避重试，严禁丢席或同轮重入。
+      if (code === 'mini-board/unavailable' && !requiresGroupReconciliation(res)) {
+        await releaseSlot(taskId, attemptId);
         log('host-error', { taskId, phase: res.phase, code, message: String((err && err.message) || err), released: true });
         return 'host-drop';
       }
-      if (kind === 'unconfirmed') {
-        log('unconfirmed', { taskId, phase: res.phase, message: String((err && err.message) || err) });
-      } else {
-        log('host-error', { taskId, phase: res.phase, code, message: String((err && err.message) || err) });
+      // t_55651bd9 单任务隔离：按任务维度计数退避（nextRetryAt 落盘），达阈值先持久化
+      // 隔离状态/错误码/原建群首发键再返回；不再中止整轮，其余候选继续扫描。
+      const current = reservations.get(taskId);
+      const attempts = (current && Number.isInteger(current.attempts) ? current.attempts : 0) + 1;
+      if (attempts >= quarantineAfterFailures) {
+        const quarantine = { at: nowFn(), attempts, code, message: String((err && err.message) || err).slice(0, 300) };
+        try {
+          await updateReservation(taskId, { attempts, quarantined: true, quarantine, nextRetryAt: 0 }, attemptId);
+          log('quarantined', { taskId, source: res.source, phase: res.phase, attempts, code, message: quarantine.message });
+          // 防雪崩红线（2026-12-15 雪崩事故）：已建群/确认不确定的隔离 → 立即显式
+          // 告警；该预留绝不释放自动并发占位，自动准入将由 capacity() 熔断停止，
+          // 待人工原键接管或处置。手动接管期间（circuitBreakHold）再次重隔离同样
+          // 告警——保持标记未释放，熔断持续生效。
+          if ((res.source !== 'manual' || res.circuitBreakHold === true)
+            && isQuarantineGroupCreatedOrUncertain({ ...res, quarantined: true, quarantine })) {
+            log('circuit-break', {
+              taskId, source: res.source, phase: res.phase, code, circuitBreakHold: res.circuitBreakHold === true,
+              message: '隔离已处于已建群/确认不确定态（或接管保持中），自动准入将被熔断停止（自动并发占位不释放），待同键确认完成或人工处置',
+            });
+          }
+          return 'quarantined';
+        } catch (persistErr) {
+          if (errorCode(persistErr) === 'mini-board/stale-attempt') {
+            log('stale-attempt', { taskId, phase: res.phase, message: '隔离落盘期间预留已被替换' });
+            return 'stale';
+          }
+          // 隔离落盘失败：降级为普通重试退避（绝不丢席、绝不假隔离）。
+          log('host-error', { taskId, phase: res.phase, code: 'quarantine-persist-failed', message: String((persistErr && persistErr.message) || persistErr) });
+        }
       }
-      return 'kept'; // 保留预留待原键对账，严禁盲目重建
+      const nextRetryAt = nowFn() + Math.min(backoffBaseMs * Math.pow(2, attempts - 1), backoffMaxMs);
+      try {
+        await updateReservation(taskId, { attempts, nextRetryAt }, attemptId);
+      } catch (persistErr) {
+        if (errorCode(persistErr) === 'mini-board/stale-attempt') {
+          log('stale-attempt', { taskId, phase: res.phase, message: '退避落盘期间预留已被替换' });
+          return 'stale';
+        }
+        throw persistErr;
+      }
+      if (code === 'mini-board/unconfirmed') {
+        log('unconfirmed', { taskId, phase: res.phase, attempts, nextRetryAt, message: String((err && err.message) || err) });
+      } else {
+        log('host-error', { taskId, phase: res.phase, code, attempts, nextRetryAt, message: String((err && err.message) || err) });
+      }
+      return 'kept'; // 单任务退避已记录，保留预留待原键对账；整轮继续扫描其他单
     }
   }
 
@@ -754,6 +1011,11 @@ export function createCrazyDispatcher(options = {}) {
   async function reconcileReservation(taskId) {
     if (!reservations.has(taskId)) return 'gone';
     if (activeDrives.has(taskId)) return 'in-flight';
+    // t_55651bd9：已隔离预留不再自动对账（等待手动原键接管或宿主人工处置）；
+    // 单任务退避未到期跳过本轮（nextRetryAt 已落盘，重启后仍有效）。
+    const res = reservations.get(taskId);
+    if (res.quarantined === true) return 'quarantined';
+    if (res.nextRetryAt > 0 && nowFn() < res.nextRetryAt) return 'waiting';
     return (await driveReservation(taskId)).outcome;
   }
 
@@ -765,7 +1027,7 @@ export function createCrazyDispatcher(options = {}) {
       return 'task-skip';
     }
     if (!host) {
-      log('host-error', { taskId, code: 'host-unavailable', message: '未注入宿主桥接' });
+      log('host-error', { taskId, code: HOST_UNAVAILABLE_CODE, message: '未注入宿主桥接' });
       return 'host-error';
     }
     let storeRecord = null;
@@ -793,6 +1055,11 @@ export function createCrazyDispatcher(options = {}) {
         log('capacity', { taskId, reason: gate.reason });
         return 'capacity';
       }
+      // t_55651bd9：预留存储写失败 = 存储级错误 → 轮级退避并阻止新准入（绝不带病准入）。
+      if (String(gate.reason || '').startsWith('reservation-write-failed')) {
+        log('host-error', { code: 'reservation-store-unavailable', message: gate.reason });
+        return 'host-error';
+      }
       log('skip', { taskId, reason: gate.reason });
       return 'task-skip';
     }
@@ -801,7 +1068,10 @@ export function createCrazyDispatcher(options = {}) {
     if (outcome === 'done') return 'confirmed';
     if (outcome === 'task-drop') return 'task-skip';
     if (outcome === 'crazy-release') return 'stopped';
-    return 'round-error'; // kept / host-drop：整轮退避
+    if (outcome === 'host-unavailable') return 'host-error'; // t_55651bd9：宿主整体不可用 → 轮级退避
+    // t_55651bd9：kept/quarantined/stale 均为单任务状态（退避/隔离/接管已记录），
+    // 不再触发整轮退避——继续扫描其他候选。
+    return 'task-skip';
   }
 
   async function createManualGroup(task, data) {
@@ -816,7 +1086,17 @@ export function createCrazyDispatcher(options = {}) {
     }
     const { outcome, error } = await driveReservation(saved.taskId);
     if (outcome === 'done') return;
-    if ((outcome === 'kept' || outcome === 'host-drop') && nowFn() >= backoffUntil) scheduleBackoff();
+    // t_55651bd9：单任务失败不再触发整轮退避；按任务重试（nextRetryAt）已由驱动链
+    // 记录，只需安排重试唤醒。已隔离（连续失败达阈值）→ 显式报错，重新手动创建
+    // 即原键接管（保留原建群/首发键）。
+    if (outcome === 'host-unavailable' && nowFn() >= backoffUntil) scheduleBackoff();
+    if (outcome === 'kept' || outcome === 'stale') scheduleRetryWake();
+    if (outcome === 'quarantined') {
+      if (HOST_TASK_ERROR_CODES.includes(errorCode(error))) throw error;
+      throw Object.assign(new Error('建群/首发连续失败已隔离该单（错误码见预留记录）；手动重新创建可原键接管'), {
+        code: 'mini-board/conflict',
+      });
+    }
     if (errorCode(error).startsWith('mini-board/')) throw error;
     throw Object.assign(new Error(error?.message ?? '宿主未确认建群或首发', { cause: error }), {
       code: 'mini-board/unconfirmed',
@@ -835,32 +1115,38 @@ export function createCrazyDispatcher(options = {}) {
     }
 
     // 1) 在途单对账收尾（无论当前是否 crazy：在途单按原任务、原键收尾）。
-    let reconcileHostError = false;
+    // t_55651bd9 单任务隔离：单任务失败（kept/quarantined/stale/waiting）不再中止
+    // 整轮；仅宿主明确整体不可用才轮级退避并阻止新准入。
+    let hostWideUnavailable = false;
     for (const taskId of [...reservations.keys()]) {
       const outcome = await reconcileReservation(taskId);
-      if (outcome === 'kept' || outcome === 'host-drop') reconcileHostError = true;
+      if (outcome === 'host-unavailable') {
+        hostWideUnavailable = true;
+        break;
+      }
     }
 
-    // 退避结算：有宿主级错误（含对账）→ 按退避调度下次重试；否则清零。
+    // 退避结算：仅存储级错误或宿主明确整体不可用触发轮级退避（t_55651bd9 新契约）。
     const settle = (hasHostError) => { if (hasHostError) scheduleBackoff(); else resetBackoff(); };
 
-    // 缺陷 3 边界：宿主级对账失败时立即结束本轮——不再准入新任务、不重入该单，仅退避续约。
-    if (reconcileHostError) {
+    if (hostWideUnavailable) {
       settle(true);
-      return { admitted: 0, reason: 'reconcile-error' };
+      return { admitted: 0, reason: 'host-unavailable' };
     }
 
     // 2) 新单准入必须疯狂态。
     const human = readHuman();
     if (human.mode !== 'crazy') {
       log('idle', { reason: 'not-crazy', mode: human.mode, problem: human.problem || null });
-      // 缺陷 3：即使退出 crazy，只要对账仍有宿主级失败，必须继续按退避安排下次重试。
-      settle(reconcileHostError);
+      // t_55651bd9：在途单的单任务退避仍需定时唤醒对账（不受 crazy 状态影响）。
+      settle(false);
+      scheduleRetryWake();
       return { admitted: 0, reason: 'not-crazy', mode: human.mode };
     }
     if (!listTasks) {
       log('host-error', { code: 'list-tasks-missing', message: '未注入 listTasks' });
-      settle(reconcileHostError);
+      settle(false);
+      scheduleRetryWake();
       return { admitted: 0, reason: 'list-tasks-missing' };
     }
 
@@ -871,14 +1157,22 @@ export function createCrazyDispatcher(options = {}) {
       if (!Array.isArray(tasks)) tasks = [];
     } catch (err) {
       log('host-error', { code: 'list-tasks-failed', message: String((err && err.message) || err) });
-      settle(reconcileHostError);
+      settle(false);
+      scheduleRetryWake();
       return { admitted: 0, reason: 'list-tasks-failed' };
     }
     const candidates = fifoSort(tasks.filter((t) => t && typeof t === 'object' && t.status === 'todo' && !hasRealGroup(t)));
     if (candidates.length === 0) {
       log('idle', { reason: 'no-candidates', doing: tasks.filter((t) => t && t.status === 'doing').length });
-      settle(reconcileHostError);
+      settle(false);
+      scheduleRetryWake();
       return { admitted: 0, reason: 'no-candidates' };
+    }
+
+    if (!host || opts.isHostAvailable?.() === false) {
+      log('host-error', { code: HOST_UNAVAILABLE_CODE });
+      settle(true);
+      return { admitted: 0, reason: 'host-unavailable' };
     }
 
     // 4) 缺陷 4：每轮 await 一次权威名册（可能是 Promise），供全部候选解析共用。
@@ -907,12 +1201,13 @@ export function createCrazyDispatcher(options = {}) {
       const outcome = await admitTask(task, index, latest);
       if (outcome === 'confirmed') admitted += 1;
       else if (outcome === 'capacity') break; // 容量已满（acquireSlot 已记 capacity 事件）
-      else if (outcome === 'round-error' || outcome === 'host-error') { roundError = true; break; } // 整轮退避
+      else if (outcome === 'host-error') { roundError = true; break; } // t_55651bd9：仅宿主整体不可用/存储级错误才轮级退避
       else if (outcome === 'stopped') break;
-      // task-skip：跳过该单，继续检查下一单。
+      // task-skip：跳过该单，继续检查下一单（kept/quarantined 等单任务状态不再中止整轮）。
     }
 
-    settle(reconcileHostError || roundError);
+    settle(roundError);
+    if (!roundError) scheduleRetryWake(); // t_55651bd9：在途单任务退避定时唤醒
     return { admitted, reason: roundError ? 'round-error' : 'ok' };
   }
 
@@ -934,6 +1229,26 @@ export function createCrazyDispatcher(options = {}) {
     backoffMs = 0;
     backoffUntil = 0;
     if (scheduledTimer) { clearTimeout(scheduledTimer); scheduledTimer = null; }
+  }
+
+  // t_55651bd9：单任务退避定时唤醒——按未隔离在途预留中最早的 nextRetryAt 安排
+  // 下一轮。只负责重试时机，不设 backoffUntil（不阻塞其他 wake / 新准入）；
+  // 轮级退避仍由 scheduleBackoff 负责。
+  function scheduleRetryWake() {
+    if (closed || nowFn() < backoffUntil) return false;
+    let earliest = 0;
+    for (const r of reservations.values()) {
+      if (r.quarantined === true) continue;
+      if (r.nextRetryAt > nowFn() && (earliest === 0 || r.nextRetryAt < earliest)) earliest = r.nextRetryAt;
+    }
+    if (earliest === 0) return false;
+    const delta = Math.max(250, Math.min(earliest - nowFn(), backoffMaxMs));
+    if (scheduledTimer) { clearTimeout(scheduledTimer); scheduledTimer = null; }
+    scheduledTimer = scheduleFn(() => {
+      scheduledTimer = null;
+      wake();
+    }, delta);
+    return true;
   }
 
   async function runOnce() {
