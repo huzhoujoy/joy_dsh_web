@@ -1,5 +1,5 @@
 /**
- * Browser half of dsh-human-status: 头像旁人类状态胶囊（正常 / YOLO）一键切换。
+ * Browser half of dsh-human-status: 头像旁人类状态胶囊（正常 / YOLO / 疯狂）三态循环切换。
  *
  * 零构建 classic script（window.__ModuleLoader__.load，同 dsh-mini-board /
  * homeworkv2web 形态）。红线：
@@ -13,7 +13,10 @@
  *    3) 都找不到 → 静默跳过，等 MutationObserver 重试；
  *  - 幂等标记 data-dsh-hs-entry="1"；window 级单例守卫防重复初始化；
  *  - 切换走同源 POST /plugins/dsh-human-status/api/status（带 DSH 登录态），
- *    请求中 disabled 防连点，失败临时提示后恢复，无二次弹窗；
+ *    请求中 disabled 防连点；**必须等服务端确认（2xx + 合法 mode 回包）后
+ *    才更新显示**，请求失败保留上次确认态并临时红圈提示，无二次弹窗；
+ *    2xx 但回包 JSON 无效/缺合法 mode 同等按失败处理；晚到的旧 GET 以
+ *    writeSeq 序号守卫丢弃，绝不覆盖已确认的新写入；
  *  - 全程 try/catch，绝不向宿主抛错。
  * @module ui/client
  */
@@ -27,7 +30,9 @@ window.__ModuleLoader__.load({
     var API = '/plugins/dsh-human-status/api/status';
     var MARK = 'data-dsh-hs-entry';
     var STYLE_ID = 'dsh-hs-style';
-    var MODE_LABEL = { normal: '正常', yolo: 'YOLO' };
+    // 三态循环顺序：正常 → YOLO → 疯狂 → 正常（crazy 继承 yolo 全部托管授权）。
+    var MODE_ORDER = ['normal', 'yolo', 'crazy'];
+    var MODE_LABEL = { normal: '正常', yolo: 'YOLO', crazy: '疯狂' };
 
     // window 级单例：DSH web 为 SPA，模块可能随路由重入；已初始化则直接复用。
     if (window.__dshHumanStatus) return exports;
@@ -43,6 +48,8 @@ window.__ModuleLoader__.load({
         'color:var(--bt-ink-2,#5c646d);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--bt-line,#d0d4d9) 60%,transparent)}',
         '.dsh-hs-pill[data-mode="yolo"]{background:#f59e0b;color:#231a05;',
         'box-shadow:0 0 0 1px rgba(245,158,11,.55),0 0 10px rgba(245,158,11,.35)}',
+        '.dsh-hs-pill[data-mode="crazy"]{background:#ef4444;color:#fff;',
+        'box-shadow:0 0 0 1px rgba(239,68,68,.6),0 0 12px rgba(239,68,68,.5)}',
         '.dsh-hs-pill:hover:not(:disabled){filter:brightness(1.06)}',
         '.dsh-hs-pill:disabled{opacity:.55;cursor:default}',
         '.dsh-hs-pill.dsh-hs-err{box-shadow:0 0 0 2px #ef4444}',
@@ -72,22 +79,26 @@ window.__ModuleLoader__.load({
       return null;
     }
 
-    function paint(btn, mode) {
-      btn.setAttribute('data-mode', mode);
-      btn.textContent = MODE_LABEL[mode] || MODE_LABEL.normal;
-      btn.setAttribute('aria-label', '人类状态：' + (MODE_LABEL[mode] || MODE_LABEL.normal) + '（点击切换）');
-      btn.setAttribute('title', '人类状态：' + (MODE_LABEL[mode] || MODE_LABEL.normal) +
-        (mode === 'yolo' ? '（YOLO：Bot 离线托管自主决策，点击恢复「正常」）' : '（点击切换为 YOLO 托管）'));
+    function modeTitle(mode) {
+      if (mode === 'yolo') return '（YOLO：Bot 离线托管自主决策，点击切换为「疯狂」）';
+      if (mode === 'crazy') return '（疯狂：继承 YOLO 托管，看板任务自动补位，点击恢复「正常」）';
+      return '（点击切换为 YOLO 托管）';
     }
 
-    var state = { mode: 'normal', busy: false, errTimer: 0 };
+    function paint(btn, mode) {
+      var label = MODE_LABEL[mode] || MODE_LABEL.normal;
+      btn.setAttribute('data-mode', mode);
+      btn.textContent = label;
+      btn.setAttribute('aria-label', '人类状态：' + label + '（点击切换）');
+      btn.setAttribute('title', '人类状态：' + label + modeTitle(mode));
+    }
 
-    function setMode(mode, persist) {
+    var state = { mode: 'normal', busy: false, errTimer: 0, writeSeq: 0 };
+
+    function setMode(mode) {
       var btn = document.querySelector('[' + MARK + '="1"]');
       if (!btn || !btn.isConnected) return;
-      state.mode = mode === 'yolo' ? 'yolo' : 'normal';
-      paint(btn, state.mode);
-      if (!persist) return;
+      if (MODE_ORDER.indexOf(mode) === -1) return; // 防御：只接受三态枚举值
       if (state.busy) return;
       state.busy = true;
       btn.disabled = true;
@@ -95,19 +106,24 @@ window.__ModuleLoader__.load({
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode: state.mode })
+        body: JSON.stringify({ mode: mode })
       }).then(function (res) {
         if (!res.ok) throw new Error('HTTP ' + res.status);
         return res.json().catch(function () { return null; });
       }).then(function (data) {
-        if (data && (data.mode === 'normal' || data.mode === 'yolo') && data.mode !== state.mode) {
-          // 服务端权威状态与本客户端不一致（如他处切换）：以服务端为准重绘。
-          state.mode = data.mode;
-          var b = document.querySelector('[' + MARK + '="1"]');
-          if (b && b.isConnected) paint(b, state.mode);
+        // 服务端确认后才更新显示：2xx 且回包 JSON 含合法 mode 才算确认；
+        // JSON 无效/缺合法 mode 一律 throw 进下方失败分支（保留上次确认态
+        // + 红圈），绝不把请求值当确认渲染。回包 mode 为权威（他处切换竞态）。
+        if (!data || MODE_ORDER.indexOf(data.mode) === -1) {
+          throw new Error('invalid server response');
         }
+        state.mode = data.mode;
+        state.writeSeq += 1; // 记录一次成功写入：晚到的旧 GET 据此自弃
+        var b = document.querySelector('[' + MARK + '="1"]');
+        if (b && b.isConnected) paint(b, state.mode);
       }).catch(function () {
-        // 失败提示：红圈 2.5s 后恢复，不弹二次弹窗、不改变当前显示状态。
+        // 失败保留上次确认态（state.mode 不变、显示不回跳）：红圈 2.5s 后恢复，
+        // 不弹二次弹窗。
         var b = document.querySelector('[' + MARK + '="1"]');
         if (b && b.isConnected) {
           b.classList.add('dsh-hs-err');
@@ -129,11 +145,15 @@ window.__ModuleLoader__.load({
     }
 
     function refreshFromServer() {
+      // 发起时快照写序号：响应在途期间若有写入成功确认，本次 GET 即过期，
+      // 回包只作废弃处理，绝不覆盖已确认的新状态。
+      var seq = state.writeSeq;
       fetch(API, { credentials: 'same-origin' }).then(function (res) {
         if (!res.ok) throw new Error('HTTP ' + res.status);
         return res.json();
       }).then(function (data) {
-        if (data && (data.mode === 'normal' || data.mode === 'yolo')) {
+        if (seq !== state.writeSeq) return; // 过期读取，丢弃
+        if (data && MODE_ORDER.indexOf(data.mode) !== -1) {
           state.mode = data.mode;
           var b = document.querySelector('[' + MARK + '="1"]');
           if (b && b.isConnected) paint(b, state.mode);
@@ -152,7 +172,9 @@ window.__ModuleLoader__.load({
       btn.setAttribute(MARK, '1');
       paint(btn, state.mode);
       btn.addEventListener('click', function () {
-        setMode(state.mode === 'yolo' ? 'normal' : 'yolo', true);
+        // 三态循环：正常 → YOLO → 疯狂 → 正常；非法/未知态防御性归位到 normal。
+        var idx = MODE_ORDER.indexOf(state.mode);
+        setMode(MODE_ORDER[(idx + 1) % MODE_ORDER.length] || 'normal');
       });
       slot.parent.insertBefore(btn, slot.before);
     }

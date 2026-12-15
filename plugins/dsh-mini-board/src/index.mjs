@@ -5,7 +5,7 @@
  * 1. 看板路由：/plugins/dsh-mini-board/*（同源寄生挂载，不另起端口）；
  * 2. TaskStore：三态（todo/doing/done）看板任务的 JSON 持久化；
  * 3. 三层渐进式派发/建群：宿主 API → CLI 命令模板 → 兜底状态（queued / ready_spec）；
- * 4. host 工具：mini_board_list / mini_board_update（供 bot 查单与回写状态）。
+ * 4. host 工具：mini_board_list / mini_board_create / mini_board_update（供 bot 查单、建单与回写状态）。
  *
  * 防御式纪律（对照 dsh-homeworkv2web / dsh-plugin-health 已验证形态）：
  * - 不硬声明 inject：webServer、tools 与 dsh 各经 ctx.inject 懒注入取用，
@@ -20,31 +20,61 @@
  *   伪造 Host: 127.0.0.1 → 匿名全量 CRUD。Host 头客户端可控，且隧道流量的 socket
  *   peer 恒为本机 frpc 拨号（127.0.0.1），规则层与 handler 层都不存在可靠的回环
  *   信号，故鉴权统一交由宿主层强制，插件内不再做 Host/socket 回环判断；
- * - 本机 bot 回写请用进程内工具 mini_board_list / mini_board_update（无需 HTTP
- *   鉴权）；浏览器访问看板或 HTTP API 需已登录 DSH web。
+ * - 本机 bot 查单/建单/回写请用进程内工具 mini_board_list / mini_board_create /
+ *   mini_board_update（无需 HTTP 鉴权）；浏览器访问看板或 HTTP API 需已登录 DSH web。
  *
- * Config 用 schemastery 声明（生态惯例：dsh-plugin-notify / dsh-homeworkv2web 同款静态
- * import；schemastery 是 DSH profile 的核心依赖，实际部署中必可解析）。
+ * Config 用 schemastery 守卫式动态 import 声明（2026-12-14 实测修复，参照
+ * dsh-human-status）：解析失败降级 Config = undefined（宿主 Config 全链可选），
+ * apply 层既有逐项防御合并保证默认配置行为不变。
  * @module plugin
  */
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
-import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import Schema from '@deepseek-ai/schemastery';
-import { TaskStore, VALID_STATUSES, collectUniqueMembers, normalizeRoles } from './store.mjs';
-import { renderBoardHtml } from './ui.mjs';
+import { TaskStore, VALID_STATUSES, GROUP_DISSOLVE_AFTER_MS, hasRealGroup, normalizeRoles } from './store.mjs';
+import { renderBoardHtml, buildTaskGoal, buildTaskNotice } from './ui.mjs';
+import { hostStatePath, readHostBotsFile, readHostRoomsFile, resolveDshHome } from './host-state.mjs';
+import { canonicalizeBotNames, extractBotNames } from './bot-roster.mjs';
+// 阶段二 B-2（t_50332908）：疯狂态接线——预留持久化 / 状态监视器 / 自动补位调度器 / 上次分配记忆。
+import { createReservationStore } from './reservation-store.mjs';
+import { createHumanStatusWatcher, DEFAULT_HUMAN_STATUS_FILE } from './human-status-watcher.mjs';
+import { createCrazyDispatcher } from './crazy-dispatcher.mjs';
+import { createLastAssigneeStore } from './last-assignee-store.mjs';
+
+// schemastery 守卫式动态加载（2026-12-14 实测修复，参照 dsh-human-status commit
+// a8d4dd1e41）：link: 挂载的插件按仓库真实路径解析裸包名，而仓库 node_modules
+// 并不链接 @deepseek-ai/schemastery（它只是 vendor/ 下的 workspace 包；profile 内
+// 才有可解析副本）。静态 import 会让宿主 internal loader 加载本模块时抛
+// ERR_MODULE_NOT_FOUND、整个插件被阻塞。故：解析成功 → 真实 Schema 声明 Config；
+// 失败 → Config = undefined（宿主完全兼容：vendor/loader 的 `fiber.runtime?.Config`
+// 全链可选），apply 层既有逐项防御合并保证默认行为不变。
+let Schema = null;
+try {
+  ({ default: Schema } = await import('@deepseek-ai/schemastery'));
+} catch {
+  Schema = null;
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const DEFAULT_BASE_PATH = '/plugins/dsh-mini-board';
-const DEFAULT_BOTS = ['antigravity', 'codex', 'minimax-pro', 'minimax', 'chief'];
+// 兜底名单（仅在宿主名册不可读时使用）。
+// 名称必须与宿主实际注册名逐字一致（含大小写）——真实名是 'Chief' 而非 'chief'；
+// 写错大小写会让看板按名字匹配不到 Bot，报「找不到 Bot：chief」。
+// 首选真源仍是宿主 state.json 的 bots 名册（readHostBotsFile），本列表只是兜底。
+const DEFAULT_BOTS = ['Chief', 'antigravity', 'codex', 'minimax-pro', 'minimax'];
+// 维护巡检节奏（2026-12-14）：每 5 分钟一次；读接口兜底触发的最短间隔 3s，避免高频读打爆磁盘。
+const SWEEP_INTERVAL_MS = 5 * 60 * 1000;
+const SWEEP_THROTTLE_MS = 3 * 1000;
 
 export const name = 'dsh-mini-board';
 // 空声明 = 不硬依赖任何宿主服务；能力获取全部走 ctx.inject 懒注入（见上）。
 export const inject = [];
 
-export const Config = Schema.object({
+export const Config = Schema ? Schema.object({
   basePath: Schema.string()
     .default(DEFAULT_BASE_PATH)
     .description('寄生在 DSH 宿主路由下的统一前缀（不另起端口；尾部斜杠自动去除）'),
@@ -60,10 +90,10 @@ export const Config = Schema.object({
   dispatchCommand: Schema.string()
     .default('')
     .description('可选：单 Bot 派发 CLI 命令模板（占位符 {{id}} {{bot}} {{title}} {{prompt}}）'),
-  createGroupCommand: Schema.string()
-    .default('')
-    .description('可选：一键建群并设置群目标的 CLI 命令模板（占位符 {{id}} {{name}} {{members}} {{owner}} {{rd}} {{qa}} {{goal}}）'),
-});
+  humanStatusFile: Schema.string()
+    .default(DEFAULT_HUMAN_STATUS_FILE)
+    .description('dsh-human-status 状态文件路径（只读监视 crazy 自动补位；测试必须注入隔离路径）'),
+}) : undefined;
 
 /**
  * 路由 auth 规则：恒定 'required'（fail-closed）。
@@ -122,18 +152,15 @@ function buildBotPrompt(task, apiPrefix) {
 }
 
 function buildGroupGoal(task, apiPrefix) {
-  const roles = normalizeRoles(task.roles || {});
-  return [
-    '【群目标】' + task.title + ' (' + task.id + ')',
-    task.description ? '【任务详情】\n' + task.description : '【任务详情】无补充描述',
-    '【角色分工】',
-    '- Owner 负责人: ' + (roles.owner.length ? roles.owner.join(', ') : '未指定'),
-    '- RD 开发负责人: ' + (roles.rd.length ? roles.rd.join(', ') : '未指定'),
-    '- QA 测试负责人: ' + (roles.qa.length ? roles.qa.join(', ') : '未指定'),
-    '【状态回写约定】',
-    '- 开发/测试启动时回写 doing，验收通过后由 Owner/QA 回写 done 与结论：',
-    '  PATCH ' + apiPrefix + '/api/tasks/' + task.id + ' {"status":"done","result":"..."}',
-  ].join('\n');
+  return buildTaskGoal(task, task.roles?.owner?.[0], apiPrefix + '/api/tasks/' + task.id);
+}
+
+function buildAssignedNotice(task, roles) {
+  const labels = [['Owner', roles.owner], ['RD', roles.rd], ['QA', roles.qa]];
+  const assignments = labels.filter(([, names]) => names.length > 0)
+    .map(([label, names]) => label + ' ' + names.join('、'));
+  const notice = buildTaskNotice(task);
+  return assignments.length ? notice + ' 分工：' + assignments.join('，') + '。' : notice;
 }
 
 export function apply(ctx, userConfig = {}) {
@@ -144,7 +171,7 @@ export function apply(ctx, userConfig = {}) {
     dshHomeUrl: userConfig.dshHomeUrl ?? '/',
     bots: Array.isArray(userConfig.bots) && userConfig.bots.length ? userConfig.bots : DEFAULT_BOTS,
     dispatchCommand: userConfig.dispatchCommand || '',
-    createGroupCommand: userConfig.createGroupCommand || '',
+    humanStatusFile: userConfig.humanStatusFile || DEFAULT_HUMAN_STATUS_FILE,
   };
   const basePath = config.basePath;
   const store = new TaskStore(config.dataFile);
@@ -181,149 +208,929 @@ export function apply(ctx, userConfig = {}) {
     }
   }
 
-  async function resolveAvailableBots() {
+  // ---- dsBotRoster 宿主服务（2026-12-14，任务 t_ecebf9be）----
+  // 契约（已定死）：getRoomState / moveRoomToSection / deleteRoomIfIdle 三方法。
+  // 懒注入持有；三方法必须齐全才视为可用，缺失一律置 null 绝不假成功。
+  const ROSTER_METHODS = ['getRoomState', 'moveRoomToSection', 'deleteRoomIfIdle'];
+  // 阶段二 B-2：宿主桥接两方法（t_50332908 codex 契约）——与名册同步三方法独立
+  // 检测：桥接缺失时手动建群入口回落 legacy 路径，不影响既有三方法的使用。
+  const BRIDGE_METHODS = ['ensureMiniBoardRoom', 'sendMiniBoardFirstMessage'];
+  let rosterService = null;
+  let bridgeService = null;
+  if (typeof ctx?.inject === 'function') {
+    try {
+      ctx.inject(['dsBotRoster'], (scope) => {
+        const candidate = scope?.dsBotRoster ?? null;
+        if (candidate && typeof candidate === 'object'
+          && ROSTER_METHODS.every((m) => typeof candidate[m] === 'function')) {
+          rosterService = candidate;
+        } else {
+          rosterService = null;
+          note('warn', 'dsBotRoster 服务缺少必要方法（getRoomState/moveRoomToSection/deleteRoomIfIdle），群同步降级');
+        }
+        // 阶段二 B-2：桥接能力独立检测（两方法齐全才可用，与 rosterService 互不影响）。
+        if (candidate && typeof candidate === 'object'
+          && BRIDGE_METHODS.every((m) => typeof candidate[m] === 'function')) {
+          bridgeService = candidate;
+        } else {
+          bridgeService = null;
+        }
+        const reset = () => {
+          rosterService = null;
+          bridgeService = null;
+        };
+        if (typeof scope?.effect === 'function') {
+          try { scope.effect(() => reset, 'dsh-mini-board: dsBotRoster'); } catch { /* best effort */ }
+        } else if (typeof ctx?.effect === 'function') {
+          try { ctx.effect(() => reset, 'dsh-mini-board: dsBotRoster'); } catch { /* best effort */ }
+        }
+      });
+    } catch {
+      /* dsBotRoster 服务缺失：群同步降级为仅落盘 + 待重试标记 */
+    }
+  }
+
+  // 同群串行锁：同一 groupId 的移群/解散/巡检操作严格串行，避免并发写宿主。
+  const groupLocks = new Map();
+  function withGroupLock(groupId, fn) {
+    const prev = groupLocks.get(groupId) ?? Promise.resolve();
+    const run = prev.then(fn, fn);
+    const tail = run.catch(() => {});
+    groupLocks.set(groupId, tail);
+    return run.finally(() => {
+      // 链尾无新等待者时清理，防止 Map 泄漏。
+      if (groupLocks.get(groupId) === tail) groupLocks.delete(groupId);
+    });
+  }
+
+  // 群 ID 集合归一：trim、过滤空/非字符串、去重、字典序排序（全局统一取锁顺序）。
+  function normalizeGroupIds(value) {
+    return [...new Set(
+      (Array.isArray(value) ? value : [value])
+        .filter((gid) => typeof gid === 'string' && gid.trim() !== '')
+        .map((gid) => gid.trim()),
+    )].sort();
+  }
+
+  // 多群锁（2026-12-15，第 1 轮返修，阻断 2）：涉及两个群的操作（换绑旧群+新群）
+  // 按字典序递归嵌套加锁防死锁；空/非字符串 ID 过滤，空集退化为直接执行。
+  function withGroupLocks(groupIds, fn) {
+    const ids = normalizeGroupIds(groupIds);
+    const runAt = (i) => (i >= ids.length ? fn() : withGroupLock(ids[i], () => runAt(i + 1)));
+    return runAt(0);
+  }
+
+  // 动态锁重验（2026-12-15，第 2 轮收口，阻断 1）：requiredIds 是 thunk，按当前
+  // 任务最新状态读取所需群集合。拿到锁后必须在锁内重读最新所需集合并校验覆盖：
+  // 若等待锁期间任务被换绑（已持锁集合不再覆盖所需集合），立即返回哨兵释放当前
+  // 全部锁，外层按最新集合字典序重新取锁并重验，直至稳定覆盖才执行 fn（落盘/
+  // 宿主调用）。超过最大轮次显式抛错，绝不持未覆盖的锁继续。
+  const GROUP_LOCK_MAX_PASSES = 16;
+  async function withGroupLocksRevalidated(requiredIds, fn) {
+    for (let pass = 0; pass < GROUP_LOCK_MAX_PASSES; pass += 1) {
+      const ids = normalizeGroupIds(requiredIds());
+      const outcome = await withGroupLocks(ids, async () => {
+        // 锁内重读最新所需集合：任务可能在等锁期间被换绑/删除。
+        const needed = normalizeGroupIds(requiredIds());
+        const held = new Set(ids);
+        if (needed.some((gid) => !held.has(gid))) return { relock: true };
+        return { relock: false, value: await fn() };
+      });
+      if (!outcome.relock) return outcome.value;
+      // 覆盖不足：本轮回调已返回，当前全部锁随之释放；循环按最新集合重取锁重验。
+    }
+    throw new Error('群锁重验超过 ' + GROUP_LOCK_MAX_PASSES + ' 轮（任务群状态变化过于频繁），放弃本次操作，请重试');
+  }
+
+  // 收集一次更新涉及的全部群 ID（旧群 + 新群），供多群锁使用。
+  function collectGroupLockIds(before, patch) {
+    const ids = [];
+    const push = (value) => {
+      if (typeof value === 'string' && value.trim() !== '') ids.push(value.trim());
+    };
+    push(before?.groupId);
+    if (patch && typeof patch === 'object') {
+      push(patch.groupId);
+      if (patch.group && typeof patch.group === 'object') push(patch.group.id);
+    }
+    return ids;
+  }
+
+  // ---- 维护巡检（2026-12-14，用户批准方案 1）：解散群对账 + done 超期清理 ----
+  // 只读定位宿主 <DSH_HOME>：优先 ctx.inject(['dshHomePath'])，回退 DSH_HOME 环境变量。
+  let dshHomePathValue = null;
+  if (typeof ctx?.inject === 'function') {
+    try {
+      ctx.inject(['dshHomePath'], (scope) => {
+        dshHomePathValue = scope?.dshHomePath ?? null;
+        const reset = () => {
+          dshHomePathValue = null;
+        };
+        if (typeof scope?.effect === 'function') {
+          try { scope.effect(() => reset, 'dsh-mini-board: dshHomePath'); } catch { /* best effort */ }
+        } else if (typeof ctx?.effect === 'function') {
+          try { ctx.effect(() => reset, 'dsh-mini-board: dshHomePath'); } catch { /* best effort */ }
+        }
+      });
+    } catch {
+      /* dshHomePath 服务缺失：回退 DSH_HOME 环境变量 / ~/.dsh */
+    }
+  }
+
+  // D1 修复（2026-12-14）：宿主注入的 dshHomePath 是函数，必须调用取值；
+  // 解析逻辑放在 host-state.mjs 的纯函数里，便于单测。
+  // 只读宿主 state.json 的 rooms；任何不可信情况一律 null（绝不返回 {}）。
+  function readHostRooms() {
+    const home = resolveDshHome(dshHomePathValue, process.env.DSH_HOME, os.homedir());
+    return readHostRoomsFile(hostStatePath(home), (message) => note('warn', message));
+  }
+
+  // 只读宿主 Bot 名册（state.json 的 bots 字典，与宿主 list_bots 同源）。
+  // 不可信时返回 null（绝不返回空名册），由调用方回退到显式兜底名单。
+  function readHostBots() {
+    const home = resolveDshHome(dshHomePathValue, process.env.DSH_HOME, os.homedir());
+    return readHostBotsFile(hostStatePath(home), (message) => note('warn', message));
+  }
+
+  // ---- 阶段二 B-2：疯狂态接线（t_50332908）----
+  // 预留持久化 / 上次分配记忆 / 人类状态监视器 / 疯狂补位调度器 / 共享容量门禁 /
+  // 桥接严格建群入口。全部能力缺失时逐项降级，绝不影响既有看板功能。
+
+  // 预留持久化文件与 dataFile 同目录（测试注入 tmp dataFile 即完全隔离）。
+  const reservationStore = createReservationStore(path.join(path.dirname(config.dataFile), 'crazy-reservations.json'));
+  // 「上次分配」后端记忆（仅人工路径写入；自动补位只读不反写）。
+  const lastAssigneeStore = createLastAssigneeStore({
+    dataFile: path.join(path.dirname(config.dataFile), 'last-assignee.json'),
+    logger: { warn: () => {} },
+  });
+
+  // 宿主桥接能力：dsBotRoster 注入的 ensureMiniBoardRoom + sendMiniBoardFirstMessage
+  // 两方法齐全才可用（与 rosterService 三方法互不影响，见上方独立检测）。
+  const bridgeAvailable = () => bridgeService !== null;
+  const getBridge = () => bridgeService;
+
+  // 桥接错误码 → HTTP 状态（签批契约）：invalid→400、conflict/cancelled→409、
+  // room-gone→410、unavailable/unconfirmed→503；未知→0（legacy 400）。
+  function bridgeStatusFromCode(code) {
+    switch (code) {
+      case 'mini-board/invalid': return 400;
+      case 'mini-board/conflict':
+      case 'mini-board/cancelled': return 409;
+      case 'mini-board/room-gone': return 410;
+      case 'mini-board/unavailable':
+      case 'mini-board/unconfirmed': return 503;
+      default: return 0;
+    }
+  }
+  function httpError(message, httpStatus, code) {
+    const err = new Error(message);
+    if (Number.isInteger(httpStatus)) err.httpStatus = httpStatus;
+    if (code) err.code = code;
+    return err;
+  }
+
+  // Roster options and room creation share the real ID-bearing roster when bridged.
+  async function resolveBridgeRoster() {
+    const dsh = getDshService();
+    if (dsh && typeof dsh.listBots === 'function') {
+      try {
+        const list = await dsh.listBots();
+        if (Array.isArray(list) && list.length && list.every(bot =>
+          typeof bot?.id === 'string' && bot.id.trim() && typeof bot.name === 'string' && bot.name.trim())) return list;
+      } catch (error) {
+        note('warn', '宿主名册调用失败，尝试本地宿主状态：' + String(error?.message ?? error));
+      }
+    }
+    return readHostBots()?.bots ?? [];
+  }
+
+  function wakeCrazyDispatcher() {
+    try { crazyDispatcher.wake(); } catch { /* best effort */ }
+  }
+
+  // 人工路径「上次分配」持久化（自动补位绝不经过这里）。保存成功后唤醒调度器。
+  async function rememberManualAssignee(task) {
+    try {
+      const roles = normalizeRoles((task && task.roles) || {});
+      if (!roles.owner.length && !roles.rd.length && !roles.qa.length) return;
+      await lastAssigneeStore.save(roles);
+      wakeCrazyDispatcher();
+    } catch (err) {
+      note('warn', 'last-assignee 持久化失败：' + (err instanceof Error ? err.message : String(err)));
+    }
+  }
+
+  // Serialize board writes with group admission; no host calls run under this gate.
+  const withBoardGate = (write, options) => crazyDispatcher.withBoardGate(write, options);
+
+  function updateBoardTask(id, patch, { confirmedGroup = false } = {}) {
+    return withBoardGate(checkDoing => {
+      const current = store.get(id);
+      if (current && current.status !== 'doing' && patch.status === 'doing') {
+        checkDoing({ taskId: id, consumeReservation: confirmedGroup });
+      }
+      return store.update(id, patch);
+    }, { mayEnterDoing: patch.status === 'doing' });
+  }
+
+  function createBoardTask(input) {
+    return withBoardGate(checkDoing => {
+      if (input.status === 'doing') checkDoing();
+      return store.create(input);
+    }, { mayEnterDoing: input.status === 'doing' });
+  }
+
+  // 桥接建群成功后的看板推进（调度器 markTaskDoing 与手动桥接路径共用）：
+  // 同群串行锁 + 锁内重验；todo→doing；done 且刚绑真实群 → 原子记待移群标记。
+  async function markTaskDoingFromBridge(payload) {
+    const id = String((payload && payload.taskId) ?? '');
+    if (!id) throw httpError('缺少任务 ID', 503, 'mini-board/unconfirmed');
+    const groupId = String((payload && payload.groupId) ?? '').trim();
+    if (!groupId) throw httpError('缺少真实群 ID', 503, 'mini-board/unconfirmed');
+    const spec = payload.spec && typeof payload.spec === 'object' ? payload.spec : {};
+    const roles = payload.roles && typeof payload.roles === 'object' ? payload.roles : { owner: [], rd: [], qa: [] };
+    const memberList = Array.isArray(payload.members) ? payload.members : [];
+    const memberNames = memberList.length
+      ? [...new Set(memberList.map((m) => String((m && m.name) ?? '')).filter(Boolean))]
+      : [...new Set([...(roles.owner || []), ...(roles.rd || []), ...(roles.qa || [])])];
+    const task = store.get(id);
+    const group = {
+      id: groupId,
+      name: String(spec.name || (task ? '[' + id + '] ' + task.title : id)).slice(0, 60),
+      url: '',
+      members: memberNames,
+      roles,
+      goal: payload.firstText || (task ? buildGroupGoal(task, basePath) : ''),
+      notice: typeof spec.notice === 'string' ? spec.notice : (task ? buildTaskNotice(task) : ''),
+      status: 'created',
+      createdAt: new Date().toISOString(),
+      goalSent: true,
+      sentAt: new Date().toISOString(),
+      requestId: String(payload.requestId || ''),
+    };
+    return withGroupLocksRevalidated(() => [store.get(id)?.groupId, groupId], async () => {
+      const latest = store.get(id);
+      if (!latest || (hasRealGroup(latest) && latest.groupId !== groupId)) {
+        throw httpError('首发已确认，任务或关联群已变更，待核对', 503, 'mini-board/unconfirmed');
+      }
+      const bindingPatch = { group, groupId, roles };
+      if (latest.status === 'todo') bindingPatch.status = 'doing';
+      if (latest.status === 'done' && hasRealGroup({ groupId, group })) {
+        bindingPatch.groupMovePending = {
+          groupId,
+          code: 'move_pending',
+          message: 'Awaiting group move to done section',
+          at: new Date().toISOString(),
+        };
+      }
+      let updated;
+      try {
+        updated = await updateBoardTask(id, bindingPatch, { confirmedGroup: true });
+      } catch (error) {
+        if (error?.code !== 'mini-board/conflict') throw error;
+        throw Object.assign(new Error('首发已确认，等待看板容量恢复', { cause: error }), { code: 'mini-board/unconfirmed' });
+      }
+      if (!updated) throw httpError('首发已确认，任务回写待核对', 503, 'mini-board/unconfirmed');
+      if (bindingPatch.groupMovePending) {
+        await retryGroupMove(store.get(id));
+      }
+      return store.get(id) ?? updated;
+    });
+  }
+
+  // 人类状态监视器：mode 变化（含启动首次）唤醒同一可合并调度器。只读，绝不写。
+  const humanStatusWatcher = createHumanStatusWatcher({
+    humanStatusFile: config.humanStatusFile,
+    onModeChange: ({ mode }) => {
+      note('info', '人类状态模式：' + String(mode));
+      wakeCrazyDispatcher();
+    },
+    logger: {
+      warn: (...args) => {
+        try { note('warn', args.map((a) => (typeof a === 'string' ? a : String(a))).join(' ')); } catch { /* noop */ }
+      },
+    },
+  });
+
+  // 疯狂补位调度器：全部依赖注入阶段二 A 锁定模块；宿主桥接缺失时包装层按
+  // mini-board/unavailable 拒绝（调度器据此安全释放/退避，绝不清零磁盘快照）。
+  const crazyDispatcher = createCrazyDispatcher({
+    humanStatus: {
+      readStatus: () => humanStatusWatcher.readStatus(),
+      readMode: () => humanStatusWatcher.readMode(),
+      isCrazy: () => humanStatusWatcher.isCrazy(),
+    },
+    listTasks: () => store.list(),
+    listBots: () => resolveBridgeRoster(),
+    lastAssigneeStore: { read: () => lastAssigneeStore.read() },
+    host: {
+      ensureMiniBoardRoom: (spec) => {
+        const bridge = getBridge();
+        if (!bridge) {
+          return Promise.reject(httpError('mini-board/unavailable: 宿主桥接未注入', 503, 'mini-board/unavailable'));
+        }
+        return Promise.resolve(bridge.ensureMiniBoardRoom(spec));
+      },
+      sendMiniBoardFirstMessage: (input) => {
+        const bridge = getBridge();
+        if (!bridge) {
+          return Promise.reject(httpError('mini-board/unavailable: 宿主桥接未注入', 503, 'mini-board/unavailable'));
+        }
+        return Promise.resolve(bridge.sendMiniBoardFirstMessage(input));
+      },
+    },
+    markTaskDoing: (payload) => markTaskDoingFromBridge(payload),
+    buildGroupName: (task) => ('[' + task.id + '] ' + task.title).slice(0, 60),
+    buildNotice: (task, resolved) => buildAssignedNotice(task, resolved.roles),
+    buildFirstMessage: (task, resolved) => buildGroupGoal({ ...task, roles: resolved.roles }, basePath),
+    onEvent: (event) => note('info', 'crazy-dispatcher ' + String((event && event.type) || '') + ((event && event.taskId) ? ' ' + event.taskId : '')),
+    logger: { info: () => {}, warn: () => {} },
+    reservationStore: {
+      read: () => reservationStore.read(),
+      write: (list) => reservationStore.write(list),
+    },
+  });
+  humanStatusWatcher.start();
+
+  let sweeping = false;
+  let lastSweepAt = 0;
+  // 进行中的巡检 promise（含启动首轮）：调用方可 await 等待在途轮次完成，
+  // 避免「启动轮未结束 → 显式触发被 sweeping 锁静默吞掉」的竞态。
+  let sweepDone = Promise.resolve();
+
+  // ---- 群同步与自动解散（2026-12-14，任务 t_ecebf9be）----
+
+  // 统一状态更新入口（2026-12-15，第 1 轮返修）：
+  // - doneAt 由服务端维护：外部 PATCH / mini_board_update 一律禁止直接写入（阻断 4）；
+  // - 先取同群串行锁（旧群+新群，字典序防死锁），锁内才落盘——重开/删除必须等待
+  //   在途解散/移群完成（阻断 2）；
+  // - 首次进入 done 且有真实群时，store.update 已在同一次原子落盘写入初始
+  //   groupMovePending（阻断 3）；本函数只负责调宿主移群并按结果清除/更新标记；
+  // - done 且无 pending 标记的纯补写不再重触发移群（非阻断 1）。
+  // 返回 { task, groupSync }：groupSync 为 null（无需同步）、
+  // {status:'synced'|'archived'}（成功）或 {status:'pending', code, message}（待重试）。
+  async function updateTaskAndSyncGroup(id, patch) {
+    // 阻断 4 修复（2026-12-15，第 1 轮返修）：doneAt 是解散计时基准，外部写入
+    // 一律显式拒绝（PATCH → 400，host 工具 → {error}），绝不静默剥离。
+    // 首次进入 done 由 store.update 按服务端当前时钟盖戳；历史存量 doneAt 保留。
+    if (patch && typeof patch === 'object' && Object.hasOwn(patch, 'doneAt')) {
+      throw new Error('doneAt 由服务端维护，不能通过外部接口写入');
+    }
+    // 收口修复（2026-12-15，第 3 轮）：groupMovePending 同样由服务端维护（仅建群
+    // 回写闭环内部写入）。外部 PATCH 显式携带该键一律拒绝，防止伪造待移群标记
+    // 诱导巡检把群移入 done 分组。
+    if (patch && typeof patch === 'object' && Object.hasOwn(patch, 'groupMovePending')) {
+      throw new Error('groupMovePending 由服务端维护，不能通过外部接口写入');
+    }
+    const before = store.get(id);
+    if (!before) return null;
+    // 阻断 2 修复（2026-12-15，第 1 轮返修）：锁必须先于落盘获取——否则重开/删除
+    // 会与在途解散并发写同一群，且落盘先于加锁存在资格校验被绕过的窗口。
+    // 阻断 1 修复（2026-12-15，第 2 轮收口）：动态锁重验——锁内按任务最新状态
+    // 重算所需锁集合，等待期间被换绑则释放旧锁按最新集合重取，绝不持旧锁落盘。
+    return withGroupLocksRevalidated(() => collectGroupLockIds(store.get(id), patch), async () => {
+      // 阻断 3 修复（2026-12-15，第 2 轮收口）+ 第 3 轮收口：doneAt 必须在锁内按
+      // 流转时刻的最新状态决定——存量 doing 任务残留的旧 doneAt 按当前时钟强制覆写
+      // （5 天解散计时以 doneAt 为准）；两条 done 请求并发排队时，先取锁者落盘 done
+      // 并盖戳，后取锁者锁内见 latest.status 已 done 严禁覆盖其已有 doneAt。盖戳
+      // 必须发生在持锁落盘时刻而非调用时刻——否则排队等待期间时钟已前进，时间戳错误。
+      const lockedBefore = store.get(id);
+      let lockedPatch = patch;
+      if (patch && typeof patch === 'object' && patch.status === 'done'
+        && lockedBefore && lockedBefore.status !== 'done') {
+        lockedPatch = { ...patch, doneAt: new Date().toISOString() };
+      }
+      // 第 4 轮收口（2026-12-15）：浏览器建群回写——done 任务经 PATCH 新绑定/换绑
+      // 真实 groupId（从无群绑定，或把 ready_spec/dispatched_cli 占位群换成真实群）
+      // 时，与服务端建群回写共用同一套原子回写逻辑：同一次 store.update 原子写入
+      // 初始 groupMovePending，随后的移群闭环按标记消费（锁内立即移群；失败/deleting
+      // 保留标记交巡检②重试，moved/unchanged 清除，missing 按归档确认）。本次从非
+      // done 进入 done 的情形已由 store.update 首次 done 原子块写入；store 换绑清除块
+      // 在群变化时重置 groupArchived（新群重新纳入解散监测），故新绑定天然非归档态；
+      // 群绑定未变的纯 result 补写不触发任何一项（非阻断 1 不变量）；占位群状态不算
+      // 真实群（hasRealGroup 排除 ready_spec/dispatched_cli），不记标记。
+      if (lockedBefore && lockedBefore.status === 'done'
+        && patch && typeof patch === 'object'
+        && (Object.hasOwn(patch, 'groupId') || Object.hasOwn(patch, 'group'))) {
+        const rawNextId = Object.hasOwn(patch, 'groupId')
+          ? patch.groupId
+          : (patch.group && typeof patch.group === 'object' ? patch.group.id : null);
+        const nextGroupId = typeof rawNextId === 'string'
+          ? rawNextId.trim()
+          : (rawNextId === null || rawNextId === undefined ? '' : String(rawNextId).trim());
+        const nextGroupStatus = Object.hasOwn(patch, 'group') && patch.group && typeof patch.group === 'object'
+          ? patch.group.status
+          : undefined;
+        const nextIsPlaceholder = nextGroupStatus === 'ready_spec' || nextGroupStatus === 'dispatched_cli';
+        if (nextGroupId !== '' && nextGroupId !== String(lockedBefore.groupId ?? '') && !nextIsPlaceholder) {
+          lockedPatch = {
+            ...lockedPatch,
+            groupMovePending: {
+              groupId: nextGroupId,
+              code: 'move_pending',
+              message: 'Awaiting group move to done section',
+              at: new Date().toISOString(),
+            },
+          };
+        }
+      }
+      const updated = await updateBoardTask(id, lockedPatch);
+      if (!updated) return null;
+      if (lockedBefore?.status !== updated.status && (lockedBefore?.status === 'doing' || updated.status === 'todo')) {
+        wakeCrazyDispatcher();
+      }
+      const latest = store.get(id);
+      if (!latest || !hasRealGroup(latest)) return { task: latest ?? updated, groupSync: null };
+      const groupId = latest.groupId.trim();
+      // 非阻断 1 修复（2026-12-15，第 1 轮返修）：仅在「本次首次进入 done（store.update
+      // 已原子写入 pending 标记）」或「已有有效 groupMovePending 待重试」时才移群；
+      // done 且无 pending 的纯补写严禁重触发（避免把用户手动移出 done 分组的群拉回）。
+      const pending = latest.groupMovePending;
+      if (!pending || typeof pending !== 'object') return { task: latest, groupSync: null };
+      if (String(pending.groupId ?? '').trim() !== groupId) {
+        // pending 指向其他群（换绑残留）→ 不移群，交由巡检阶段②按其口径清理。
+        return { task: latest, groupSync: null };
+      }
+      if (latest.status !== 'done') {
+        // 有 pending 但已非 done（等待重试期间被重开）→ 清除过期标记，不移群。
+        await withBoardGate(() => store.clearGroupMovePending(id));
+        return { task: store.get(id), groupSync: null };
+      }
+      const current = latest;
+      const roster = rosterService;
+      if (!roster) {
+        await markPending(id, current, { code: 'roster_unavailable', message: 'dsBotRoster 服务不可用，移群待巡检重试' });
+        return { task: store.get(id), groupSync: pendingSync('roster_unavailable', 'dsBotRoster 服务不可用，移群待巡检重试') };
+      }
+      let result;
+      try {
+        result = await roster.moveRoomToSection(groupId, 'done');
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        await markPending(id, current, { code: 'move_failed', message: '移群失败：' + message });
+        return { task: store.get(id), groupSync: pendingSync('move_failed', '移群失败：' + message) };
+      }
+      if (!result || typeof result !== 'object' || !['moved', 'unchanged', 'missing', 'deleting'].includes(result.status)) {
+        await markPending(id, current, { code: 'bad_response', message: '宿主返回了无法识别的移群结果' });
+        return { task: store.get(id), groupSync: pendingSync('bad_response', '宿主返回了无法识别的移群结果') };
+      }
+      if (result.status === 'moved' || result.status === 'unchanged') {
+        await withBoardGate(() => store.clearGroupMovePending(id));
+        return { task: store.get(id), groupSync: { status: 'synced', groupId } };
+      }
+      if (result.status === 'missing') {
+        // 群里不存在该群记录 → 视为已归档，宿主权威确认（校验 groupId/doneAt）。
+        try {
+          await withBoardGate(() => store.confirmGroupArchived(id, { groupId, doneAt: String(current.doneAt ?? '') }, {
+            groupId,
+            groupName: String(current.group?.name ?? result.room?.name ?? ''),
+            confirmedAt: new Date().toISOString(),
+            result: { status: 'missing' },
+          }));
+          note('info', '任务 ' + id + ' 的关联群 ' + groupId + ' 已不存在，已按归档确认同步');
+          return { task: store.get(id), groupSync: { status: 'archived', groupId } };
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          await markPending(id, current, { code: 'archive_confirm_failed', message: '归档确认失败：' + message });
+          return { task: store.get(id), groupSync: pendingSync('archive_confirm_failed', '归档确认失败：' + message) };
+        }
+      }
+      // deleting：群正在解散中 → 保留 done，标记待重试，由巡检收敛。
+      await markPending(id, current, { code: 'deleting', message: '群正在解散中，移群待巡检重试' });
+      return { task: store.get(id), groupSync: pendingSync('deleting', '群正在解散中，移群待巡检重试') };
+    });
+  }
+
+  function pendingSync(code, message) {
+    return { status: 'pending', code, message };
+  }
+
+  async function markPending(id, task, info) {
+    await withBoardGate(() => store.markGroupMovePending(id, {
+      groupId: task.groupId,
+      code: info.code,
+      message: info.message,
+      at: new Date().toISOString(),
+    }));
+    note('warn', '任务 ' + id + ' 移群待重试（' + info.code + '）：' + info.message);
+  }
+
+  // 重试一个待移群任务（巡检阶段②用）。返回处理结果字符串或 null。
+  async function retryGroupMove(task) {
+    const pending = task.groupMovePending;
+    if (!pending || typeof pending !== 'object') return null;
+    const groupId = String(pending.groupId ?? '').trim();
+    const current = store.get(task.id);
+    if (!current || !hasRealGroup(current) || current.groupId.trim() !== groupId) {
+      // 换绑/解绑 → 过期重试标记直接清除（update() 已清，这里双保险）。
+      if (current) await withBoardGate(() => store.clearGroupMovePending(current.id));
+      return null;
+    }
+    if (current.status !== 'done') {
+      await withBoardGate(() => store.clearGroupMovePending(current.id));
+      return null;
+    }
+    const roster = rosterService;
+    if (!roster) return null;
+    let result;
+    try {
+      result = await roster.moveRoomToSection(groupId, 'done');
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      note('warn', '重试移群失败（任务 ' + task.id + '，群 ' + groupId + '）：' + message);
+      return null;
+    }
+    if (!result || typeof result !== 'object') {
+      note('warn', '重试移群返回无法识别的结果（任务 ' + task.id + '，群 ' + groupId + '）');
+      return null;
+    }
+    if (result.status === 'moved' || result.status === 'unchanged') {
+      await withBoardGate(() => store.clearGroupMovePending(task.id));
+      note('info', '任务 ' + task.id + ' 的关联群 ' + groupId + ' 已移入 done 分组（巡检重试成功）');
+      return 'moved';
+    }
+    if (result.status === 'missing') {
+      await withBoardGate(() => store.confirmGroupArchived(task.id, { groupId, doneAt: String(current.doneAt ?? '') }, {
+        groupId,
+        groupName: String(current.group?.name ?? ''),
+        confirmedAt: new Date().toISOString(),
+        result: { status: 'missing' },
+      }));
+      note('info', '任务 ' + task.id + ' 的关联群 ' + groupId + ' 已不存在，已按归档确认同步（巡检重试）');
+      return 'archived';
+    }
+    // deleting / 其他：保留待重试标记，下轮再试。
+    return null;
+  }
+
+  // 防重入的巡检（异步）：严格顺序——
+  // ① 现有解散对账 → ② 重试待移群任务 → ③ 查验并自动解散超 5 天关联群及回写
+  // → ④ 带独立保护的 7 天清理。单任务错误隔离，任一步失败不影响看板可用性。
+  async function runMaintenanceSweep() {
+    if (sweeping) return sweepDone;
+    sweeping = true;
+    sweepDone = (async () => {
+    try {
+      // ① 解散对账（行为与既有版本一致）。
+      try {
+        const rooms = readHostRooms();
+        if (rooms !== null) {
+          const reconciled = await withBoardGate(() => store.reconcileArchivedGroups(rooms));
+          const archived = reconciled.changes.filter((change) => change.type === 'group-archived').map((change) => change.id);
+          if (archived.length > 0) note('info', '群已解散，相关任务自动置 done：' + archived.join(', '));
+        }
+      } catch (err) {
+        note('warn', '解散对账失败：' + (err instanceof Error ? err.message : String(err)));
+      }
+      // ② 重试待移群任务（逐任务错误隔离 + 同群串行锁；阻断 2 修复：重试与新
+      // PATCH/DELETE 不得并发操作同一群，锁内重读最新状态后再重试）。
+      try {
+        const pendingTasks = store.tasks.filter((task) => task.groupMovePending && hasRealGroup(task));
+        for (const task of pendingTasks) {
+          try {
+            // 阻断 1 修复（2026-12-15，第 2 轮收口）：所需锁集合按最新任务状态
+            // 动态重算——等待锁期间任务被换绑/清除标记时，释放旧锁重取或锁内跳过。
+            await withGroupLocksRevalidated(
+              () => {
+                const cur = store.get(task.id);
+                if (!cur || !cur.groupMovePending) return [];
+                return [cur.groupMovePending.groupId, cur.groupId];
+              },
+              async () => {
+                const fresh = store.get(task.id);
+                if (fresh && fresh.groupMovePending) await retryGroupMove(fresh);
+              },
+            );
+          } catch (err) {
+            note('warn', '重试移群异常（任务 ' + task.id + '）：' + (err instanceof Error ? err.message : String(err)));
+          }
+        }
+      } catch (err) {
+        note('warn', '待移群重试阶段失败：' + (err instanceof Error ? err.message : String(err)));
+      }
+      // ③ 超 5 天关联群自动解散（逐组错误隔离，锁内串行）。
+      try {
+        const roster = rosterService;
+        if (roster) {
+          const { candidates, warnings } = store.dissolveCandidates();
+          for (const warning of warnings) {
+            if (warning.code === 'under-five-days') continue;
+            note('warn', '群解散扫描告警（' + warning.code + '）：' + warning.message);
+          }
+          for (const candidate of candidates) {
+            try {
+              await withGroupLock(candidate.groupId, async () => {
+                // 阻断 2 修复（2026-12-15，第 1 轮返修）：候选只是进锁前的快照。
+                // 锁内必须重新读取最新状态并重验全部解散资格（全部引用 done、
+                // doneAt 合法且非未来、最晚 doneAt 严格 > 5 天），任一不满足即放弃。
+                const recheck = store.dissolveCandidates(Date.now(), GROUP_DISSOLVE_AFTER_MS);
+                const alive = recheck.candidates.find((c) => c.groupId === candidate.groupId);
+                if (!alive) {
+                  note('info', '群 ' + candidate.groupId + ' 锁内重验不再满足解散资格（等待锁期间状态已变化），跳过本次解散');
+                  return;
+                }
+                const refs = store.tasks.filter((task) => hasRealGroup(task) && task.groupId === candidate.groupId);
+                if (refs.length === 0) return;
+                const first = refs[0];
+                await withBoardGate(() => store.recordGroupDissolve(first.id, {
+                  groupId: alive.groupId,
+                  groupName: alive.groupName,
+                  doneAt: alive.doneAt,
+                  attemptAt: new Date().toISOString(),
+                }));
+                let result;
+                try {
+                  result = await roster.deleteRoomIfIdle(candidate.groupId);
+                } catch (err) {
+                  const message = err instanceof Error ? err.message : String(err);
+                  note('warn', '解散群失败（群 ' + candidate.groupId + '）：' + message + '，下轮巡检重试');
+                  return;
+                }
+                if (!result || typeof result !== 'object' || !['deleted', 'missing', 'deferred'].includes(result.status)) {
+                  note('warn', '解散群返回无法识别的结果（群 ' + candidate.groupId + '），下轮巡检重试');
+                  return;
+                }
+                if (result.status === 'deferred') {
+                  // 顺延原因写入解散审计（下轮重试时覆盖更新），绝不静默。
+                  try {
+                    await withBoardGate(() => store.recordGroupDissolve(first.id, {
+                      groupId: alive.groupId,
+                      groupName: alive.groupName,
+                      doneAt: alive.doneAt,
+                      attemptAt: new Date().toISOString(),
+                    }, { status: 'deferred', reason: String(result.reason ?? 'unknown') }));
+                  } catch (err) {
+                    note('warn', '解散审计回写失败（群 ' + candidate.groupId + '）：' + (err instanceof Error ? err.message : String(err)));
+                  }
+                  note('info', '群 ' + candidate.groupId + ' 顺延解散（' + String(result.reason ?? 'unknown') + '），下轮巡检重试');
+                  return;
+                }
+                // deleted / missing → 对全部引用任务做宿主权威归档确认。
+                for (const task of refs) {
+                  if (task.status !== 'done') continue;
+                  try {
+                    await withBoardGate(() => store.confirmGroupArchived(task.id, { groupId: alive.groupId, doneAt: String(task.doneAt ?? '') }, {
+                      groupId: alive.groupId,
+                      groupName: alive.groupName,
+                      attemptAt: new Date().toISOString(),
+                      result: result.status === 'deleted'
+                        ? { status: 'deleted', id: String(result.id ?? candidate.groupId), name: String(result.name ?? ''), deletedAt: String(result.deletedAt ?? '') }
+                        : { status: 'missing' },
+                    }));
+                  } catch (err) {
+                    note('warn', '归档确认回写失败（任务 ' + task.id + '，群 ' + candidate.groupId + '）：' + (err instanceof Error ? err.message : String(err)));
+                  }
+                }
+                note('info', '已解散超过 5 天的关联群：' + candidate.groupId + (result.status === 'deleted' ? '（' + String(result.name ?? '') + '）' : '（宿主已无此群）'));
+              });
+            } catch (err) {
+              note('warn', '解散群 ' + candidate.groupId + ' 异常：' + (err instanceof Error ? err.message : String(err)) + '，下轮巡检重试');
+            }
+          }
+        }
+      } catch (err) {
+        note('warn', '自动解散阶段失败：' + (err instanceof Error ? err.message : String(err)));
+      }
+      // ④ 7 天清理（带独立保护）。
+      try {
+        const swept = await withBoardGate(() => store.sweepExpiredDone());
+        if (swept.skippedInvalid.length > 0) {
+          note('warn', '以下 done 任务缺少可解析时间戳，已跳过清理：' + swept.skippedInvalid.join(', '));
+        }
+        if (swept.removed.length > 0) note('info', '已清理超过 7 天的 done 任务：' + swept.removed.join(', '));
+      } catch (err) {
+        note('warn', 'done 任务清理失败：' + (err instanceof Error ? err.message : String(err)));
+      }
+    } finally {
+      sweeping = false;
+      lastSweepAt = Date.now();
+      // 阶段二 B-2：巡检结束也是唤醒触发点（在途预留对账 / 容量自然收敛）。
+      wakeCrazyDispatcher();
+    }
+    })();
+    return sweepDone;
+  }
+
+  // 读接口兜底触发（节流 3s）：看板开着就顺带做一次维护。
+  function maybeSweepOnRead() {
+    if (Date.now() - lastSweepAt < SWEEP_THROTTLE_MS) return;
+    runMaintenanceSweep();
+  }
+
+  // 启动立即跑一次 + 每 5 分钟一次；插件卸载时清定时器。
+  try {
+    runMaintenanceSweep();
+  } catch {
+    /* 已在 runMaintenanceSweep 内部兜底 */
+  }
+  const sweepTimer = setInterval(() => runMaintenanceSweep(), SWEEP_INTERVAL_MS);
+  if (typeof sweepTimer.unref === 'function') sweepTimer.unref();
+  if (typeof ctx?.effect === 'function') {
+    ctx.effect(() => () => {
+      try { clearInterval(sweepTimer); } catch { /* best effort */ }
+    }, 'dsh-mini-board: sweep timer');
+  }
+
+  // ---- 群公告写入（2026-12-14，用户需求：拉群即写群公告，不建 group_goal）----
+  //
+  // 宿主事实（只读核实）：
+  // - POST /api/bot { endpoint: 'create-room' } 只透传 members/name/avatar/section/sectionId/admin
+  //   （ds-bot/src/host/channel.js 的 create-room 分支）→ **不接收 notice，传了也被丢弃**；
+  // - POST /api/bot { endpoint: 'update-room' } 接收 notice（同一文件 update-room 分支）→ 唯一写入口；
+  // - 底层 rt.createRoom 本身支持 notice（roster.js createRoom 参数），但网页端这条路径不透传。
+  // 因此：建群成功后必须补调一次 update-room 写入群公告。
+  //
+  // 为什么由插件服务端代劳：浏览器侧再发一次 /api/bot 会改变既有调用序列
+  // （原有黄金回归锁死了 ['state','create-room','send']），而服务端与宿主同进程，
+  // 可以用入站请求的 Host/cookie 原样转发一次本地调用。
+  // cookie 按 Host authority 绑定（dsh-webui-auth 说明），所以 Host 必须原样带过。
+
+  function hostBotApiError(payload, status) {
+    const error = payload && payload.error;
+    if (typeof error === 'string' && error !== '') return error;
+    if (error && typeof error.message === 'string' && error.message !== '') return error.message;
+    return '宿主 API 返回 HTTP ' + status;
+  }
+
+  function postHostBotApi(req, payload) {
+    const socket = req && req.socket;
+    const port = socket && Number.isInteger(socket.localPort) ? socket.localPort : 0;
+    if (port <= 0) {
+      return Promise.resolve({ ok: false, status: 0, error: '宿主 API 地址不可用（本地请求上下文缺失）' });
+    }
+    const headers = (req && req.headers) || {};
+    const host = typeof headers.host === 'string' ? headers.host : '';
+    const cookie = typeof headers.cookie === 'string' ? headers.cookie : '';
+    if (host === '' || cookie === '') {
+      return Promise.resolve({ ok: false, status: 0, error: '缺少宿主会话凭据，无法写入群公告' });
+    }
+    const body = JSON.stringify(payload);
+    const requestHeaders = {
+      'content-type': 'application/json',
+      'content-length': Buffer.byteLength(body),
+      host,
+      cookie,
+    };
+    for (const key of ['origin', 'referer', 'user-agent']) {
+      const value = headers[key];
+      if (typeof value === 'string' && value !== '') requestHeaders[key] = value;
+    }
+    return new Promise((resolve) => {
+      const request = http.request(
+        { host: '127.0.0.1', port, method: 'POST', path: '/api/bot', headers: requestHeaders },
+        (response) => {
+          const chunks = [];
+          response.on('data', (chunk) => chunks.push(chunk));
+          response.on('end', () => {
+            const text = Buffer.concat(chunks).toString('utf8');
+            let parsed = null;
+            try { parsed = JSON.parse(text); } catch { parsed = null; }
+            const status = response.statusCode || 0;
+            if (parsed && parsed.ok === true) resolve({ ok: true, status, value: parsed.value });
+            else resolve({ ok: false, status, error: hostBotApiError(parsed, status) });
+          });
+        },
+      );
+      request.on('error', (err) => {
+        resolve({ ok: false, status: 0, error: '调用宿主 API 失败：' + (err instanceof Error ? err.message : String(err)) });
+      });
+      request.setTimeout(5000, () => { request.destroy(new Error('宿主 API 调用超时')); });
+      request.end(body);
+    });
+  }
+
+  async function writeGroupNotice(req, groupId, notice) {
+    const result = await postHostBotApi(req, { endpoint: 'update-room', payload: { id: groupId, notice } });
+    if (result.ok === true) return { written: true, status: result.status, error: '' };
+    return { written: false, status: result.status, error: String(result.error || '未知错误') };
+  }
+
+  // Bot 名册解析（单一真源，2026-12-14 缺陷修复 2）：/api/meta 与服务端建群
+  // 必须严格采用完全一致的名册优先级，两条路径共用 resolveBotRoster() 唯一实现：
+  // 1) 宿主注入的 dsh.listBots()（有效非空名册才采纳）；
+  // 2) 宿主 state.json 的 bots 字典（readHostBotsFile，与宿主 list_bots 同源，只读）
+  //    ——本部署的实际路径；
+  // 3) config.bots 显式兜底名单 → DEFAULT_BOTS。
+  // 各级都必须给出宿主真实注册名（如 'Chief'），大小写错会让看板选人时报「找不到 Bot」。
+  // 旧实现 /api/meta 优先 dsh.listBots()、建群却优先读 state.json：listBots() 返回
+  // 只在服务中存在的 Bot 时，下拉可选但建群 400——两条路径的名册必须同源。
+  async function resolveBotRoster() {
     try {
       const dsh = getDshService();
       if (dsh && typeof dsh.listBots === 'function') {
         const list = await dsh.listBots();
-        if (Array.isArray(list) && list.length) {
-          return list.map((b) => (typeof b === 'string' ? b : b.name || b.id)).filter(Boolean);
+        if (Array.isArray(list)) {
+          // 先过滤无效条目（{} / 空名 / 非对象）再采纳：只有拿到**有效非空**名册
+          // 才用它，否则继续回退——空名册会被读成「团队里一个 Bot 都没有」，
+          // 把真实 Bot 全部从选人列表里抹掉，比报错更坏。
+          const names = extractBotNames(list);
+          if (names.length > 0) return names.map((name) => ({ id: '', name }));
         }
       }
     } catch {
-      // 宿主未提供或调用失败时回退到静态配置
+      // 宿主未提供或调用失败：继续走 state.json 名册
     }
-    return config.bots;
+    const host = readHostBots();
+    if (host !== null && host.bots.length > 0) return host.bots;
+    const configured = extractBotNames(config.bots);
+    if (configured.length > 0) return configured.map((name) => ({ id: '', name }));
+    // 兜底名单恒非空：名册绝不为空。
+    return DEFAULT_BOTS.map((name) => ({ id: '', name }));
+  }
+
+  // /api/meta 的选人选项：与服务端建群同源（resolveBotRoster），仅形态不同（纯名字数组）。
+  async function resolveAvailableBots() {
+    const roster = await (bridgeAvailable() ? resolveBridgeRoster() : resolveBotRoster());
+    return roster.map((bot) => bot.name);
   }
 
   async function dispatchToBot(task) {
-    if (!task.assignee) {
-      return store.update(task.id, { dispatchStatus: 'idle' });
-    }
+    if (!task.assignee) return updateBoardTask(task.id, { dispatchStatus: 'idle' });
     const prompt = buildBotPrompt(task, basePath);
-
     const dsh = getDshService();
-    if (dsh && typeof dsh.dispatch === 'function') {
-      try {
+    const dispatch = dsh && typeof dsh.dispatch === 'function';
+    if (!dispatch && !config.dispatchCommand) return updateBoardTask(task.id, { dispatchStatus: 'queued' });
+    let admitted;
+    if (task.status === 'todo') {
+      admitted = await withBoardGate(checkDoing => {
+        if (store.get(task.id)?.status !== 'todo') return null;
+        checkDoing({ taskId: task.id });
+        return store.update(task.id, { status: 'doing' });
+      }, { mayEnterDoing: true });
+      if (!admitted) throw httpError('派发前任务状态已变更', 409, 'mini-board/conflict');
+    }
+    try {
+      if (dispatch) {
         await dsh.dispatch({ bot: task.assignee, prompt, taskId: task.id });
-        return store.update(task.id, {
-          status: task.status === 'todo' ? 'doing' : task.status,
-          dispatchStatus: 'dispatched',
-        });
-      } catch (err) {
-        return store.update(task.id, { dispatchStatus: 'failed', result: '派发失败: ' + err.message });
+      } else {
+        const cmd = config.dispatchCommand
+          .replaceAll('{{id}}', task.id)
+          .replaceAll('{{bot}}', task.assignee)
+          .replaceAll('{{title}}', JSON.stringify(task.title))
+          .replaceAll('{{prompt}}', JSON.stringify(prompt));
+        const child = spawn(cmd, { shell: true, detached: true, stdio: 'ignore' });
+        child.unref();
       }
+    } catch (error) {
+      const failed = await withBoardGate(() => store.update(task.id, {
+        ...(admitted && store.get(task.id) === admitted ? { status: 'todo' } : {}),
+        dispatchStatus: 'failed',
+        result: '派发失败: ' + error.message,
+      }));
+      wakeCrazyDispatcher();
+      return failed;
     }
-
-    if (config.dispatchCommand) {
-      const cmd = config.dispatchCommand
-        .replaceAll('{{id}}', task.id)
-        .replaceAll('{{bot}}', task.assignee)
-        .replaceAll('{{title}}', JSON.stringify(task.title))
-        .replaceAll('{{prompt}}', JSON.stringify(prompt));
-      const child = spawn(cmd, { shell: true, detached: true, stdio: 'ignore' });
-      child.unref();
-      return store.update(task.id, {
-        status: task.status === 'todo' ? 'doing' : task.status,
-        dispatchStatus: 'dispatched',
-      });
-    }
-
-    return store.update(task.id, { dispatchStatus: 'queued' });
+    return updateBoardTask(task.id, { dispatchStatus: 'dispatched' });
   }
 
   async function createGroupForTask(task, options = {}) {
-    if (options.roles) {
-      task = store.update(task.id, { roles: options.roles });
+    const current = store.get(task.id);
+    if (!current) throw httpError('任务已不存在', 409, 'mini-board/conflict');
+    if (hasRealGroup(current)) {
+      if (current.group?.status === 'created_unsent') {
+        throw httpError('任务已有未确认首发的历史群，请在宿主核对原群', 409, 'mini-board/conflict');
+      }
+      return current;
     }
-    const roles = normalizeRoles(task.roles || {});
-    const members = collectUniqueMembers(task);
-    if (!members.length) {
-      throw new Error('请至少选择一个 Owner / RD / QA Bot 后再创建群');
-    }
-
-    const groupName = String(options.groupName || '[' + task.id + '] ' + task.title).slice(0, 60);
-    const goal = buildGroupGoal(task, basePath);
-    const now = new Date().toISOString();
-
-    // 方案 A 修复（2026-12-13，用户拍板）：仅识别宿主 dsh 服务的 createGroup。
-    // 旧 ctx.group?.create 兜底是类型混淆——ctx.group 实为 cordis loader 的 Group
-    // （packages/boot/app-boot/src/index.ts:787 ctx.loader.builtins.group = Group），
-    // 不是聊天群服务；把群参数传给它会直接抛错 → 400。宿主未暴露建群 API 时，
-    // 显式落到下方 ready_spec 分支，不再伪装建群。
-    // P0 修复（2026-12-13）：dsh 一律经 getDshService() 懒注入获取，绝不裸读
-    // ctx.dsh（Cordis 严格 Proxy 会抛 cannot get property "dsh" without inject）。
-    const dsh = getDshService();
-    const hostCreateGroup =
-      (dsh && typeof dsh.createGroup === 'function' && dsh.createGroup.bind(dsh)) ||
-      null;
-
-    if (hostCreateGroup) {
-      const created = await hostCreateGroup({
-        name: groupName,
-        members,
-        roles,
-        goal,
-        taskId: task.id,
-      });
-      const group = {
-        id: created?.id || 'grp_' + crypto.randomBytes(4).toString('hex'),
-        name: created?.name || groupName,
-        url: created?.url || '',
-        members,
-        roles,
-        goal,
-        status: 'created',
-        createdAt: now,
+    if (!bridgeAvailable()) throw httpError('宿主桥接服务不可用', 503, 'mini-board/unavailable');
+    const roster = await resolveBridgeRoster();
+    if (!roster.length) throw httpError('宿主名册不可用', 503, 'mini-board/unavailable');
+    const rawRoles = normalizeRoles(options.roles || current.roles || {});
+    if (!rawRoles.owner.length && current.assignee) rawRoles.owner = [current.assignee];
+    let roles;
+    try {
+      roles = {
+        owner: canonicalizeBotNames(roster, rawRoles.owner),
+        rd: canonicalizeBotNames(roster, rawRoles.rd),
+        qa: canonicalizeBotNames(roster, rawRoles.qa),
       };
-      return store.update(task.id, {
-        group,
-        status: task.status === 'todo' ? 'doing' : task.status,
-      });
+    } catch (error) {
+      throw Object.assign(new Error(error.message, { cause: error }), { code: 'mini-board/invalid' });
     }
-
-    if (config.createGroupCommand) {
-      const cmd = config.createGroupCommand
-        .replaceAll('{{id}}', task.id)
-        .replaceAll('{{name}}', JSON.stringify(groupName))
-        .replaceAll('{{members}}', JSON.stringify(members.join(',')))
-        .replaceAll('{{owner}}', JSON.stringify(roles.owner.join(',')))
-        .replaceAll('{{rd}}', JSON.stringify(roles.rd.join(',')))
-        .replaceAll('{{qa}}', JSON.stringify(roles.qa.join(',')))
-        .replaceAll('{{goal}}', JSON.stringify(goal));
-      const child = spawn(cmd, { shell: true, detached: true, stdio: 'ignore' });
-      child.unref();
-      const group = {
-        id: 'grp_' + crypto.randomBytes(4).toString('hex'),
-        name: groupName,
-        url: '',
-        members,
-        roles,
-        goal,
-        status: 'dispatched_cli',
-        createdAt: now,
-      };
-      return store.update(task.id, {
-        group,
-        status: task.status === 'todo' ? 'doing' : task.status,
-      });
+    const byName = new Map(roster.map(bot => [bot.name.trim(), bot]));
+    const members = [...new Map([...roles.owner, ...roles.rd, ...roles.qa].map(name => {
+      const bot = byName.get(name);
+      return [bot.id, bot];
+    })).values()];
+    if (!roles.owner.length || members.length < 2 || members.length > 12 || members.some(bot => bot.private === true)) {
+      throw httpError('请选有效 Owner 及 2 至 12 位可入群的不同 Bot', 400, 'mini-board/invalid');
     }
-
-    const group = {
-      id: 'grp_' + crypto.randomBytes(4).toString('hex'),
-      name: groupName,
-      url: '',
-      members,
-      roles,
-      goal,
-      status: 'ready_spec',
-      note: '宿主未暴露建群 API，仅生成建群规格，未实际建群',
-      createdAt: now,
+    const chosen = { ...current, roles };
+    const spec = {
+      taskId: current.id,
+      name: String(options.groupName || '[' + current.id + '] ' + current.title).slice(0, 60),
+      memberIds: members.map(bot => bot.id),
+      adminId: byName.get(roles.owner[0]).id,
+      notice: buildAssignedNotice(chosen, roles),
     };
-    return store.update(task.id, {
-      group,
-      status: task.status === 'todo' ? 'doing' : task.status,
+    await crazyDispatcher.createManualGroup(current, {
+      spec, firstText: buildGroupGoal(chosen, basePath), roles,
+      members: members.map(({ id, name }) => ({ id, name })),
     });
+    const updated = store.get(current.id);
+    await rememberManualAssignee(updated);
+    wakeCrazyDispatcher();
+    return updated;
   }
 
   /**
@@ -357,25 +1164,37 @@ export function apply(ctx, userConfig = {}) {
 
       if (method === 'GET' && subPath === '/api/meta') {
         const bots = await resolveAvailableBots();
-        sendJson(res, 200, { bots, statuses: VALID_STATUSES, basePath });
+        // 阶段二 B-2：增量返回服务端「上次分配」记忆与宿主桥接可用性（既有断言
+        // 只查 bots/statuses，增量字段向后兼容）。
+        let lastAssignee = null;
+        try { lastAssignee = lastAssigneeStore.read(); } catch { lastAssignee = null; }
+        sendJson(res, 200, {
+          bots,
+          statuses: VALID_STATUSES,
+          basePath,
+          lastAssignee,
+          hostBridge: { enabled: bridgeAvailable() },
+        });
         return true;
       }
 
       if (method === 'GET' && subPath === '/api/tasks') {
         const status = fullUrl.searchParams.get('status') || undefined;
         const assignee = fullUrl.searchParams.get('assignee') || undefined;
+        maybeSweepOnRead();
         sendJson(res, 200, { tasks: store.list({ status, assignee }) });
         return true;
       }
 
       if (method === 'POST' && subPath === '/api/tasks') {
         const body = await readJsonBody(req);
-        let task = store.create({
+        const requestedStatus = body.status || 'todo';
+        let task = await createBoardTask({
           title: body.title,
           description: body.description,
           assignee: body.assignee,
           roles: body.roles,
-          status: body.status || 'todo',
+          status: body.autoCreateGroup && requestedStatus === 'doing' ? 'todo' : requestedStatus,
           source: body.source || 'localhost-api',
         });
         if (body.autoCreateGroup) {
@@ -383,6 +1202,9 @@ export function apply(ctx, userConfig = {}) {
         } else if (body.autoDispatch && task.assignee) {
           task = await dispatchToBot(task);
         }
+        // 阶段二 B-2：人工建单成功 → 持久化「上次分配」并唤醒调度器。
+        if (!body.autoCreateGroup) await rememberManualAssignee(task);
+        wakeCrazyDispatcher();
         sendJson(res, 201, { task });
         return true;
       }
@@ -396,15 +1218,43 @@ export function apply(ctx, userConfig = {}) {
         }
         const body = await readJsonBody(req);
         const updated = await createGroupForTask(task, body);
-        // 方案 A 修复（2026-12-13）：显式 200 + 状态说明，消除 400 与假绿。
-        const groupStatus = updated?.group?.status;
-        const message =
-          groupStatus === 'ready_spec'
-            ? '仅生成建群规格（宿主未暴露建群 API），未实际建群'
-            : groupStatus === 'dispatched_cli'
-              ? '已派发建群 CLI 命令，实际建群结果以该命令为准'
-              : undefined;
-        sendJson(res, 200, message ? { task: updated, group: updated.group, message } : { task: updated, group: updated.group });
+        sendJson(res, 200, { task: updated, group: updated.group });
+        return true;
+      }
+
+      // 群公告写入（2026-12-14）：建群成功后补写群公告，不建 group_goal。
+      // 公告正文由服务端按固定格式自行生成（buildTaskNotice），不信任客户端文本。
+      const noticeMatch = subPath.match(/^\/api\/tasks\/([^/]+)\/notice$/);
+      if (method === 'POST' && noticeMatch) {
+        const id = decodeURIComponent(noticeMatch[1]);
+        const task = store.get(id);
+        if (!task) {
+          sendJson(res, 404, { error: 'task not found' });
+          return true;
+        }
+        const body = await readJsonBody(req);
+        const groupId = String(body.groupId ?? task.groupId ?? '').trim();
+        if (groupId === '') {
+          sendJson(res, 400, { error: '缺少 groupId，无法写入群公告' });
+          return true;
+        }
+        const notice = buildTaskNotice(task);
+        const result = await writeGroupNotice(req, groupId, notice);
+        const group = Object.assign({}, task.group || {}, {
+          id: groupId,
+          notice,
+          noticeError: result.written ? '' : result.error,
+        });
+        // 阻断 2 修复（2026-12-15，第 1 轮返修）：绑定群同样经同群串行锁（旧群+目标群，
+        // 字典序防死锁）；阻断 1 修复（2026-12-15，第 2 轮收口）：锁内按最新任务状态重验。
+        const updated = await withGroupLocksRevalidated(() => [store.get(id)?.groupId, groupId], () => updateBoardTask(id, { group, groupId }));
+        sendJson(res, 200, {
+          task: updated,
+          written: result.written,
+          error: result.written ? '' : result.error,
+          status: result.status,
+          notice,
+        });
         return true;
       }
 
@@ -429,20 +1279,31 @@ export function apply(ctx, userConfig = {}) {
             sendJson(res, 400, { error: '任务更新内容必须是 JSON 对象' });
             return true;
           }
-          const updated = store.update(id, body);
-          if (!updated) {
+          const synced = await updateTaskAndSyncGroup(id, body);
+          if (!synced) {
             sendJson(res, 404, { error: 'task not found' });
             return true;
           }
-          sendJson(res, 200, { task: updated });
+          // 阶段二 B-2：人工 PATCH 携带 roles 成功 → 持久化「上次分配」；任务状态
+          // 变化（含脱离 doing / 转回 todo）→ 唤醒疯狂补位调度器。
+          if (body && typeof body === 'object' && body.roles) {
+            await rememberManualAssignee(store.get(id));
+          }
+          wakeCrazyDispatcher();
+          sendJson(res, 200, { task: synced.task, groupSync: synced.groupSync });
           return true;
         }
         if (method === 'DELETE') {
-          const ok = store.remove(id);
+          // 阻断 2 修复（2026-12-15，第 1 轮返修）：删除任务必须经同群串行锁——
+          // 等待在途解散/移群同步完成后再删，避免并发写宿主与回写落空；阻断 1
+          // 修复（2026-12-15，第 2 轮收口）：锁内按最新任务状态重验所需锁集合。
+          const ok = await withGroupLocksRevalidated(() => [store.get(id)?.groupId], () => withBoardGate(() => store.remove(id)));
           if (!ok) {
             sendJson(res, 404, { error: 'task not found' });
             return true;
           }
+          // 阶段二 B-2：删除任务释放容量 → 唤醒疯狂补位调度器对账。
+          wakeCrazyDispatcher();
           sendJson(res, 200, { deleted: true, id });
           return true;
         }
@@ -451,7 +1312,12 @@ export function apply(ctx, userConfig = {}) {
       sendJson(res, 404, { error: 'not found' });
       return true;
     } catch (err) {
-      sendJson(res, 400, { error: err.message || 'bad request' });
+      // 阶段二 B-2：桥接错误码 → HTTP 映射（invalid→400、conflict/cancelled→409、
+      // room-gone→410、unavailable/unconfirmed→503）；显式 httpStatus 优先；
+      // 无码 legacy 错误保持 400。
+      const explicitStatus = Number.isInteger(err && err.httpStatus) ? err.httpStatus : 0;
+      const mappedStatus = bridgeStatusFromCode(err && typeof err === 'object' ? String(err.code || '') : '');
+      sendJson(res, explicitStatus || mappedStatus || 400, { error: err.message || 'bad request', ...(mappedStatus ? { code: err.code } : {}) });
       return true;
     }
   }
@@ -515,6 +1381,7 @@ export function apply(ctx, userConfig = {}) {
               output: { schema: { type: 'string' }, render },
               async execute(args = {}) {
                 try {
+                  maybeSweepOnRead();
                   const tasks = store.list({
                     assignee: args.assignee !== undefined && args.assignee !== null && args.assignee !== '' ? String(args.assignee) : undefined,
                     status: args.status !== undefined && args.status !== null && args.status !== '' ? String(args.status) : undefined,
@@ -540,14 +1407,178 @@ export function apply(ctx, userConfig = {}) {
                 try {
                   const id = String(args.id ?? '').trim();
                   if (!id) return JSON.stringify({ error: 'id is required' });
+                  // 阻断 2 修复（2026-12-15，第 2 轮收口）：doneAt 由服务端维护，
+                  // 入参显式携带 doneAt 键即拒绝（含 null/undefined 值），绝不静默
+                  // 丢弃后继续更新，也不把外部时间戳带入解散计时。
+                  if (args && Object.prototype.hasOwnProperty.call(args, 'doneAt')) {
+                    return JSON.stringify({ error: 'doneAt 由服务端维护，不能通过外部接口写入' });
+                  }
+                  // 第 4 轮收口（2026-12-15）：groupMovePending 同样由服务端维护——
+                  // 入参显式携带该键（含 null/undefined 值）立即拒绝，绝不执行同请求
+                  // 的状态更新，与 doneAt 完全一致；防止伪造待移群标记诱导移群。
+                  if (args && Object.prototype.hasOwnProperty.call(args, 'groupMovePending')) {
+                    return JSON.stringify({ error: 'groupMovePending 由服务端维护，不能通过外部接口写入' });
+                  }
                   const patch = {};
                   if (args.status !== undefined && args.status !== null && args.status !== '') patch.status = String(args.status);
                   if (args.result !== undefined && args.result !== null) patch.result = String(args.result);
-                  const updated = store.update(id, patch);
-                  if (!updated) return JSON.stringify({ error: 'task not found: ' + id });
-                  return JSON.stringify({ task: updated }, null, 2);
+                  const synced = await updateTaskAndSyncGroup(id, patch);
+                  if (!synced) return JSON.stringify({ error: 'task not found: ' + id });
+                  return JSON.stringify({ task: synced.task, groupSync: synced.groupSync }, null, 2);
                 } catch (e) {
-                  return JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
+                  // 阶段二 B-2：错误消息附带 HTTP 状态（容量门禁 409 等），便于 Bot 侧排障。
+                  const status = e?.httpStatus || bridgeStatusFromCode(e?.code);
+                  const suffix = status ? '（HTTP ' + status + '）' : '';
+                  return JSON.stringify({ error: (e instanceof Error ? e.message : String(e)) + suffix });
+                }
+              },
+            },
+            {
+              name: 'mini_board_create',
+              description:
+                'Create a task on the DSH Mini Board kanban. Only title is required; everything else is ' +
+                'optional — omit assignee and roles for an unassigned task (no dispatch, no group). ' +
+                'autoDispatch=true dispatches the new task to the assignee immediately; autoCreateGroup=true ' +
+                'creates a group chat for it and takes precedence over autoDispatch (same as POST /api/tasks). ' +
+                'Bot names must be exact host-registered names (e.g. "Chief", not "chief"). ' +
+                'Board UI: ' + basePath + '/ (same-origin in DSH web).',
+              parameters: {
+                title: { type: 'string', required: true, description: 'Task title; trimmed, must not be empty.' },
+                description: { type: 'string', description: 'Task details / acceptance criteria.' },
+                status: {
+                  type: 'string',
+                  description:
+                    'Initial status: ' + VALID_STATUSES.join(' | ') +
+                    '. Defaults to todo; a non-empty invalid value is rejected explicitly (no silent fallback).',
+                },
+                assignee: {
+                  type: 'string',
+                  description:
+                    'Assignee bot name (exact host-registered name, e.g. "Chief"). ' +
+                    'Omit or leave empty for an unassigned task.',
+                },
+                owner: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description: 'Owner bot names, e.g. ["Chief"]. Merged (deduplicated) with roles.owner.',
+                },
+                rd: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description: 'RD (development) bot names, e.g. ["minimax"]. Merged (deduplicated) with roles.rd.',
+                },
+                qa: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description: 'QA (testing) bot names, e.g. ["Chief"]. Merged (deduplicated) with roles.qa.',
+                },
+                roles: {
+                  type: 'object',
+                  description:
+                    'Optional roles object; equivalent to the flat owner/rd/qa arrays (both are merged and deduplicated).',
+                  additionalProperties: false,
+                  properties: {
+                    owner: { type: 'array', items: { type: 'string' } },
+                    rd: { type: 'array', items: { type: 'string' } },
+                    qa: { type: 'array', items: { type: 'string' } },
+                  },
+                },
+                autoDispatch: {
+                  type: 'boolean',
+                  description:
+                    'Set true to dispatch the new task to the assignee immediately. Requires a dispatch target ' +
+                    '(assignee, or owner/rd as fallback via the store.create rule); otherwise an explicit error is ' +
+                    'returned before anything is saved.',
+                },
+                autoCreateGroup: {
+                  type: 'boolean',
+                  description:
+                    'Set true to create a group chat for the new task. Takes precedence over autoDispatch ' +
+                    '(same as POST /api/tasks).',
+                },
+                groupName: {
+                  type: 'string',
+                  description: 'Custom group name when autoCreateGroup is true; defaults to "[<task id>] <title>".',
+                },
+              },
+              output: { schema: { type: 'string' }, render },
+              async execute(args = {}) {
+                try {
+                  // title：trim 后必填（schema required 拦缺失/类型错；这里拦空串与纯空白）。
+                  const title = String(args.title ?? '').trim();
+                  if (!title) return JSON.stringify({ error: 'title is required' });
+
+                  const description = args.description !== undefined && args.description !== null
+                    ? String(args.description)
+                    : '';
+
+                  // status 严格校验：store.create() 对非法状态会静默回落 todo，
+                  // 因此必须在落库前显式校验并报错（零静默失败）。
+                  let status = 'todo';
+                  if (args.status !== undefined && args.status !== null && String(args.status).trim() !== '') {
+                    status = String(args.status).trim();
+                    if (!VALID_STATUSES.includes(status)) {
+                      return JSON.stringify({
+                        error: 'invalid status: ' + status + ' (allowed: ' + VALID_STATUSES.join(' | ') + ')',
+                      });
+                    }
+                  }
+
+                  const assignee = args.assignee !== undefined && args.assignee !== null
+                    ? String(args.assignee).trim()
+                    : '';
+
+                  // 角色归一：扁平 owner/rd/qa 与 roles 对象合并去重（normalizeRoles 内部
+                  // trim、忽略空串；单字符串经 toList 兜底包装为数组，绝不按字符拆开）。
+                  const toList = (value) => {
+                    if (Array.isArray(value)) return value;
+                    if (typeof value === 'string' && value.trim()) return [value];
+                    return [];
+                  };
+                  const rolesArg = args.roles !== undefined && args.roles !== null ? args.roles : null;
+                  if (rolesArg !== null && (typeof rolesArg !== 'object' || Array.isArray(rolesArg))) {
+                    return JSON.stringify({ error: 'roles must be a JSON object with optional owner/rd/qa arrays' });
+                  }
+                  const roles = normalizeRoles({
+                    owner: [...toList(rolesArg?.owner), ...toList(args.owner)],
+                    rd: [...toList(rolesArg?.rd), ...toList(args.rd)],
+                    qa: [...toList(rolesArg?.qa), ...toList(args.qa)],
+                  });
+
+                  // autoDispatch 前置校验（严禁半成品任务）：store.create() 的 assignee 按
+                  // assignee → roles.owner[0] → roles.rd[0] 顺序回落，与此处口径一致；
+                  // 全部为空时在落库之前显式报错——HTTP 路径「无 assignee 静默跳过派发」
+                  // 的行为在 host 工具上一律不允许。
+                  const effectiveAssignee = assignee || roles.owner[0] || roles.rd[0];
+                  if (args.autoDispatch === true && !effectiveAssignee) {
+                    return JSON.stringify({ error: 'autoDispatch requires assignee' });
+                  }
+
+                  let task = await createBoardTask({
+                    title, description, assignee, roles,
+                    status: args.autoCreateGroup === true && status === 'doing' ? 'todo' : status,
+                    source: 'host-tool',
+                  });
+
+                  // 副作用与 POST /api/tasks 完全一致：autoCreateGroup 优先于 autoDispatch，
+                  // 二者不同时生效；createGroupForTask 自身的名册校验失败会抛错 → 下方 catch。
+                  if (args.autoCreateGroup === true) {
+                    const groupName = args.groupName !== undefined && args.groupName !== null && String(args.groupName).trim() !== ''
+                      ? String(args.groupName).trim()
+                      : undefined;
+                    task = await createGroupForTask(task, groupName !== undefined ? { groupName } : {});
+                  } else if (args.autoDispatch === true) {
+                    task = await dispatchToBot(task);
+                  }
+                  // 阶段二 B-2：人工建单成功 → 持久化「上次分配」并唤醒调度器。
+                  if (args.autoCreateGroup !== true) await rememberManualAssignee(task);
+                  wakeCrazyDispatcher();
+                  return JSON.stringify({ task }, null, 2);
+                } catch (e) {
+                  // 阶段二 B-2：错误消息附带 HTTP 状态（容量门禁 409 等）。
+                  const status = e?.httpStatus || bridgeStatusFromCode(e?.code);
+                  const suffix = status ? '（HTTP ' + status + '）' : '';
+                  return JSON.stringify({ error: (e instanceof Error ? e.message : String(e)) + suffix });
                 }
               },
             },
@@ -562,7 +1593,7 @@ export function apply(ctx, userConfig = {}) {
             }
             toolDisposers.push(disposer);
           }
-          note('info', '工具已注册：mini_board_list / mini_board_update');
+          note('info', '工具已注册：mini_board_list / mini_board_update / mini_board_create');
         } catch (e) {
           note('debug', '工具注册跳过：' + (e instanceof Error ? e.message : String(e)));
         }
@@ -570,6 +1601,15 @@ export function apply(ctx, userConfig = {}) {
     } catch (e) {
       note('debug', "ctx.inject(['tools']) 失败：" + (e instanceof Error ? e.message : String(e)));
     }
+  }
+
+  // ---- 阶段二 B-2：疯狂 watcher / 调度器生命周期清理（CR-F1：函数体立即执行，
+  // 返回值是卸载 disposer）：释放 watcher（fs.watch + 轮询 timer）与调度器 timer。----
+  if (typeof ctx?.effect === 'function') {
+    ctx.effect(() => () => {
+      try { humanStatusWatcher.close(); } catch { /* best effort */ }
+      try { crazyDispatcher.close(); } catch { /* best effort */ }
+    }, 'dsh-mini-board: crazy watcher/dispatcher');
   }
 
   // ---- dispose：回收工具（路由 disposer 已单独收进 ctx.effect）----
@@ -584,5 +1624,10 @@ export function apply(ctx, userConfig = {}) {
     }, 'dsh-mini-board: dispose');
   }
 
-  return { store, dispatchToBot, createGroupForTask, handlePluginRequest };
+  return {
+    store, dispatchToBot, createGroupForTask, handlePluginRequest, updateTaskAndSyncGroup, runMaintenanceSweep,
+    // 阶段二 B-2 接线句柄（测试/联调用；宿主不消费）：
+    reservationStore, lastAssigneeStore, humanStatusWatcher, crazyDispatcher,
+    bridgeAvailable, getBridge, resolveBridgeRoster,
+  };
 }

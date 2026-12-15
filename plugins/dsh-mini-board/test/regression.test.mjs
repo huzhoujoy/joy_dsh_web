@@ -105,9 +105,10 @@ function makeCtx(overrides = {}) {
       // webServer 可用；tools 服务刻意缺失，验证防御式降级路径。
       // dsh 经 scope 透传 mock 自身的 ctx.dsh（若有）：模拟 Cordis 懒注入——
       // getDshService() 在带 inject 的 ctx 上只认 scope.dsh，绝不裸读 ctx.dsh。
-      cb({ webServer: { register: () => () => {} }, dsh: ctx.dsh });
+      cb({ webServer: { register: () => () => {} }, dsh: ctx.dsh, dsBotRoster: ctx.dsBotRoster, dshHomePath: () => ctx.testHome });
     },
     effect: (fn) => fn(),
+    testHome: fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-regression-host-')),
     ...overrides,
   };
   return ctx;
@@ -118,7 +119,7 @@ function tmpDataFile() {
   return path.join(dir, 'tasks.json');
 }
 
-test('create-group：宿主无建群 API → 200 + ready_spec（非 400），且绝不调用 ctx.group.create', async () => {
+test('create-group：无桥接 → 503、无占位群，且绝不调用 ctx.group.create', async () => {
   const dataFile = tmpDataFile();
   let loaderCalled = false;
   const ctx = makeCtx({
@@ -143,25 +144,29 @@ test('create-group：宿主无建群 API → 200 + ready_spec（非 400），且
   );
   assert.equal(handled, true);
   assert.equal(loaderCalled, false, 'ctx.group.create（cordis loader Group）不得被调用');
-  assert.equal(res.statusCode, 200, '必须返回 200 而非 400');
+  assert.equal(res.statusCode, 503);
   const payload = JSON.parse(res.body);
-  assert.equal(payload.group.status, 'ready_spec');
-  assert.match(String(payload.message || ''), /宿主未暴露建群 API/);
+  assert.equal(payload.code, 'mini-board/unavailable');
   const stored = api.store.get(task.id);
-  assert.equal(stored.group.status, 'ready_spec');
-  assert.match(String(stored.group.note || ''), /仅生成建群规格/);
+  assert.equal(stored.status, 'todo');
+  assert.equal(stored.group, null);
+  assert.equal(stored.groupId, null);
   assert.ok(fs.existsSync(dataFile), '数据只写临时目录');
 });
 
-test('create-group：宿主提供 ctx.dsh.createGroup → 正常建群并标记 created', async () => {
+test('create-group：宿主桥接返回真实群并确认首发后标记 created', async () => {
   const dataFile = tmpDataFile();
   const ctx = makeCtx({
-    dsh: {
-      createGroup: async (spec) => ({ id: 'grp_host1', name: spec.name, url: 'https://example.com/group/abc' }),
+    dsh: { listBots: async () => [{ id: 'a', name: 'antigravity' }, { id: 'c', name: 'Chief' }] },
+    dsBotRoster: {
+      ensureMiniBoardRoom: async (spec) => ({ status: 'created', room: { id: 'grp_host1', name: spec.name } }),
+      sendMiniBoardFirstMessage: async input => ({
+        status: 'confirmed', groupId: input.groupId, requestId: input.requestId,
+      }),
     },
   });
   const api = apply(ctx, { dataFile });
-  const task = api.store.create({ title: '回归：真建群', roles: { owner: ['antigravity'] } });
+  const task = api.store.create({ title: '回归：真建群', roles: { owner: ['antigravity'], qa: ['Chief'] } });
   const res = mockRes();
   await api.handlePluginRequest(
     mockReq('POST', '/plugins/dsh-mini-board/api/tasks/' + task.id + '/create-group', {}),
@@ -171,7 +176,8 @@ test('create-group：宿主提供 ctx.dsh.createGroup → 正常建群并标记 
   const payload = JSON.parse(res.body);
   assert.equal(payload.group.status, 'created');
   assert.equal(payload.group.id, 'grp_host1');
-  assert.equal(payload.group.url, 'https://example.com/group/abc');
+  assert.equal(payload.group.goalSent, true);
+  assert.equal(payload.task.status, 'doing');
   assert.equal(payload.message, undefined, 'created 状态不带额外说明');
 });
 
@@ -227,6 +233,8 @@ test('client 入口：package.json 声明与侧栏脚本形态', () => {
   assert.ok(client.includes('/plugins/dsh-mini-board'), '跳转目标');
   assert.ok(client.includes('__ModuleLoader__'), '零构建 ModuleLoader 形态');
   assert.ok(client.includes('MutationObserver'), '重挂 observer');
+  assert.doesNotMatch(client, /data-dsh-smart-restart-entry|安全重启 DSH|↻|\/dsh-smart-restart\/restart/,
+    '看板侧栏不得注入重启按钮或调用重启接口');
   // 红线：不隐藏 .bt-update（无 style.display 操作）、不移动既有节点（无 removeChild）
   assert.ok(!/style\.display/.test(client), '不得隐藏任何既有按钮');
   assert.ok(!client.includes('removeChild'), '不得移除任何既有节点');
@@ -313,7 +321,7 @@ test('Cordis 严格 Proxy：ctx.dsh 裸读即抛，三路径端到端零 400 零
   const dispatchPayload = JSON.parse(resDispatch.body);
   assert.equal(dispatchPayload.task.dispatchStatus, 'queued', 'dsh 缺失时派发应降级 queued');
 
-  // 路径 3：POST /api/tasks/:id/create-group → 200，ready_spec（宿主无建群 API）
+  // 路径 3：POST /api/tasks/:id/create-group → 503（宿主桥接缺失）
   const task2 = api.store.create({
     title: '回归：严格 Proxy 建群',
     roles: { owner: ['antigravity'], rd: ['minimax'], qa: ['chief'] },
@@ -323,10 +331,10 @@ test('Cordis 严格 Proxy：ctx.dsh 裸读即抛，三路径端到端零 400 零
     mockReq('POST', '/plugins/dsh-mini-board/api/tasks/' + task2.id + '/create-group', {}),
     resGroup,
   );
-  assert.equal(resGroup.statusCode, 200, '/create-group 必须 200 而非 400');
-  const groupPayload = JSON.parse(resGroup.body);
-  assert.equal(groupPayload.group.status, 'ready_spec', '宿主无建群 API 应落 ready_spec');
-  assert.match(String(groupPayload.message || ''), /仅生成建群规格/);
+  assert.equal(resGroup.statusCode, 503);
+  assert.equal(JSON.parse(resGroup.body).code, 'mini-board/unavailable');
+  assert.equal(api.store.get(task2.id).groupId, null);
+  assert.equal(api.store.get(task2.id).status, 'todo');
 
   // 核心硬指标：全程零裸读 ctx.dsh（P0 修复的回归锁）
   assert.equal(strictReads, 0, '严格 Proxy ctx 上绝不允许裸读 ctx.dsh');
@@ -391,16 +399,43 @@ function jsonResponse(status, data) {
   return { status, ok: status >= 200 && status < 300, json: async () => data };
 }
 
-async function runBoard({ legacy = false, send = () => jsonResponse(200, { ok: true, value: true }), failSaveRoom = false } = {}) {
-  const api = apply(makeCtx(), { dataFile: tmpDataFile() });
+async function runBoard({ legacy = false, send, failSaveRoom = false } = {}) {
+  const bots = ['主管', '开发', '测试'].map((name, i) => ({ id: 'bot-' + i, name }));
+  const requests = [];
+  const rooms = new Map();
+  const bridge = {
+    ensureMiniBoardRoom: async spec => {
+      requests.push({ endpoint: 'ensure', payload: spec });
+      const existing = rooms.get(spec.taskId);
+      if (existing) return { status: 'existing', room: existing };
+      const room = { id: 'room-live', name: '真实任务群' };
+      rooms.set(spec.taskId, room);
+      return { status: 'created', room };
+    },
+    sendMiniBoardFirstMessage: async input => {
+      requests.push({ endpoint: 'send', payload: input });
+      if (send) return send(input);
+      return { status: 'confirmed', groupId: input.groupId, requestId: input.requestId };
+    },
+  };
+  const dataFile = tmpDataFile();
+  const api = apply(makeCtx({ dsh: { listBots: async () => bots }, dsBotRoster: bridge }), {
+    dataFile, humanStatusFile: path.join(path.dirname(dataFile), 'human-status.json'),
+  });
+  const write = api.reservationStore.write;
+  api.reservationStore.write = list => {
+    if (failSaveRoom && list.some(reservation => reservation.phase === 'sending')) {
+      failSaveRoom = false;
+      return Promise.reject(new Error('模拟写盘失败'));
+    }
+    return write(list);
+  };
   let task = api.store.create({
     title: '核对估值',
     description: '用真实接口复核最新一批数据。',
     roles: { owner: ['主管'], rd: ['开发'], qa: ['测试'] },
   });
-  if (legacy) {
-    task = api.store.update(task.id, { group: { id: 'grp_fake', name: '旧规格', status: 'ready_spec' } });
-  }
+  if (legacy) task = api.store.update(task.id, { group: { id: 'grp_fake', name: '旧规格', status: 'ready_spec' } });
   const elements = new Map();
   const document = {
     getElementById(id) {
@@ -415,67 +450,55 @@ async function runBoard({ legacy = false, send = () => jsonResponse(200, { ok: t
     },
   };
   const alerts = [];
-  const requests = [];
   const window = {
-    document,
-    sessionStorage: memoryStorage(),
-    location: { href: '/plugins/dsh-mini-board' },
-    alert: (msg) => alerts.push(msg),
-    setInterval() {},
+    document, sessionStorage: memoryStorage(), location: { href: '/plugins/dsh-mini-board' },
+    alert: msg => alerts.push(msg), setInterval() {},
   };
   window.window = window.self = window.top = window;
-  const bots = ['主管', '开发', '测试'].map((name, i) => ({ id: 'bot-' + i, name }));
-  const fetch = async (url, options = {}) => {
+  window.fetch = async (url, options = {}) => {
+    assert.notEqual(url, '/api/bot', '页面只应调用看板路由');
+    assert.equal(options.credentials, 'same-origin');
     const body = options.body ? JSON.parse(options.body) : undefined;
-    if (url === '/api/bot') {
-      assert.equal(options.credentials, 'same-origin');
-      requests.push(body);
-      if (body.endpoint === 'state') return jsonResponse(200, { ok: true, value: { bots } });
-      if (body.endpoint === 'create-room') {
-        return jsonResponse(200, { ok: true, value: { id: 'room-live', name: '真实任务群' } });
-      }
-      if (body.endpoint === 'send') return send(body.payload);
-      throw new Error('意外的模拟端点：' + body.endpoint);
-    }
-    if (failSaveRoom && body?.group?.status === 'created_unsent') {
-      failSaveRoom = false;
-      return jsonResponse(500, { error: '模拟写盘失败' });
-    }
     const res = mockRes();
     await api.handlePluginRequest(mockReq(options.method || 'GET', url, body), res);
     return jsonResponse(res.statusCode, JSON.parse(res.body));
   };
   const script = renderBoardHtml().match(/<script>([\s\S]*?)<\/script>/)[1];
-  window.fetch = fetch;
   new vm.Script(script).runInNewContext(window);
   await new Promise(setImmediate);
   window.openDetail(task.id);
-  return { window, alerts, requests, getTask: () => api.store.get(task.id) };
+  return { window, alerts, requests, rooms, api, getTask: () => api.store.get(task.id) };
 }
 
-test('B1 用真实 ID 建群，首条消息确认前只保存群，确认后推进并登记跳群', async () => {
+test('B1 用真实 ID 建群，首条消息确认前保留待办与持久预留，确认后推进并登记跳群', async () => {
   let finishSend;
   let received;
-  const sending = new Promise((resolve) => { received = resolve; });
+  const sending = new Promise(resolve => { received = resolve; });
   const board = await runBoard({
-    send: () => new Promise((resolve) => { finishSend = resolve; received(); }),
+    send: input => new Promise(resolve => {
+      finishSend = () => resolve({ status: 'confirmed', groupId: input.groupId, requestId: input.requestId });
+      received();
+    }),
   });
   const click = board.window.createGroupFromDetail();
-  await sending;
+  await Promise.race([sending, click.then(() => assert.fail('页面未进入首发'))]);
   await board.window.createGroupFromDetail();
-  assert.deepEqual(board.requests.map((r) => r.endpoint), ['state', 'create-room', 'send']);
-  assert.deepEqual(board.requests[1].payload.members, ['bot-0', 'bot-1', 'bot-2']);
-  assert.equal(board.requests[1].payload.admin, 'bot-0');
-  assert.equal(Object.hasOwn(board.requests[1].payload, 'greet'), false);
-  const payload = board.requests[2].payload;
-  assert.equal(payload.sessionId, 'room-live');
+  assert.deepEqual(board.requests.map(r => r.endpoint), ['ensure', 'send']);
+  const spec = board.requests[0].payload;
+  assert.deepEqual(spec.memberIds, ['bot-0', 'bot-1', 'bot-2']);
+  assert.equal(spec.adminId, 'bot-0');
+  assert.equal(Object.hasOwn(spec, 'greet'), false);
+  const payload = board.requests[1].payload;
+  assert.equal(payload.groupId, 'room-live');
   assert.match(payload.text, /^新建任务：核对估值\n\n目标：/);
   assert.deepEqual(payload.text.match(/@[^\s]+/g), ['@主管']);
-  const pending = board.getTask();
-  assert.equal(pending.status, 'todo');
-  assert.equal(pending.group.status, 'created_unsent');
-  assert.equal(pending.group.requestId, payload.requestId);
-  finishSend(jsonResponse(200, { ok: true, value: true }));
+  assert.equal(board.getTask().status, 'todo');
+  const [pending] = board.api.reservationStore.read();
+  assert.equal(pending.phase, 'sending');
+  assert.equal(pending.groupId, 'room-live');
+  assert.equal(pending.requestId, payload.requestId);
+  assert.equal(pending.firstText, payload.text);
+  finishSend();
   await click;
   assert.equal(board.getTask().status, 'doing');
   assert.equal(board.getTask().group.goalSent, true);
@@ -486,33 +509,38 @@ test('B1 用真实 ID 建群，首条消息确认前只保存群，确认后推�
 
 test('B1 发信失败保持待办，同一群及请求 ID 重试，旧规格不参与复用', async () => {
   let attempt = 0;
-  const board = await runBoard({ legacy: true, send: () => ++attempt === 1
-    ? jsonResponse(200, { ok: false, error: { code: 'bot/unavailable', message: '写入尚未确认' } })
-    : jsonResponse(200, { ok: true, value: true }) });
+  const board = await runBoard({ legacy: true, send(input) {
+    if (++attempt === 1) throw Object.assign(new Error('写入尚未确认'), { code: 'mini-board/unconfirmed' });
+    return { status: 'confirmed', groupId: input.groupId, requestId: input.requestId };
+  } });
   await board.window.createGroupFromDetail();
   assert.equal(board.getTask().status, 'todo');
-  assert.equal(board.getTask().group.status, 'created_unsent');
-  assert.equal(board.getTask().groupId, 'room-live');
-  assert.match(board.alerts[0], /room-live 已保存，可点击重试.*bot\/unavailable/);
+  const [pending] = board.api.reservationStore.read();
+  assert.equal(pending.phase, 'sending');
+  assert.equal(pending.groupId, 'room-live');
+  assert.match(board.alerts[0], /写入尚未确认/);
   assert.equal(board.window.location.href, '/plugins/dsh-mini-board');
   await board.window.createGroupFromDetail();
-  assert.deepEqual(board.requests.map((r) => r.endpoint), ['state', 'create-room', 'send', 'send']);
-  assert.deepEqual(board.requests[2].payload, board.requests[3].payload);
+  assert.deepEqual(board.requests.map(r => r.endpoint), ['ensure', 'send', 'send']);
+  assert.deepEqual(board.requests[1].payload, board.requests[2].payload);
   assert.equal(board.getTask().status, 'doing');
 });
 
-test('群 ID 落盘失败时不发送，原标签页重试不会重复建群', async () => {
+test('群 ID 落盘失败时不发送，原键重试不会重复建群', async () => {
   const board = await runBoard({ failSaveRoom: true });
   await board.window.createGroupFromDetail();
-  assert.deepEqual(board.requests.map((r) => r.endpoint), ['state', 'create-room']);
+  assert.deepEqual(board.requests.map(r => r.endpoint), ['ensure']);
   assert.equal(board.getTask().groupId, null);
-  assert.match(board.alerts[0], /room-live.*模拟写盘失败/);
+  assert.equal(board.getTask().status, 'todo');
+  assert.match(board.alerts[0], /模拟写盘失败/);
   await board.window.createGroupFromDetail();
-  assert.deepEqual(board.requests.map((r) => r.endpoint), ['state', 'create-room', 'send']);
+  assert.deepEqual(board.requests.map(r => r.endpoint), ['ensure', 'ensure', 'send']);
+  assert.deepEqual(board.requests[0].payload, board.requests[1].payload);
+  assert.equal(board.rooms.size, 1);
   assert.equal(board.getTask().status, 'doing');
 });
 
-function runRail({ target, provideNavigation = false, confirm = () => true, fetch = () => {} } = {}) {
+function runRail({ target, provideNavigation = false } = {}) {
   const makeElement = () => ({
     isConnected: true,
     attributes: new Map(),
@@ -551,7 +579,6 @@ function runRail({ target, provideNavigation = false, confirm = () => true, fetc
   };
   const storage = memoryStorage();
   if (target) storage.setItem(ROOM_KEY, JSON.stringify(target));
-  const alerts = [];
   const timers = new Map();
   const cleanup = [];
   const subscribers = new Set();
@@ -564,9 +591,6 @@ function runRail({ target, provideNavigation = false, confirm = () => true, fetc
     __ModuleLoader__: { load(module) { driver = module.factory(); } },
     location: { href: '/' },
     sessionStorage: storage,
-    localStorage: memoryStorage(),
-    alert: (message) => alerts.push(message),
-    confirm,
   };
   const ctx = {
     effect(fn) { const disposer = fn(); if (disposer) cleanup.push(disposer); },
@@ -588,7 +612,7 @@ function runRail({ target, provideNavigation = false, confirm = () => true, fetc
   };
   const src = fs.readFileSync(path.join(ROOT, 'src', 'ui', 'client.js'), 'utf8');
   new vm.Script(src).runInNewContext({
-    window, document, fetch, TypeError, requestAnimationFrame: (callback) => callback(),
+    window, document, requestAnimationFrame: (callback) => callback(),
     MutationObserver: class {
       constructor(callback) { observe = callback; }
       observe() {}
@@ -599,85 +623,29 @@ function runRail({ target, provideNavigation = false, confirm = () => true, fetc
   });
   driver.apply(ctx);
   return {
-    update, parent, window, alerts, openedRooms, storage,
+    update, parent, openedRooms, storage,
     injectAgain: () => observe(),
     expire: () => [...timers.values()].forEach((callback) => callback()),
     setSessions(byId) { snapshot = { byId }; [...subscribers].forEach((callback) => callback()); },
     dispose: () => cleanup.forEach((dispose) => dispose()),
-    restart: () => document.querySelector('[data-dsh-smart-restart-entry="1"]'),
+    boardEntry: () => document.querySelector('[data-dsh-mb-entry="1"]'),
   };
 }
 
-test('重启与待办幂等共存，取消二次确认零请求', async () => {
-  let calls = 0;
-  const rail = runRail({ confirm: () => false, fetch: () => { calls++; } });
+test('待办入口幂等注入，卸载后保留宿主更新按钮', () => {
+  const rail = runRail();
   rail.injectAgain();
   rail.injectAgain();
-  assert.equal(rail.parent.children.length, 3);
+  assert.equal(rail.parent.children.length, 2);
   assert.equal(rail.parent.children[0], rail.update);
   assert.equal(rail.parent.children[1].attributes.get('data-dsh-mb-entry'), '1');
-  assert.equal(rail.parent.children[2], rail.restart());
-  assert.match(rail.restart().className, /bt-round/);
-  await rail.restart().listeners.click();
-  assert.equal(calls, 0);
   rail.dispose();
   rail.injectAgain();
   assert.equal(rail.parent.children.length, 1);
   assert.equal(rail.parent.children[0], rail.update);
 });
 
-test('重启守卫读取嵌套状态，未就绪、非 kill、计划中和限频时禁止 POST', async () => {
-  const good = { enabled: true, mode: 'kill', scheduled: null, restartsInWindow: { allowed: true } };
-  for (const status of [
-    { ...good, enabled: false },
-    { ...good, mode: 'systemctl' },
-    { ...good, scheduled: { at: 100 } },
-    { ...good, restartsInWindow: { allowed: false } },
-  ]) {
-    const visited = [];
-    const rail = runRail({ fetch: async (url) => {
-      visited.push(url);
-      return jsonResponse(200, { ok: true, status });
-    } });
-    await rail.restart().listeners.click();
-    assert.deepEqual(visited, ['/dsh-smart-restart/status']);
-    assert.match(rail.alerts[0], /未确认/);
-  }
-});
-
-test('安全重启确认后仅模拟提交一次，同源鉴权且按服务端计划展示', async () => {
-  const visits = [];
-  let complete;
-  let started;
-  const posted = new Promise((resolve) => { started = resolve; });
-  const rail = runRail({ fetch: async (url, options) => {
-    visits.push({ url, options });
-    if (url.endsWith('/status')) {
-      return jsonResponse(200, { ok: true, status: {
-        enabled: true, mode: 'kill', scheduled: null, restartsInWindow: { allowed: true },
-      } });
-    }
-    return new Promise((resolve) => { complete = resolve; started(); });
-  } });
-  const click = rail.restart().listeners.click();
-  await posted;
-  await rail.restart().listeners.click();
-  assert.equal(visits.length, 2);
-  assert.equal(visits[1].url, '/dsh-smart-restart/restart');
-  assert.equal(visits[1].options.credentials, 'same-origin');
-  assert.equal(visits[1].options.method, 'POST');
-  assert.deepEqual(JSON.parse(visits[1].options.body), {
-    dryRun: false, delayMs: 5000, reason: 'DSH 侧栏手动重启',
-  });
-  complete(jsonResponse(200, { ok: true, scheduled: true, delayMs: 5000 }));
-  await click;
-  assert.match(rail.alerts[0], /已安排安全重启，约 5 秒后执行/);
-  await rail.restart().listeners.click();
-  assert.equal(visits.length, 2);
-  assert.match(rail.alerts[1], /5 分钟/);
-});
-
-test('跳群接力目标就绪后只打开一次，服务缺失或过期保留两个按钮', () => {
+test('跳群接力目标就绪后只打开一次，服务缺失或过期保留待办入口', () => {
   const target = { roomId: 'room-live', sessionId: 'room-live', expiresAt: Date.now() + 30000 };
   const rail = runRail({ target, provideNavigation: true });
   assert.deepEqual(rail.openedRooms, []);
@@ -689,37 +657,11 @@ test('跳群接力目标就绪后只打开一次，服务缺失或过期保留�
   assert.equal(rail.storage.getItem(ROOM_KEY), null);
   rail.dispose();
   const missing = runRail({ target });
-  assert.ok(missing.restart());
+  assert.ok(missing.boardEntry());
   missing.expire();
   assert.equal(missing.storage.getItem(ROOM_KEY), null);
   assert.deepEqual(missing.openedRooms, []);
   const expired = runRail({ target: { ...target, expiresAt: Date.now() - 1 }, provideNavigation: true });
   assert.equal(expired.storage.getItem(ROOM_KEY), null);
-  assert.ok(expired.restart());
-});
-
-test('重启显示宿主拒绝信息，连接中断后禁止立即重复提交', async () => {
-  const good = { enabled: true, mode: 'kill', scheduled: null, restartsInWindow: { allowed: true } };
-  for (const [respond, expected] of [
-    [() => jsonResponse(401, null), /登录已失效/],
-    [() => jsonResponse(403, null), /没有重启权限/],
-    [() => jsonResponse(400, { ok: false, error: '重启前检查失败：端口归属异常' }), /端口归属异常/],
-  ]) {
-    const rail = runRail({ fetch: async (url) => url.endsWith('/status')
-      ? jsonResponse(200, { ok: true, status: good })
-      : respond() });
-    await rail.restart().listeners.click();
-    assert.match(rail.alerts[0], expected);
-  }
-  let posts = 0;
-  const disconnected = runRail({ fetch: async (url) => {
-    if (url.endsWith('/status')) return jsonResponse(200, { ok: true, status: good });
-    posts++;
-    throw new TypeError('模拟断线');
-  } });
-  await disconnected.restart().listeners.click();
-  await disconnected.restart().listeners.click();
-  assert.equal(posts, 1);
-  assert.match(disconnected.alerts[0], /状态未知/);
-  assert.match(disconnected.alerts[1], /5 分钟/);
+  assert.ok(expired.boardEntry());
 });

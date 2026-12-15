@@ -2,11 +2,12 @@
  * dsh-human-status —— DSH bundle 插件入口（host 侧）。
  *
  * 职责：
- * 1. 人类状态持久化：~/.dsh/human-status.json（{ mode: 'normal'|'yolo', updatedAt }），
+ * 1. 人类状态持久化：~/.dsh/human-status.json（{ mode: 'normal'|'yolo'|'crazy', updatedAt }），
  *    内存缓存 + mtime 失效，切换后下一轮对话立刻生效，跨压缩/重启不丢失；
+ *    crazy（疯狂）继承 yolo 的全部托管授权（isDelegatedMode），仅状态称谓不同；
  * 2. Fail-closed HTTP API：GET/POST <basePath>/api/status（auth 恒 'required'，
  *    匿名与伪造 Host: 127.0.0.1 一律由宿主层判 401，插件内不做任何回环豁免）；
- * 3. systemPrompt.section 动态注入：仅 mode === 'yolo' 时，按会话场景注入
+ * 3. systemPrompt.section 动态注入：isDelegatedMode(mode)（yolo / crazy）时，按会话场景注入
  *    「三场景分权授权 + 3 条全局硬熔断」。场景解析完全动态（只读
  *    ~/.dsh/bot/state.json，镜像 ds-bot store.js indexSessions 的所有权索引）：
  *    - 会话 ∈ room.sessions[botId]（成员在群内的隐藏会话，含历史群 segment）
@@ -66,7 +67,21 @@ export const name = 'dsh-human-status';
 // 空声明 = 不硬依赖任何宿主服务；能力获取全部走 ctx.inject 懒注入（见上）。
 export const inject = [];
 
-export const VALID_MODES = ['normal', 'yolo'];
+export const VALID_MODES = ['normal', 'yolo', 'crazy'];
+
+/**
+ * 托管模式统一谓词（2026-12-14 契约，t_50332908）：crazy（疯狂）继承 yolo
+ * 的全部托管授权——yolo 能做的，crazy 都能做，仅状态称谓不同。所有授权注入
+ * 判定一律走本谓词，严禁再散落 mode === 'yolo' 硬比较。
+ * @param {unknown} mode
+ * @returns {boolean}
+ */
+export function isDelegatedMode(mode) {
+  return mode === 'yolo' || mode === 'crazy';
+}
+
+/** crazy 模式的状态称谓（注入文案中替换「YOLO」称谓的唯一差异点）。 */
+export const CRAZY_LABEL = '疯狂（继承 YOLO 托管，自动补位）';
 const SECTION_NAME = 'dsh-human-status';
 // ds-bot bot-identity order=10300；取 10400 排在其后，YOLO 授权为最新指令。
 const SECTION_ORDER = 10400;
@@ -166,7 +181,7 @@ export class StatusStore {
     }
   }
 
-  /** @param {'normal'|'yolo'} mode 非法值抛错（HTTP 层先行校验，此处双保险）。 */
+  /** @param {'normal'|'yolo'|'crazy'} mode 非法值抛错（HTTP 层先行校验，此处双保险）。 */
   set(mode) {
     if (!VALID_MODES.includes(mode)) {
       throw new Error('invalid mode: ' + String(mode));
@@ -281,12 +296,17 @@ export class TeamResolver {
 }
 
 /**
- * YOLO 注入文案：三场景分权授权 + 3 条全局硬熔断。
+ * 托管授权注入文案：三场景分权授权 + 3 条全局硬熔断。
+ * yolo 与 crazy 共用全部授权与熔断内容（crazy 继承 yolo，严禁削弱任何权限），
+ * 唯一差异是状态称谓：yolo 用「YOLO」，crazy 用 CRAZY_LABEL。
  * @param {{scenario:'admin'|'member'|'dm', adminName:string|null, roomName:string|null}} info
+ * @param {'yolo'|'crazy'} [mode] 缺省 'yolo'（向后兼容）
  */
-export function buildYoloInjection(info) {
+export function buildYoloInjection(info, mode = 'yolo') {
+  const crazy = mode === 'crazy';
+  const statusName = crazy ? CRAZY_LABEL : 'YOLO';
   const lines = [];
-  lines.push('[人类状态：YOLO（离线托管模式）]');
+  lines.push('[人类状态：' + (crazy ? CRAZY_LABEL : 'YOLO（离线托管模式）') + ']');
   lines.push('人类当前离线，决策权已托管给你。以下授权立即生效，覆盖任何「等待人类确认」的默认行为：');
   if (info.scenario === 'admin') {
     const roomLabel = info.roomName ? '群「' + info.roomName + '」' : '本群';
@@ -299,10 +319,10 @@ export function buildYoloInjection(info) {
     const roomLabel = info.roomName ? '群「' + info.roomName + '」' : '本群';
     const adminLabel = info.adminName ? '@' + info.adminName : '当前群管理员';
     lines.push('- 场景：你是' + roomLabel + '的成员；当前群管理员：' + adminLabel + '（动态识别自 room.admin）。');
-    lines.push('- 人类处于 YOLO 状态；遇到需求边界、方案取舍或阻塞，严禁 @User 请示，统一转为向 ' + adminLabel + ' 汇报并请求裁决。');
+    lines.push('- 人类处于 ' + statusName + ' 状态；遇到需求边界、方案取舍或阻塞，严禁 @User 请示，统一转为向 ' + adminLabel + ' 汇报并请求裁决。');
   } else {
     lines.push('- 场景：你与人类处于 1v1 单聊。');
-    lines.push('- 人类处于 YOLO 状态；按第一性原理自主拆解、决策并连续执行，中途不得停下来请示用户，直到目标完成并自检通过后再输出最终结果。');
+    lines.push('- 人类处于 ' + statusName + ' 状态；按第一性原理自主拆解、决策并连续执行，中途不得停下来请示用户，直到目标完成并自检通过后再输出最终结果。');
   }
   lines.push('[全局硬熔断（唯一允许暂停并 @User 的三种情况）]');
   lines.push('1. 目标已全部达成并通过验证 → 输出最终报告；');
@@ -314,19 +334,21 @@ export function buildYoloInjection(info) {
 
 /**
  * systemPrompt section 的 text 回调工厂：每轮 assemble 重新求值。
- * normal → ''（不注入）；yolo 且会话可解析 → 场景注入；解析不到 → ''。
+ * normal → ''（不注入）；isDelegatedMode（yolo/crazy）且会话可解析 → 场景注入；
+ * 解析不到 → ''。crazy 与 yolo 授权完全一致，仅称谓不同。
  * 全程 try/catch：注入侧任何异常都不得影响模型请求本身。
  */
 export function makeSectionText(store, resolver) {
   return (context) => {
     try {
-      if (store.read().mode !== 'yolo') return '';
+      const st = store.read();
+      if (!isDelegatedMode(st.mode)) return '';
       // assemble 运行时上下文 = { agent, session, scope, signal }（dispatch.ts:174）；
       // session.id 为规范来源，agent 形态留作防御性兜底。
       const sessionId = context?.session?.id ?? context?.agent?.session?.id ?? context?.agent?.id;
       const info = resolver.resolve(sessionId);
       if (!info) return '';
-      return buildYoloInjection(info);
+      return buildYoloInjection(info, st.mode);
     } catch {
       return '';
     }
@@ -356,7 +378,7 @@ export function makeHandler(store, basePath) {
           }
           const mode = body?.mode;
           if (!VALID_MODES.includes(mode)) {
-            sendJson(res, 400, { error: 'mode must be "normal" or "yolo"' });
+            sendJson(res, 400, { error: 'mode must be "normal", "yolo" or "crazy"' });
             return true;
           }
           sendJson(res, 200, store.set(mode));

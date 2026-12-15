@@ -23,7 +23,9 @@ pre-commit:
       stage_fixed: true
 
     - name: whitespace (staged)
-      run: git diff --cached --check
+      # patches/local/*.patch 是生成的补丁工件：unified diff 的空上下文行按语法必须是
+      # 单个空格行，git diff --check 对其必然误报，故从空白检查中排除（其余文件不受影响）。
+      run: git diff --cached --check -- . ':(exclude)patches/local/*.patch'
 
     - name: pi-ai provider metadata
       glob: '{pnpm-lock.yaml,packages/llm/llm-pi-ai/package.json,packages/llm/llm-pi-ai/scripts/gen-provider-data.ts,packages/llm/llm-pi-ai/src/provider-data.generated.ts}'

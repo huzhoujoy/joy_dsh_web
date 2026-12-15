@@ -1,0 +1,225 @@
+# patches/local — 本地补丁参考副本（未提交，等 joy 验收后下达提交指令）
+
+## ds-bot@0.4.12.patch — 双锁白名单自动续批（2026-12-14，joy 方案确认通过）
+
+### 背景
+ds-bot 的 consent 守卫在插件内容指纹漂移（`link:` 开发树被修改）时会禁用 bundle 并要求
+桌面端重新批准（`enforceBundleGateAlignment` 摘除 bundles + `activationSecurityCheck`
+拒绝激活）。2026-12-13 晚 `dsh-mini-board` / `dsh-homeworkv2web` 即因此被摘除。
+本补丁为 **joy 白名单内的本地开发插件** 增加「双锁自动续批」：内容漂移时自动刷新
+consent 指纹并保持启用，免去每次改代码都要桌面端点批准。
+
+### 双锁判定（两把锁同时命中才放行，任一异常一律 fail-closed 回退原逻辑）
+1. **名字锁**：插件名在 `~/.dsh/trusted-plugins.json`（纯 JSON 字符串数组）内。
+   文件缺失 / JSON 损坏 / 结构非法（非数组、含非字符串或空串项、空数组）→ 整个机制关闭。
+2. **路径锁**：插件真实解析目录与信任根 `/Users/mavis/MyProject` **两端都经
+   `fs.realpathSync` 规范化**，且根强制带尾部 `path.sep` 再做 `startsWith`——
+   同前缀目录（如 `/Users/mavis/MyProject-other`）无法绕过；symlink 逃逸
+   （realpath 落到根外）同样拦截。
+
+### 放行边界（与 joy 决策一一对应）
+- ✅ 仅「**已有历史 consent 记录** + 本次为指纹漂移」→ 自动刷新 `store.consent[key]`：
+  写 `{ fingerprint: 新值, grantedAt: 新时间戳, autoTrusted: true, previousFingerprint: 旧值 }`
+  并打一行 `rt.warn` 日志，插件保持启用。
+- ❌ kill list 命中 / unverifiable（symlink 逃逸、不可读树）/ oversized 未显式批准 /
+  **从未人工授权过的全新插件**（无历史记录，如刚挂载的新插件）→ 维持原 fail-closed 拦截。
+  这些分支在补丁中完全未触碰（diff 可证：只在漂移分支前插入续批尝试）。
+
+### 诚实局限（joy 已知悉）
+consent 记录只有 `{ fingerprint, grantedAt }` 两个字段，指纹把 capabilities + execution
+tier + entry + 内容 + 槽位 **绑成一个 SHA-256**，state.json 无法细分「纯代码改动」与
+「能力变更」。因此自动续批是对**整个输入集**的重新认可——白名单插件改代码时若同时
+扩大了能力声明，也会一并被续批。白名单 + 路径双锁就是对此局限的管控边界。
+
+### 补丁触及的文件（3 个）
+- `src/host/plugins/consent.js`：新增 `loadTrustedLocalPlugins()` 与
+  `trustedLocalPluginBypass()` 两个纯函数（白名单加载 fail-closed + 双锁判定）。
+- `src/host/plugins/index.js`：
+  - `contentHashForPackage` 增加返回 `dir`；`targetSecurityInputs` 的 dsh / provider
+    两种 kind 透传 `localDir`（仅供路径锁核验，不参与指纹——`consentFingerprint`
+    只读显式字段集，额外字段无影响）；
+  - 新增闭包 helper `autoRefreshTrustedLocalConsent()`（镜像 `recordConsentBaseline`
+    的写入与 `lastSyncSignature` 同步，避免触发 reconcile 循环）；
+  - 钩子 A `activationSecurityCheck` 漂移分支（原 :1186）：先尝试续批，成功则按
+    granted 放行，失败落回原 blocked 返回；
+  - 钩子 B `enforceBundleGateAlignment`（原 :1945 `invalid` 判定前）：对纯指纹漂移
+    （`state === 'required'` 且指纹可计算）逐 key 尝试续批，成功则置 granted、
+    bundle 保持启用；oversized / unverifiable（指纹为 null）与 kill list 不经过此处。
+  - 运行中挂载的字节漂移（`liveFingerprintOfMount`）本就 fall-through 到
+    `activationSecurityCheck` 重评，故钩子 A 同时覆盖热漂移场景。
+- `client.js`：**非本补丁意图**——保留 2026-12-12 已存在于安装树的手动热修
+  （CopyButton 剪贴板改走 `writeClipboard` + 错误上报）。pnpm patch 以「tarball →
+  编辑副本」生成 diff，若不把该热修纳入副本，`patch-commit` 重装会将其回退。
+
+### 生效方式（profile 内，勿直接改 node_modules）
+```bash
+cd ~/.dsh/profiles/web
+pnpm patch ds-bot@0.4.12          # 生成可编辑副本
+# …应用本目录补丁的等价改动…
+pnpm patch-commit <副本目录>       # 生成 patches/ds-bot@0.4.12.patch 并写
+                                   # pnpm-workspace.yaml patchedDependencies
+```
+当前 profile 已生效：`pnpm-workspace.yaml` 含
+`ds-bot@0.4.12: patches/ds-bot@0.4.12.patch`（先例：dsh-webui-auth@0.3.7）。
+升级 ds-bot 版本后需重打：新版本若改动上述钩子区域，patch 会应用失败并报错，
+届时按本 README 重新生成。
+
+### 白名单配置
+`~/.dsh/trusted-plugins.json`（2026-12-14 创建）：
+`["dsh-mini-board", "dsh-homeworkv2web", "dsh-autonomous-btn", "dsh-human-status"]`
+
+### 同批关联修复（schemastery 守卫式导入，另行落盘）
+- `plugins/dsh-mini-board/src/index.mjs`（本仓库，未提交）：`@deepseek-ai/schemastery`
+  静态 import → 守卫式动态 import，失败降级 `Config = undefined`（宿主全链可选，
+  apply 层已有逐项默认值合并）。
+- `/Users/mavis/MyProject/homeworkv2web/dsh-plugin/src/plugin.js`（独立仓库，未提交）：
+  同款修复（createManager 的 DEFAULTS 合并兜底）。
+- 参照实现：`plugins/dsh-human-status`（commit `a8d4dd1e41`）。
+- 验收：宿主同款 internal loader（`ModuleLoader.fromInternal().import`，parent 指向
+  `~/.dsh/profiles/web/cordis.yml`）实测两插件均 `PLUGIN_IMPORT_OK`。
+
+---
+
+## 追加段（2026-12-14 晚，t_ecebf9be 宿主补丁线 · Chief）
+
+### 新增能力：dsBotRoster 群自动化三方法（供 dsh-mini-board 后台巡检免 cookie 调用）
+
+**背景**：dsh-mini-board 需要在任务 done 后把关联群移入 `done` 分组、并对 done 超 5 天的关联群自动解散。
+既有写通道 `/api/bot` 依赖入站请求的浏览器会话 cookie，后台 `setInterval` 巡检与 `mini_board_update`
+工具调用均无凭据；外部 API `/v1` 的 updateGroup 不接受 section 字段且无解散群路由。故在宿主内扩服务。
+
+**触及文件（新增 2 个，原 3 个文件的 hunks 逐字节未动）**：
+- `src/host/store.js`：`dsBotRoster` provide 对象在保留 `botOf(id)` 的基础上新增三个**调用期委派**方法
+  `getRoomState(id)` / `moveRoomToSection(id, sectionName)` / `deleteRoomIfIdle(id)`（委派到 `rt.*`，
+  模块安装顺序 store → roster → groups 不影响可用性）。
+- `src/host/roster.js`：
+  - `getRoomState(groupId)` → `{status:'present', room:{id,name,sectionId,sectionName,active}}` |
+    `{status:'missing'}` | `{status:'deleting'}`；无分组时 sectionId/sectionName 为 null；
+    活跃态无法确认（groups 模块未装/无进度注册表）时 active 为 null，绝不猜 false。
+  - `moveRoomToSection(groupId, sectionName)` → `{status:'moved'|'unchanged', room}` |
+    `{status:'missing'}` | `{status:'deleting'}`；拒绝清空分组保留值（none/null/无/未分组/空串）；
+    缺组自动创建（`resolveSectionInput` allowCreate）；写租约 + 事务式
+    `rt.save({required, lease, stage, commit})` 一次提交建组+移群；commit 复现与 stage 快照
+    完全一致的新建 section 对象（同一 id），写失败 revert 无内存残留、重试不会误返 unchanged。
+  - `deleteRoomIfIdle(groupId)` → `{status:'deleted', id, name, deletedAt}` | `{status:'missing'}` |
+    `{status:'deferred', reason:'active'|'activity_unknown'|'deleting'}`；综合 `roomProgress` 与
+    `rt.isRoomMemberActive`（成员轮次/子任务/排队消息/协调工作，协调库不可用时 fail-closed 视为活跃）；
+    最终活跃检查位于 `deleteRoom` 新增 `idleOnly` 自动化分支、与 `deletingRooms` 围栏同一同步段防竞态；
+    手动解散入口（web UI / Bot 工具）不传 idleOnly，行为不变；复用 `deleteRoomInner`
+    （写租约、Session 归档、串行提交），尾部错误不吞。
+  - 三方法均 `await rt.load()` 先行、`Object.prototype.hasOwnProperty.call(state.rooms, id)` 精确查群
+    （不走可解析 Session ID 的 `rt.roomOf`）；参数错/加载失败/只读/锁丢失/落盘失败一律 reject 保留原错。
+
+**验证**（/tmp 隔离环境，已清理；测试副本存 `~/.dsh/bot/workspace/t-ecebf9be-hostpatch-evidence/`）：
+- 干净 0.4.12 树 `git apply` 整份补丁通过；原 3 文件（client.js / consent.js / plugins/index.js）
+  打完补丁后与生产现网文件 `cmp` 逐字节一致。
+- 隔离单测 27/27 绿：覆盖 present/无分组 null/missing/deleting/Session-ID 拒绝、自动建组/幂等/
+  保留值拒绝/写失败无残留重试仍 moved/live 与 disk sectionId 一致、idle 删除归档/active 顺延/
+  activity_unknown 顺延/deleting 顺延/并发删除竞态/落盘失败保错、手动路径行为不变、服务委派。
+
+**生效方式**：需 `pnpm install`（重打补丁）+ 重启 8328 宿主；上线前严禁手动改生产 node_modules。
+
+### 定点修复（2026-12-15 凌晨，codex L3 复核 4 阻断 + 1 非阻断，Chief 修复）
+
+1. **加载失败不再误报 `missing`**：新增两阶段可信门禁——`ensureStateFileParseable()` 在 `rt.load()`
+   **之前**核查状态文件（缺失=全新团队可信；损坏 JSON → `state-corrupt` reject；版本≠1 →
+   `state-version-unsupported` reject）。顺序关键：store.js 对损坏文件会先备份再**覆写**为全新
+   空状态，load 后查文件为时已晚。`ensureStateTrusted()` 在 load 之后复查 store 内部 `stuck`
+   信号（经 `readOnly()` 暴露）。三个入口方法均先过双门禁。
+2. **解散围栏前置 + 尾部错误不吞**：`getRoomState` / `moveRoomToSection` / `deleteRoomIfIdle`
+   均先查 `deletingRooms.has(groupId)`（落盘删除后尾部清理期间查询返回 `deleting` 而非 `missing`），
+   再查 `state.rooms` 记录。`deleteRoomIfIdle` 仅当 deleteRoom 自身的 `Unknown group chat` 守卫错
+   **且**记录确已消失才转 `missing`；其他失败（含提交后尾部清理 `archiveGroupMemory` EIO）保留
+   原 code/reason reject，由巡检凭权威状态对账。
+3. **移群事务在写队列头复核**：群对象与旧值改在 `stage`（写队列真正执行处）内重新查询并捕获；
+   排队等待期间并发手动解散 → stage 抛 `automationStatus:'missing'/'deleting'` 中止事务
+   （绝不复活已删群、误返 `moved` 或创建无用分组）；`commit` 前复核删除围栏与群身份一致性。
+4. **分组解析统一 + 回滚不误删既有分组**：新增 `resolveExistingSection()`（先按 section id 精确
+   匹配，再按 normalize+折叠内部空格的名称匹配，为 `resolveSectionInput` byName 的超集，
+   "Done Group" 可解析 "  done    group  "）；仅当 id 与名称双双未命中才走创建分支，且以
+   stage 前 id 集合判定 `createdSec`——命中既有分组（无论按 id 还是规范化名称）绝不会被
+   revert 删除。
+
+**验证**：干净 0.4.12 树整份补丁 `git apply` 通过；原 3 文件与生产现网 `cmp` 逐字节一致；
+原 27 例隔离单测 + codex 9 例复现用例 **36/36 全绿**（`/tmp/codex-ecebf9be.22aQX9/review.test.mjs`，
+DSBOT_PKG 指向打完补丁的树；断言零放宽）。补丁 sha256 `8808d7ed487573c9…`。
+
+### 定点修复第 2 轮收口（2026-12-15 凌晨，codex 深水探针 3 阻断 + 1 非阻断，Chief 修复）
+
+1. **信任台账（阻断）**：store.js 新增 `automationTrust` 台账与 `markAutomationTrust()`，在
+   `readFileState`（load 同步路径）与 `readFileStateAsync`（adopt/refresh 异步路径）的每个判定
+   分支内直接记录：正常解析 version-1 或文件缺失（全新团队）→ trusted；损坏 JSON（无论备份
+   成败）→ `state-corrupt`；版本≠1 → `state-version-unsupported`；读取失败 → 原错误 code。
+   经 `rt.automationStateTrust()` 暴露；roster 三入口新增 `ensureAutomationStateTrusted()` 门禁。
+   根治场景：宿主先于自动化执行 `rt.load()`，损坏文件已被备份并覆写为全新 version-1 空状态，
+   此后磁盘检查与 `stuck` 信号均无法分辨「真实团队」与「损坏恢复」——只有 load 路径内部的
+   台账知道真相，空恢复状态绝不再被当作可信 `missing`。
+2. **移群 `beforeCommit` 发布前拦截（阻断）**：`moveRoomToSection` 的 `rt.save` 新增
+   `beforeCommit` 回调。store.js `queueWrite` 的 `ensureLock`（temp 写入后、原子 rename 前，
+   以及 `replaceFile` 内 rename 前）会调用它：命中 `deletingRooms` 围栏 → `deleting` 哨兵；
+   群记录消失或身份变化 → `missing` 哨兵。事务在**磁盘发布之前**中止：state.json 绝不受污染、
+   绝不遗留孤立 `done` 分组、并发手动解散的租约与文件 stamp 完好（其后续写入正常 fulfilled，
+   不再 ELOCKLOST）。
+3. **专用错误标识取代文案匹配（阻断）**：`deleteRoom` 入口「查无此群」守卫改抛带
+   `ROOM_GONE_MARKER` Symbol 的专用错误（仅入口设置）；`deleteRoomIfIdle` 仅当
+   「命中专用标识 **且** 记录确已消失」才转 `missing`。提交后尾部清理（如
+   `archiveGroupMemory`）抛出的任何错误——哪怕文案恰为 `Unknown group chat`——一律原样
+   保留 code/reason reject，杜绝字符串匹配误吞。
+4. **分组名归一化与宿主同款（非阻断）**：`resolveExistingSection` 的名称匹配改用与
+   `cleanSectionName` 完全相同的管线（`unquote` → 折叠内部空白 → `SECTION_NAME_MAX` 截断 →
+   `normalize`，即 `sectionMatchKey()`）；带引号名（"Done Group"）、多空格名、大小写差异均
+   解析到同一既有分组，不再落入创建分支触发 `Another section is already called`。
+
+**验证**：干净 0.4.12 树整份补丁 `git apply` 通过；原 3 文件与生产现网 `cmp` 逐字节一致
+（补丁前 284 行与上一版逐字节 cmp 一致）；5 文件 `node --check` 全过。codex 41 例
+（原 36 + 新 5 深水探针）+ Chief 原 27 例交叉 **全绿**（断言零放宽；唯一改动为 codex 用例
+449 的注入门控适配——v2 时代以 `beforeCommit === undefined` 区分移群/解散 save，本轮移群
+按指令新增 `beforeCommit` 后改按「首个 staged save」注入门控，注入点与全部断言不变，
+原文件备份为 `review.test.mjs.pre-chief-r3`）。新补丁 sha256 `ecab3d00baca0be0…`。
+
+### 最终收口（2026-12-15 凌晨，codex 终验 41/41+27/27 后仅剩 1 阻断，Chief 修复）
+
+**阻断：重启丢失损坏恢复标记 + 异步信任结论发布时机**
+
+1. **恢复标记随状态持久化（重启闭合）**：`store.js` 新增 `corruptRecoveryPending` 一次性标记。
+   同步损坏分支（`readFileState`）置位；`adopt()` 在清空重建 state 后消费该标记（或源文档自带
+   标记）→ 写入 `state.recoveredFromCorrupt = true`，随任何后续 `save()` 原样序列化保留。
+   第二个宿主重启加载带标记的 version-1 文件时，`readFileState`/`readFileStateAsync` 识别标记 →
+   `automationStateTrust()` 立即 `state-corrupt`，三条自动化入口继续 reject，绝不返回权威
+   `missing`。全新首启（无文件）、正常 version-1（无标记）不受影响；adopt 的 wipe+重建保证
+   加载无标记的可信快照（含人工修复替换文件）时标记自然清除、恢复可信。
+   生命周期实测：损坏恢复 → 标记落盘 → 普通 save 保留 → 自动化持续 reject → 人工替换干净文件
+   → 下次 save 检出 stamp 变化走 adoptAfterReclaim 采用 → trust 恢复 → 标记清出磁盘。
+2. **异步信任结论随采用快照发布**：`readFileStateAsync` 不再在读文件时直接写全局
+   `automationTrust`，改为把信任结论（`trust`）与恢复信号（`corruptRecovery`）随快照返回；
+   `prepareReadStateAsync` 透传；仅在真正采用点发布——`adoptAfterReclaim` 与 `refresh` 内层
+   采用分支在 `adopt(next.state)` 处同步发布该快照的 trust，被并发/版本守卫放弃的过期快照
+   绝不污染台账。同步路径（load / syncReadOnly / refresh 接管）读与采用同一同步序列、无丢弃
+   窗口，保持读取时直接标记。
+
+**验证**：全新隔离树（verify6）整份补丁 `git apply` 通过；前 284 行与上一版逐字节 cmp 一致；
+原 3 文件与生产现网 `cmp` 逐字节一致；5 文件 `node --check` 全过。
+codex 重启复现 **42/42**（41 原例 + `corruption recovery stays untrusted after a clean host
+restart`）+ 原 41 例 **41/41** + 原 27 例独立套件 **27/27**，断言零放宽；并发手动解散仍
+`fulfilled`（无 ELOCKLOST）。补丁 sha256 `54239d44b14cd591…`（900 行）。
+
+---
+
+## t_50332908 · 疯狂模式宿主桥接
+
+`dsBotRoster` 新增 `ensureMiniBoardRoom({ taskId, name, memberIds, adminId, notice })`
+及 `sendMiniBoardFirstMessage({ taskId, groupId, requestId, text })`。调用期委派到
+宿主实现，已有查群、移群、空闲解散和 HTTP 鉴权保持原路径。
+
+- 建群、公告和任务绑定经写租约在同一次宿主状态事务落盘。绑定存于
+  `state.json` 的 `miniBoardRooms`，随群删除保留。相同任务及规格重放返回原群，
+  已删除的群返回 `mini-board/room-gone`。已发布但耐久性待确认时用原键重试。
+- 首条派工的键为 `mini-board:<taskId>:<groupId>`。宿主先持久化键和文本摘要，
+  再走普通排队发送，以同一真实群的持久账本为确认依据，换 Session 段后仍能重放。
+  错误码为 `mini-board/invalid`、`conflict`、`room-gone`、`cancelled`、
+  `unavailable`、`unconfirmed`（均带 `mini-board/` 前缀）。
+- 先用全新 `ds-bot@0.4.12` 包做 `git apply --check --whitespace=error`。
+  应用补丁并安装隔离依赖后运行
+  `DSBOT_PKG=/绝对路径/隔离包 node --test plugins/dsh-mini-board/test/host-bridge-crazy.test.mjs`。
+  测试使用真实宿主状态存储和群账本，在 Session 控制器边界模拟派工入账与故障。
+  发布仍走本文件的 profile 补丁流程，线上端到端验证另行执行。

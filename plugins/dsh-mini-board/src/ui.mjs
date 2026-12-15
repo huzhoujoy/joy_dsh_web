@@ -1,3 +1,14 @@
+// 名册校验和真实 Bot ID 归一由服务端创群入口负责。
+import { resolveBotByName } from './bot-roster.mjs';
+import {
+  normalizeLastAssigneeName,
+  normalizeAssigneeRoleList,
+  extractLastAssigneeFromTasks,
+  mergeLastAssigneeRecord,
+  resolveDefaultAssignee,
+  resolveDetailInitialRoles,
+} from './last-assignee.mjs';
+
 /**
  * 协议白名单守卫（2026-12-13 安全修复；与 homeworkv2web isValidSourceUrl 同款策略）。
  * 仅放行 http(s):// 绝对地址与单斜杠开头的站内相对路径；
@@ -14,6 +25,89 @@ export function safeUrl(u) {
   if (s.startsWith('/') && !s.startsWith('//')) return s;
   return '';
 }
+
+/**
+ * 拉群首条消息模板（2026-12-14，用户批准方案 1）。
+ *
+ * 必须显式带上任务 ID 与状态回写约定：旧模板只有「新建任务/目标/分工」，
+ * 群里没人知道该回写哪条看板任务，回写闭环断在这里。
+ * 注意：本函数会被 toString() 注入看板页面，故只用单引号字符串、
+ * 换行一律用 String.fromCharCode(10)（避免模板字符串里的转义被吃掉）。
+ *
+ * @param {{id: string, title?: string, description?: string, roles?: object}} task
+ * @param {string} owner 负责人 Bot 名
+ * @param {string} apiBase 该任务的看板 API 路径（basePath + /api/tasks/<id>）
+ * @returns {string} 首条消息全文
+ */
+function buildTaskGoal(task, owner, apiBase) {
+  const roles = (task && task.roles) || {};
+  const names = (list) => (Array.isArray(list) ? list.filter(Boolean).join('、') : '');
+  const ownerNames = names(roles.owner) || '待定';
+  const rdNames = names(roles.rd) || '待定';
+  const qaNames = names(roles.qa) || '待定';
+  const id = String((task && task.id) || '');
+  const patchPath = apiBase || '/plugins/dsh-mini-board/api/tasks/' + id;
+  return [
+    '新建任务：' + ((task && task.title) || ''),
+    '',
+    '目标：' + ((task && task.description) || '请根据任务标题推进'),
+    '分工：负责人 ' + ownerNames + '，开发 ' + rdNames + '，测试 ' + qaNames
+      + '。请 @' + (owner || ownerNames) + ' 牵头拆解并开始推进。',
+    '',
+    '【任务 ID】' + id,
+    '【状态回写约定】目标完成后请由负责人或测试回写看板状态：调用 host 工具 mini_board_update(id="' + id + '", status="done", result="<摘要>")，或 PATCH ' + patchPath + ' {"status":"done","result":"<摘要>"}。',
+  ].join(String.fromCharCode(10));
+}
+
+/**
+ * 群公告（notice）固定格式（2026-12-14 用户需求）。
+ *
+ * 严格四行：任务 ID / 标题 / 任务详情 / 协作要求。
+ * description 为空时兜底「（无）」，绝不出现 undefined / null；
+ * 正文原样保留换行，可读即可读。
+ *
+ * 注意：本函数会被 toString() 注入看板页面，故换行一律用 String.fromCharCode(10)。
+ *
+ * @param {{id?: string, title?: string, description?: string}} task
+ * @returns {string} 群公告全文
+ */
+function buildTaskNotice(task) {
+  const id = String((task && task.id) || '');
+  const title = String((task && task.title) || '');
+  const description = String((task && task.description) || '').trim();
+  return [
+    '- 任务 ID：' + id,
+    '- 标题：' + title,
+    '- 任务详情：' + (description === '' ? '（无）' : description),
+    '- 协作要求：全员围绕本任务推进，完成后同步更新看板状态。',
+  ].join(String.fromCharCode(10));
+}
+
+/**
+ * 建群请求载荷（2026-12-14）。
+ *
+ * 宿主 create-room 接口**不接收 notice**：ds-bot/src/host/channel.js 的 create-room
+ * 分支只传 members/name/avatar/section/sectionId/admin，notice 会被静默丢弃。
+ * 故建群载荷刻意不含 notice，群公告由建群成功后补调 update-room 写入。
+ *
+ * @param {{id?: string, title?: string}} task
+ * @param {string[]} members Bot ID 列表
+ * @param {string} admin 群主 Bot ID
+ * @returns {{name: string, members: string[], admin: string}}
+ */
+function buildCreateRoomPayload(task, members, admin) {
+  const id = String((task && task.id) || '');
+  const title = String((task && task.title) || '');
+  return {
+    name: ('任务 ' + id + ' · ' + title).slice(0, 60),
+    members: members,
+    admin: admin,
+  };
+}
+
+// resolveBotByName 的实现已移到 bot-roster.mjs（服务端 src/index.mjs 与本页共用
+// 同一口径的唯一真源），此处原样转出，页面注入逻辑不变。
+export { buildTaskGoal, buildTaskNotice, buildCreateRoomPayload, resolveBotByName };
 
 export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeUrl = '/' } = {}) {
   const safeBase = basePath.replace(/\/+$/, '');
@@ -150,6 +244,11 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
       background: var(--surface-2);
       color: var(--muted);
     }
+    .col-hint {
+      font-size: 11px;
+      color: var(--muted);
+      margin: -6px 0 8px;
+    }
     .card {
       background: var(--bg);
       border: 1px solid var(--border);
@@ -284,6 +383,12 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
       border-radius: 4px;
     }
     .multi-option:hover { background: var(--surface-2); }
+    .role-hint {
+      margin: -4px 0 12px;
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.5;
+    }
     .group-box {
       background: var(--bg);
       border: 1px solid var(--border);
@@ -295,6 +400,7 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
     .group-goal {
       margin-top: 8px;
       padding: 8px;
+      white-space: pre-wrap;
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 4px;
@@ -346,6 +452,7 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
     </section>
     <section class="col">
       <div class="col-head"><span>DONE</span><span class="badge" id="count-done">0</span></div>
+      <div class="col-hint">done 超过 7 天自动清理</div>
       <div id="col-done"></div>
     </section>
   </main>
@@ -397,6 +504,8 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
         </div>
       </div>
 
+      <div class="role-hint" id="detailRoleHint" style="display:none;"></div>
+
       <div class="field">
         <label>执行回执 / 备注</label>
         <textarea id="detailResult" rows="2"></textarea>
@@ -416,9 +525,17 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
 
   <script>
     const BASE = ${JSON.stringify(safeBase)};
-    const state = { bots: [], tasks: [], activeTaskId: null };
+    // 「上次分配」记忆纯函数（唯一真源 src/last-assignee.mjs，toString 注入；
+    // 声明顺序即依赖顺序：后者可引用前者）。
+    const normalizeLastAssigneeName = (${normalizeLastAssigneeName.toString()});
+    const normalizeAssigneeRoleList = (${normalizeAssigneeRoleList.toString()});
+    const extractLastAssigneeFromTasks = (${extractLastAssigneeFromTasks.toString()});
+    const mergeLastAssigneeRecord = (${mergeLastAssigneeRecord.toString()});
+    const resolveDefaultAssignee = (${resolveDefaultAssignee.toString()});
+    const resolveDetailInitialRoles = (${resolveDetailInitialRoles.toString()});
+    const state = { bots: [], tasks: [], activeTaskId: null, lastAssigneeRecord: null };
     const ROOM_KEY = 'dsh_mini_board_open_room';
-    const unsavedGroups = new Map();
+    const LAST_ASSIGNEE_KEY = 'dsh_mini_board_last_assignee';
     let creatingGroup = false;
 
     // 如果被嵌入在 DSH iframe 内部，隐藏多余的返回按钮
@@ -429,6 +546,7 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
 
     async function api(subPath, options) {
       const res = await fetch(BASE + subPath, Object.assign({
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
       }, options || {}));
       const data = await res.json().catch(function() { return null; });
@@ -436,24 +554,14 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
       return data;
     }
 
-    async function botApi(endpoint, payload) {
-      const res = await fetch('/api/bot', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ endpoint: endpoint, payload: payload }),
-      });
-      if (res.status === 401) throw new Error('登录已失效，请重新登录 DSH');
-      if (res.status === 403) throw new Error('当前登录身份没有执行此操作的权限');
-      const data = await res.json().catch(function() { return null; });
-      if (!res.ok || !data || data.ok !== true) {
-        const err = data && data.error;
-        const fallback = 'DS Bot 请求失败（HTTP ' + res.status + '）';
-        const reason = typeof err === 'string' ? err : err && err.message;
-        throw new Error((err && err.code ? '[' + err.code + '] ' : '') + (reason || fallback));
-      }
-      return data.value;
+    // 群移入 done 分组的待重试提示（2026-12-14，任务 t_ecebf9be）：
+    // PATCH 响应 groupSync.status === 'pending' 时显式告知，巡检会自动重试。
+    function notifyGroupSyncPending(data) {
+      if (!data || !data.groupSync || data.groupSync.status !== 'pending') return;
+      var message = data.groupSync.message || '群移动至 done 分组待重试';
+      alert('任务已保存，但' + message + '。看板巡检会自动重试移群。');
     }
+
 
     function escapeHtml(str) {
       return String(str || '')
@@ -478,6 +586,9 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
     async function loadMeta() {
       const meta = await api('/api/meta');
       state.bots = meta.bots || [];
+      // 阶段二 B-2（t_50332908）：服务端增量字段——宿主桥接可用性 + 「上次分配」
+      // 记忆（服务端记忆优先；localStorage 仅作旧浏览器兜底预填）。
+      state.lastAssigneeRecord = meta.lastAssignee && meta.lastAssignee.roles ? meta.lastAssignee.roles : null;
       const botSelect = document.getElementById('botSelect');
       const filterBot = document.getElementById('filterBot');
       botSelect.innerHTML = '<option value="">Owner（选填）</option>' +
@@ -500,6 +611,49 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
         const active = state.tasks.find(function(t) { return t.id === state.activeTaskId; });
         if (active) renderGroupBox(active);
       }
+    }
+
+    // ---- 「上次分配」记忆（t_00b71691：前端默认选中上次分配的人） ----
+    // 读写安全封装：try/catch 只包存储 API 与 JSON 解析（不可用/坏记录一律
+    // 视为「无记录」，交给最近任务兜底），不包任何业务逻辑——归一、合并、
+    // 决议全部在 src/last-assignee.mjs 的纯函数里显式完成，不吞业务错误。
+
+    function loadLastAssigneeRecord() {
+      try {
+        const raw = window.localStorage.getItem(LAST_ASSIGNEE_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+        return parsed;
+      } catch (err) {
+        return null;
+      }
+    }
+
+    // 阶段二 B-2：服务端记忆优先；localStorage 仅作旧浏览器兜底预填
+    // （仅用户提交后才进服务端记忆，见 createGroupFromDetail 与 saveDetail 路径）。
+    function currentLastAssigneeRecord() {
+      return state.lastAssigneeRecord || loadLastAssigneeRecord();
+    }
+
+    function saveLastAssigneeRecord(incoming) {
+      const merged = mergeLastAssigneeRecord(currentLastAssigneeRecord(), incoming, state.bots);
+      if (!merged.owner.length && !merged.rd.length && !merged.qa.length) return;
+      state.lastAssigneeRecord = { owner: merged.owner, rd: merged.rd, qa: merged.qa };
+      try {
+        window.localStorage.setItem(LAST_ASSIGNEE_KEY, JSON.stringify(merged));
+      } catch (err) {
+        // 存储不可用（隐私模式/配额满）：记忆降级为「最近任务兜底」，不阻断业务。
+      }
+    }
+
+    // 把决议结果落到 #botSelect：owner 已按名册归一为宿主真实名（option 必存在）；
+    // 决议为空（无记忆，或上次的人已不在名册）时保持未选，绝不塞假默认值。
+    function applyDefaultAssignee() {
+      const botSelect = document.getElementById('botSelect');
+      if (!botSelect) return;
+      const resolved = resolveDefaultAssignee(currentLastAssigneeRecord(), state.tasks, state.bots);
+      if (resolved.owner) botSelect.value = resolved.owner;
     }
 
     function formatRoleTags(task) {
@@ -531,6 +685,7 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
             '<div class="card-meta">' +
               '<span class="tag">' + escapeHtml(task.id) + '</span>' +
               '<span class="tag">来源: ' + escapeHtml(task.source) + '</span>' +
+              (task.status === 'done' && task.doneAt ? '<span class="tag">完成于 ' + escapeHtml(task.doneAt) + '</span>' : '') +
               formatRoleTags(task) +
             '</div>' +
             (task.result ? '<div class="card-result">' + escapeHtml(task.result) + '</div>' : '') +
@@ -545,7 +700,17 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
     }
 
     function renderRoleSelector(roleKey, selectedList) {
-      const selectedSet = new Set(selectedList || []);
+      // 存量任务里可能存着旧写法（如小写 'chief'），而真实 Bot 名是 'Chief'。
+      // 回显按忽略大小写匹配，选中项一律回填宿主真实名——既不丢存量配置，
+      // 也不会把错误名字继续写回。
+      const canonicalByKey = {};
+      state.bots.forEach(function(bot) {
+        canonicalByKey[String(bot).trim().toLowerCase()] = bot;
+      });
+      const selectedSet = new Set((selectedList || []).map(function(n) {
+        const key = String(n || '').trim().toLowerCase();
+        return Object.hasOwn(canonicalByKey, key) ? canonicalByKey[key] : n;
+      }));
       const menu = document.getElementById('menu-' + roleKey);
       menu.innerHTML = state.bots.map(function(bot) {
         const checked = selectedSet.has(bot) ? ' checked' : '';
@@ -582,7 +747,7 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
         : (g.url ? ' · <span style="color:var(--muted);">（群链接不在协议白名单内，未渲染为链接）</span>' : '');
       // 文案区分（方案 A）：明确区分「已建群」与「仅生成建群规格」，杜绝假绿。
       const statusLabel = g.status === 'created' ? '已创建群'
-        : g.status === 'created_unsent' ? '已建群，首条目标消息待确认，点击「创建任务群并发送目标」可补发'
+        : g.status === 'created_unsent' ? '历史群已创建，首条目标消息待核对，请在 DSH 打开原群确认'
         : g.status === 'ready_spec' ? '仅生成建群规格（宿主未暴露建群 API）'
         : g.status === 'dispatched_cli' ? '已派发建群 CLI（实际结果以命令为准）'
         : '群状态';
@@ -590,7 +755,29 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
         '<div><strong>' + statusLabel + '：</strong>' + escapeHtml(g.name) + linkHtml + '</div>' +
         (isRealGroup(g) ? '<div>群 ID：<code>' + escapeHtml(g.id) + '</code> · <a href="/" target="_top">返回 DSH</a></div>' : '') +
         '<div style="margin-top:4px;color:var(--muted);">群成员：' + escapeHtml((g.members || []).join(', ')) + '</div>' +
+        (g.notice ? '<div class="group-goal"><strong>群公告：</strong>' + escapeHtml(g.notice) + '</div>' : '') +
+        (g.noticeError ? '<div style="margin-top:4px;color:var(--danger);">群公告写入失败：' + escapeHtml(g.noticeError) + '</div>' : '') +
         '<div class="group-goal">' + escapeHtml(g.goal || '') + '</div>';
+    }
+
+    // 详情弹窗角色预填提示（t_00b71691 第二轮：默认预选必须显式告知；
+    // 保存/建群成功后立即隐藏，杜绝「未保存却假装已保存」）。
+    const ROLE_HINT_LABELS = { owner: 'Owner', rd: 'RD', qa: 'QA' };
+
+    function renderDetailRoleHint(prefilledRoles) {
+      const hint = document.getElementById('detailRoleHint');
+      if (!hint) return;
+      const keys = Array.isArray(prefilledRoles) ? prefilledRoles : [];
+      if (keys.length === 0) {
+        hint.textContent = '';
+        if (hint.style) hint.style.display = 'none';
+        return;
+      }
+      const labels = keys.map(function(key) {
+        return Object.hasOwn(ROLE_HINT_LABELS, key) ? ROLE_HINT_LABELS[key] : String(key);
+      });
+      hint.textContent = '已按上次分配默认预选未配置角色（' + labels.join('、') + '），点击「保存配置」或「创建任务群并发送目标」后生效';
+      if (hint.style) hint.style.display = 'block';
     }
 
     window.openDetail = function(id) {
@@ -602,10 +789,17 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
       document.getElementById('detailDesc').value = task.description || '';
       document.getElementById('detailStatus').value = task.status || 'todo';
       document.getElementById('detailResult').value = task.result || '';
-      const roles = task.roles || {};
-      renderRoleSelector('owner', roles.owner || (task.assignee ? [task.assignee] : []));
-      renderRoleSelector('rd', roles.rd || []);
-      renderRoleSelector('qa', roles.qa || []);
+      // 默认预选决议（t_00b71691 第二轮）：任务已有角色严格保留原值；
+      // 未建群且非 done 的空角色才用「上次分配」预填，并显式提示。
+      const initialRoles = resolveDetailInitialRoles(
+        task,
+        resolveDefaultAssignee(currentLastAssigneeRecord(), state.tasks, state.bots),
+        state.bots,
+      );
+      renderRoleSelector('owner', initialRoles.roles.owner);
+      renderRoleSelector('rd', initialRoles.roles.rd);
+      renderRoleSelector('qa', initialRoles.roles.qa);
+      renderDetailRoleHint(initialRoles.prefilledRoles);
       renderGroupBox(task);
       document.getElementById('detailModal').classList.add('open');
     };
@@ -632,10 +826,15 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
     window.saveDetail = async function() {
       if (!state.activeTaskId) return;
       const payload = collectDetailPayload();
-      await api('/api/tasks/' + encodeURIComponent(state.activeTaskId), {
+      const data = await api('/api/tasks/' + encodeURIComponent(state.activeTaskId), {
         method: 'PATCH',
         body: JSON.stringify(payload),
       });
+      // 详情弹窗保存人员分配 → 同步更新「上次分配」记忆（空角色不覆盖）。
+      saveLastAssigneeRecord(payload.roles);
+      // 保存成功后角色已真实落库 → 立即隐藏预填提示。
+      renderDetailRoleHint([]);
+      notifyGroupSyncPending(data);
       await loadTasks();
     };
 
@@ -659,52 +858,6 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
       }
     }
 
-    function taskGoal(task, owner) {
-      const roles = task.roles;
-      return [
-        '新建任务：' + task.title,
-        '',
-        '目标：' + (task.description || '请根据任务标题推进'),
-        '分工：负责人 ' + roles.owner.join('、') + '，开发 ' + (roles.rd.join('、') || '待定')
-          + '，测试 ' + (roles.qa.join('、') || '待定') + '。请 @' + owner + ' 牵头拆解并开始推进。',
-      ].join(String.fromCharCode(10));
-    }
-
-    async function createTaskRoom(task) {
-      const roles = task.roles;
-      const owner = roles.owner[0];
-      if (!owner) throw new Error('请至少选择一位负责人');
-      const names = Array.from(new Set(roles.owner.concat(roles.rd, roles.qa)));
-      if (names.length < 2 || names.length > 12) throw new Error('群成员须为 2 至 12 个不同的 Bot');
-      const roster = await botApi('state', {});
-      if (!roster || !Array.isArray(roster.bots)) throw new Error('DS Bot 未返回成员列表');
-      const ids = names.map(function(name) {
-        const matches = roster.bots.filter(function(bot) { return bot && bot.name === name; });
-        if (matches.length !== 1) throw new Error(matches.length ? '有同名 Bot：' + name : '找不到 Bot：' + name);
-        const bot = matches[0];
-        if (bot.private === true) throw new Error('私有 Bot 不能加入群聊：' + name);
-        if (typeof bot.id !== 'string' || !bot.id.trim()) throw new Error('Bot 缺少有效 ID：' + name);
-        return bot.id;
-      });
-      const members = Array.from(new Set(ids));
-      if (members.length < 2) throw new Error('群成员须为至少两个不同的 Bot');
-      const name = ('任务 ' + task.id + ' · ' + task.title).slice(0, 60);
-      const room = await botApi('create-room', { name: name, members: members, admin: ids[0] });
-      if (!room || typeof room.id !== 'string' || !room.id.trim()) throw new Error('宿主未返回真实群 ID，请先到 DSH 确认是否已建群');
-      return {
-        id: room.id,
-        name: room.name || name,
-        status: 'created_unsent',
-        url: '',
-        members: names,
-        roles: roles,
-        goal: taskGoal(task, owner),
-        goalSent: false,
-        requestId: 'mini-board:' + task.id + ':' + room.id,
-        createdAt: new Date().toISOString(),
-      };
-    }
-
     window.createGroupFromDetail = async function() {
       if (!state.activeTaskId || creatingGroup) return;
       creatingGroup = true;
@@ -721,41 +874,23 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
       let phase = '保存任务配置';
       try {
         const payload = collectDetailPayload();
-        // 此入口只在首条消息确认后推进状态，表单状态仍可从「保存配置」单独修改。
         delete payload.status;
-        let task = await patchTask(payload);
-        let group = isRealGroup(task.group) ? task.group : unsavedGroups.get(taskId);
-        if (group && group.status === 'created') {
-          goToRoom(group);
+        const task = await patchTask(payload);
+        saveLastAssigneeRecord(payload.roles);
+        renderDetailRoleHint([]);
+        if (isRealGroup(task.group) && task.group.status === 'created') {
+          goToRoom(task.group);
           return;
         }
-        if (!group) {
-          phase = '创建任务群';
-          group = await createTaskRoom(task);
-          unsavedGroups.set(taskId, group);
+        phase = '创建任务群';
+        const data = await api(taskPath + '/create-group', { method: 'POST', body: '{}' });
+        const serverGroup = data && data.task && data.task.group;
+        if (!isRealGroup(serverGroup) || serverGroup.status !== 'created') {
+          throw new Error('服务端未确认真实建群及首发');
         }
-        if (!isRealGroup(task.group) || !group.requestId || !group.goal) {
-          phase = '保存已创建的群（群 ID：' + group.id + '）';
-          const owner = task.roles.owner[0];
-          if (!group.goal && !owner) throw new Error('请先选择负责人');
-          group = Object.assign({}, group, {
-            requestId: group.requestId || 'mini-board:' + taskId + ':' + group.id,
-            goal: group.goal || taskGoal(task, owner),
-          });
-          task = await patchTask({ groupId: group.id, group: group });
-        }
-        unsavedGroups.delete(taskId);
-        phase = '发送首条目标消息（群 ID：' + group.id + ' 已保存，可点击重试）';
-        const sent = await botApi('send', { sessionId: group.id, text: group.goal, requestId: group.requestId });
-        if (sent !== true) throw new Error('宿主未确认消息已保存');
-        phase = '保存已发送状态（群 ID：' + group.id + '，重试将沿用原请求 ID）';
-        const finalGroup = Object.assign({}, group, {
-          status: 'created',
-          goalSent: true,
-          sentAt: new Date().toISOString(),
-        });
-        task = await patchTask({ groupId: group.id, group: finalGroup, status: task.status === 'todo' ? 'doing' : task.status });
-        goToRoom(task.group);
+        if (state.activeTaskId === taskId) renderGroupBox(data.task);
+        await loadTasks();
+        goToRoom(serverGroup);
       } catch (err) {
         alert(phase + '失败：' + err.message);
       } finally {
@@ -774,10 +909,11 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
     };
 
     window.updateTask = async function(id, patch) {
-      await api('/api/tasks/' + encodeURIComponent(id), {
+      const data = await api('/api/tasks/' + encodeURIComponent(id), {
         method: 'PATCH',
         body: JSON.stringify(patch),
       });
+      notifyGroupSyncPending(data);
       await loadTasks();
     };
     window.deleteTask = async function(id) {
@@ -805,6 +941,10 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
       document.getElementById('titleInput').value = '';
       document.getElementById('descInput').value = '';
       await loadTasks();
+      // 记住本次分配（留空不覆盖旧记忆），并把 #botSelect 复位到「上次分配的
+      // Owner」——连续建单不必重选（标题/描述已清空，选择保留）。
+      if (owner) saveLastAssigneeRecord({ owner: [owner], rd: [], qa: [] });
+      applyDefaultAssignee();
     });
 
     document.getElementById('refreshBtn').addEventListener('click', loadTasks);
@@ -816,6 +956,8 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
     (async function() {
       await loadMeta();
       await loadTasks();
+      // 名册与任务列表都就绪后，再把「上次分配的 Owner」落到 #botSelect 默认选中。
+      applyDefaultAssignee();
       setInterval(loadTasks, 5000);
     })();
   </script>
