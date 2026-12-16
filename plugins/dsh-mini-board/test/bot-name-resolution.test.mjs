@@ -374,7 +374,7 @@ test('收口 1：create-group 校验失败返回 400 且磁盘任务完全未被
     // 磁盘一个字节都不许变：旧实现先落盘再校验，400 返回时 Owner 已被覆盖。
     assert.equal(fs.readFileSync(file, 'utf8'), fileBefore, '校验失败时磁盘任务文件不得被改写');
     const stored = api.store.get(task.id);
-    assert.deepEqual(stored.roles, { owner: ['Chief'], rd: ['minimax'], qa: [] }, '内存 roles 同样不得变');
+    assert.deepEqual(stored.roles, { owner: ['Chief'], pm: [], tl: [], rd: ['minimax'], qa: [], uat: [] }, '内存 roles 同样不得变');
     assert.equal(stored.assignee, 'Chief', 'Owner 不得被无效名字覆盖');
     assert.ok(!stored.group, '不得落盘任何群信息');
   });

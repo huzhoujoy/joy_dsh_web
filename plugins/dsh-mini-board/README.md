@@ -36,13 +36,16 @@ Bot 经 host 工具自行查单与回写状态。
 | `dshHomeUrl` | `/` | 看板「返回 DSH 首页」链接 |
 | `bots` | Chief/antigravity/codex/minimax-pro/minimax | 宿主名册不可读时的兜底名单（名字须与宿主注册名逐字一致，含大小写） |
 | `dispatchCommand` | 空 | 派发 CLI 模板：`{{id}} {{bot}} {{title}} {{prompt}}` |
-| `createGroupCommand` | 空 | 建群 CLI 模板：`{{id}} {{name}} {{members}} {{owner}} {{rd}} {{qa}} {{goal}}` |
 
-## 派发/建群的三层渐进式回退
+## 派发/建群的渐进式回退（2026-12-16 按代码实况修正）
 
-1. 宿主 API：`ctx.dsh.dispatch` / `ctx.dsh.createGroup`（或 `ctx.group.create`）；
-2. CLI 命令模板（`dispatchCommand` / `createGroupCommand`，detached spawn）；
-3. 兜底状态：派发 → `queued`；建群 → `ready_spec`（含完整群目标文本，可人工/脚本接手）。
+- **派发**：宿主 API `ctx.dsh.dispatch` → CLI 命令模板（`dispatchCommand`，detached spawn，
+  占位符 `{{id}} {{bot}} {{title}} {{prompt}}`）→ 两者皆无时兜底状态 `queued`。
+- **建群**：统一走宿主桥接（`createManualGroup` → 宿主建群 API）；桥接不可用时显式报
+  HTTP 503（`mini-board/unavailable`），无 CLI 模板回退、绝不静默落占位群。
+- `ready_spec` / `dispatched_cli` 是历史占位群状态：读取旧数据时识别（不算真实群、不参与
+  群生命周期与解散候选），页面渲染「仅生成建群规格」；当前版本不再产生新的占位群。
+  （旧文档中的 `createGroupCommand` 建群模板配置已不存在于 Config schema，属文档债，一并清除。）
 
 ## Bot 名册（人员选项的真源）
 
@@ -77,8 +80,13 @@ Bot 经 host 工具自行查单与回写状态。
   - `status`（可选，默认 `todo`）：传非空值时严格校验属于 todo/doing/done，
     非法值显式报错，绝不静默回落；
   - `assignee`（可选）：指派 Bot 名（须为宿主真实注册名，如 `Chief`）；
-  - `owner` / `rd` / `qa`（可选）：字符串数组，映射到 `roles` 三角色；
-    也可改传 `roles` 对象（`{owner, rd, qa}`），两种形态同时给出时合并去重；
+  - `owner` / `pm` / `tl` / `rd` / `qa` / `uat`（可选）：字符串数组，映射到 `roles`
+    六角色（Owner 团队主管 → PM 项目经理 → TL 主程 → RD 开发 → QA 测试 → UAT 验收）；
+    也可改传 `roles` 对象（`{owner, pm, tl, rd, qa, uat}`），两种形态同时给出时合并去重；
+    新建任务时某角色在两种形态中都缺席 → 自动填默认 Bot（Owner=antigravity、PM=codex、
+    TL=minimax-pro、RD=minimax、QA=chief、UAT=kimi；默认 Bot 不在宿主名册时该角色留 `[]`，
+    绝不塞名册外假名）；显式跳过记号 `[]` / `null` / `""` / `"-"` / `["-"]` 一律归一为 `[]`
+    且视为显式意图，绝不被默认 Bot 回填（更新路径 `PATCH` 任何情况下都不填默认）；
   - `autoDispatch`（可选，默认 false）：显式 `true` 时建单后立即派发给 assignee；
     派发对象按 assignee → roles.owner[0] → roles.rd[0] 解析（与 store.create 同口径），
     全部为空时在落库之前显式报错 `autoDispatch requires assignee`，不留半成品任务；

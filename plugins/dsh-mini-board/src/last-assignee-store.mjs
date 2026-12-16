@@ -3,7 +3,9 @@
  *
  * 契约（antigravity 签批，2026-12-14）：
  *  - 在 dataFile 同目录持久化 last-assignee.json，形态
- *    { roles: { owner: string[], rd: string[], qa: string[] }, updatedAt }；
+ *    { roles: { owner: string[], pm: string[], tl: string[], rd: string[], qa: string[], uat: string[] }, updatedAt }
+ *    （2026-12-16，t_39732d30：3 角色扩 6 角色；写路径恒写全 6 键，读路径对旧
+ *    3 键文件的缺失键容错为 []——见 strictRoles）；
  *  - 内部串行写入（Promise 链）+ 同目录临时文件原子 rename——读者永远看不到半个文件；
  *  - 安全读取：文件缺失/损坏/结构不对一律返回 null 并记录原因，绝不塞假值；
  *  - 保存接口仅供人工提交路径调用；自动补位调度器只读、绝不反写（见
@@ -16,8 +18,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-/** 记录中的三个角色键。 */
-export const LAST_ASSIGNEE_ROLES = ['owner', 'rd', 'qa'];
+/** 记录中的角色键（2026-12-16，t_39732d30：3 扩 6，顺序与 store.mjs ROLE_KEYS 一致）。 */
+export const LAST_ASSIGNEE_ROLES = ['owner', 'pm', 'tl', 'rd', 'qa', 'uat'];
 
 /** 默认持久化路径（可被 dataFile 注入覆盖；测试必须注入）。 */
 export const DEFAULT_LAST_ASSIGNEE_FILE = path.join(os.homedir(), '.dsh', 'dsh-mini-board', 'last-assignee.json');
@@ -34,16 +36,22 @@ function normalizeRoleList(value) {
 }
 
 /**
- * 读路径严格校验（缺陷 5b，零强转）：roles 必须是普通对象，owner/rd/qa 必须
- * 全部存在且为数组，且每个元素都是 trim 后非空的字符串。含对象/数字/null/
- * 空白字符串等脏元素、或结构不符 → 判损坏返回 null（绝不 String() 强转脏数据）。
+ * 读路径严格校验（缺陷 5b，零强转；2026-12-16 t_39732d30 缺键容错）：
+ * roles 必须是普通对象；6 个角色键中「存在的键」必须为数组且每个元素都是
+ * trim 后非空的字符串——含对象/数字/null/空白字符串等脏元素 → 判损坏返回
+ * null（绝不 String() 强转脏数据）。缺失键视为「该角色未配置」容错为 []，
+ * 不再判损坏——兼容旧 3 键 last-assignee.json：读取不崩溃、不丢失已有记忆。
  * @param {unknown} roles 磁盘读出的 roles 字段
- * @returns {{owner: string[], rd: string[], qa: string[]}|null}
+ * @returns {{owner: string[], pm: string[], tl: string[], rd: string[], qa: string[], uat: string[]}|null}
  */
 function strictRoles(roles) {
   if (!roles || typeof roles !== 'object' || Array.isArray(roles)) return null;
   const out = {};
   for (const role of LAST_ASSIGNEE_ROLES) {
+    if (!Object.hasOwn(roles, role)) {
+      out[role] = []; // 缺失键容错（旧 3 键文件）：未配置 ≠ 损坏。
+      continue;
+    }
     const list = roles[role];
     if (!Array.isArray(list)) return null;
     const names = [];
@@ -109,7 +117,7 @@ export function createLastAssigneeStore(options = {}) {
       if (!roles) throw new Error('缺少 roles 对象');
       // 读路径严格校验（缺陷 5b）：脏元素/结构损坏一律判 corrupt，绝不强转。
       const strict = strictRoles(roles);
-      if (!strict) throw new Error('roles 结构损坏：owner/rd/qa 必须均为非空字符串数组');
+      if (!strict) throw new Error('roles 结构损坏：存在的角色键必须均为非空字符串数组');
       return {
         roles: strict,
         updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : null,
@@ -135,17 +143,18 @@ export function createLastAssigneeStore(options = {}) {
 
   /**
    * 保存（仅人工提交路径调用；自动补位不反写）。串行排队 + 原子 rename。
-   * @param {{owner?: unknown, rd?: unknown, qa?: unknown}} rolesInput 角色名数组
-   * @returns {Promise<{roles: {owner: string[], rd: string[], qa: string[]}, updatedAt: string}>}
+   * 写路径恒写全 6 键（t_39732d30）：未提供的角色键归一为 []。
+   * @param {{owner?: unknown, pm?: unknown, tl?: unknown, rd?: unknown, qa?: unknown, uat?: unknown}} rolesInput 角色名数组
+   * @returns {Promise<{roles: {owner: string[], pm: string[], tl: string[], rd: string[], qa: string[], uat: string[]}, updatedAt: string}>}
    */
   function save(rolesInput) {
     const rolesIn = rolesInput && typeof rolesInput === 'object' ? rolesInput : {};
+    const rolesOut = {};
+    for (const role of LAST_ASSIGNEE_ROLES) {
+      rolesOut[role] = normalizeRoleList(rolesIn[role]);
+    }
     const record = {
-      roles: {
-        owner: normalizeRoleList(rolesIn.owner),
-        rd: normalizeRoleList(rolesIn.rd),
-        qa: normalizeRoleList(rolesIn.qa),
-      },
+      roles: rolesOut,
       updatedAt: nowFn(),
     };
     writeChain = writeChain.then(() => writeRecord(record), () => writeRecord(record));

@@ -5,6 +5,17 @@ import { safeUrl } from './ui.mjs';
 
 export const VALID_STATUSES = ['todo', 'doing', 'done'];
 
+// ---- 6 角色标准交付流水线（2026-12-16，任务 t_39732d30；codex 契约变更单）----
+// 单一真源常量：角色固定顺序 / 展示标签 / 默认 Bot 映射 / 显式跳过记号。
+// 旧 3 角色（Owner/RD/QA）扩展为 6；存量仅 3 键的历史数据读取时兼容归一
+//（缺失键补 []，绝不回填默认 Bot——默认填充只发生在「新建 + 键双缺席」，
+// 见 applyDefaultRoles）。
+export const ROLE_KEYS = ['owner', 'pm', 'tl', 'rd', 'qa', 'uat'];
+export const ROLE_LABELS = { owner: 'Owner', pm: 'PM', tl: 'TL', rd: 'RD', qa: 'QA', uat: 'UAT' };
+export const DEFAULT_ROLE_BOTS = { owner: 'antigravity', pm: 'codex', tl: 'minimax-pro', rd: 'minimax', qa: 'chief', uat: 'kimi' };
+// 显式跳过记号：「-」/「--」与空值同样归一为 []（L1/L2 轻量任务跳过环节）。
+export const ROLE_SKIP_TOKENS = new Set(['-', '--']);
+
 // 2026-12-14（用户批准方案 1）：done 任务自动清理窗口（7 天）与解散群判定宽限期（5 分钟）。
 export const DONE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export const GROUP_GRACE_MS = 5 * 60 * 1000;
@@ -13,8 +24,9 @@ export const GROUP_DISSOLVE_AFTER_MS = 5 * 24 * 60 * 60 * 1000;
 
 function normalizeBotList(input) {
   if (!Array.isArray(input)) {
-    if (typeof input === 'string' && input.trim()) {
-      return [input.trim()];
+    const single = typeof input === 'string' ? input.trim() : '';
+    if (single && !ROLE_SKIP_TOKENS.has(single)) {
+      return [single];
     }
     return [];
   }
@@ -22,7 +34,7 @@ function normalizeBotList(input) {
   const out = [];
   for (const item of input) {
     const val = String(item || '').trim();
-    if (val && !seen.has(val)) {
+    if (val && !ROLE_SKIP_TOKENS.has(val) && !seen.has(val)) {
       seen.add(val);
       out.push(val);
     }
@@ -30,17 +42,79 @@ function normalizeBotList(input) {
   return out;
 }
 
+/**
+ * 角色归一（2026-12-16，t_39732d30：3 键扩 6 键）。
+ *
+ * 恒输出完整 6 键、纯字符串数组对象，键序严格按 ROLE_KEYS（保证 JSON 落盘
+ * 稳定）；支持单字符串/数组/null/undefined；剔除空白与 ROLE_SKIP_TOKENS
+ *（「-」/「--」）；去重保序。缺失键一律归一为 []——本函数绝不填默认 Bot
+ *（默认填充是「新建入口」的职责，见 applyDefaultRoles）。
+ *
+ * @param {object} [roles] 归一前的角色对象（旧 3 键数据同样适用）
+ * @returns {{owner: string[], pm: string[], tl: string[], rd: string[], qa: string[], uat: string[]}}
+ */
 export function normalizeRoles(roles = {}) {
-  return {
-    owner: normalizeBotList(roles.owner),
-    rd: normalizeBotList(roles.rd),
-    qa: normalizeBotList(roles.qa),
-  };
+  const source = roles && typeof roles === 'object' && !Array.isArray(roles) ? roles : {};
+  const out = {};
+  for (const key of ROLE_KEYS) {
+    out[key] = normalizeBotList(source[key]);
+  }
+  return out;
+}
+
+/**
+ * 「新建任务」默认 Bot 填充（2026-12-16，t_39732d30 契约；仅供两个新建入口调用）。
+ *
+ * 判据（键存在即显式意图，与值无关）：
+ *  - 角色键在 rawRoles 中显式提供（哪怕值是 [] / null / 空串 / 「-」/「--」）
+ *    → 视为显式意图（含 L1/L2 显式跳过）：只归一为 []，绝不被默认 Bot 覆盖；
+ *  - 仅当角色键双缺席（扁平与嵌套两种形态均未提供）时，才填 DEFAULT_ROLE_BOTS[key]；
+ *  - 名册门禁：roster 为非空数组时，默认 Bot 必须在名册内才填充（按宿主 findBot
+ *    口径 trim + 忽略大小写匹配，填名册里的真实写法），不在名册则该角色留 []
+ *    （绝不塞名册外假名）；roster 未提供/为空时直接填 DEFAULT_ROLE_BOTS[key]。
+ *
+ * 更新路径（PATCH）与疯狂调度器回退链绝不经过本函数——DEFAULT_ROLE_BOTS
+ * 只在新建时生效（存量旧任务绝不因调度被自动补位拉进默认 Bot 建群）。
+ *
+ * @param {object} rawRoles 归一化前的角色意图（键存在性即显式意图）
+ * @param {unknown} roster 宿主可用名册（字符串数组或 {name}/{id} 对象数组；null/空 = 无门禁）
+ * @returns {{owner: string[], pm: string[], tl: string[], rd: string[], qa: string[], uat: string[]}} 完整 6 键
+ */
+export function applyDefaultRoles(rawRoles, roster) {
+  const source = rawRoles && typeof rawRoles === 'object' && !Array.isArray(rawRoles) ? rawRoles : {};
+  const rosterList = Array.isArray(roster) ? roster : [];
+  const canonical = new Map();
+  for (const item of rosterList) {
+    let raw = '';
+    if (typeof item === 'string') raw = item;
+    else if (item && typeof item === 'object') {
+      raw = typeof item.name === 'string' ? item.name : (typeof item.id === 'string' ? item.id : '');
+    }
+    const name = String(raw).trim();
+    if (name && !canonical.has(name.toLowerCase())) canonical.set(name.toLowerCase(), name);
+  }
+  const out = {};
+  for (const key of ROLE_KEYS) {
+    if (Object.hasOwn(source, key)) {
+      out[key] = normalizeBotList(source[key]);
+      continue;
+    }
+    const fallback = String(DEFAULT_ROLE_BOTS[key] || '');
+    if (!fallback) {
+      out[key] = [];
+    } else if (canonical.size > 0) {
+      const hit = canonical.get(fallback.toLowerCase());
+      out[key] = hit ? [hit] : [];
+    } else {
+      out[key] = [fallback];
+    }
+  }
+  return out;
 }
 
 export function collectUniqueMembers(task) {
   const roles = normalizeRoles(task.roles || {});
-  const all = [...roles.owner, ...roles.rd, ...roles.qa];
+  const all = ROLE_KEYS.flatMap((key) => roles[key]);
   if (task.assignee) all.push(task.assignee);
   return normalizeBotList(all);
 }

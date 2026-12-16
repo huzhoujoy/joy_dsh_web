@@ -507,37 +507,31 @@ test('B1 用真实 ID 建群，首条消息确认前保留待办与持久预留�
   assert.equal(JSON.parse(board.window.sessionStorage.getItem(ROOM_KEY)).roomId, 'room-live');
 });
 
-test('B1 发信失败保持待办，同一群及请求 ID 重试，旧规格不参与复用', async () => {
+test('B1 首轮发信未确认不误报：自动重试同键确认成功后跳转', async () => {
   let attempt = 0;
   const board = await runBoard({ legacy: true, send(input) {
     if (++attempt === 1) throw Object.assign(new Error('写入尚未确认'), { code: 'mini-board/unconfirmed' });
     return { status: 'confirmed', groupId: input.groupId, requestId: input.requestId };
   } });
   await board.window.createGroupFromDetail();
-  assert.equal(board.getTask().status, 'todo');
-  const [pending] = board.api.reservationStore.read();
-  assert.equal(pending.phase, 'sending');
-  assert.equal(pending.groupId, 'room-live');
-  assert.match(board.alerts[0], /写入尚未确认/);
-  assert.equal(board.window.location.href, '/plugins/dsh-mini-board');
-  await board.window.createGroupFromDetail();
+  assert.equal(attempt, 2, '首轮未确认后自动重试确认成功');
+  assert.equal(board.getTask().status, 'doing');
+  assert.equal(board.getTask().groupId, 'room-live');
+  assert.equal(board.alerts.length, 0, '不再把可自愈的 kept 当失败弹窗');
+  assert.equal(board.window.location.href, '/', '成功后正常跳转群聊');
   assert.deepEqual(board.requests.map(r => r.endpoint), ['ensure', 'send', 'send']);
   assert.deepEqual(board.requests[1].payload, board.requests[2].payload);
-  assert.equal(board.getTask().status, 'doing');
 });
 
-test('群 ID 落盘失败时不发送，原键重试不会重复建群', async () => {
+test('群 ID 落盘失败后自动重试同规格建群，发送一次且不重复建群', async () => {
   const board = await runBoard({ failSaveRoom: true });
-  await board.window.createGroupFromDetail();
-  assert.deepEqual(board.requests.map(r => r.endpoint), ['ensure']);
-  assert.equal(board.getTask().groupId, null);
-  assert.equal(board.getTask().status, 'todo');
-  assert.match(board.alerts[0], /模拟写盘失败/);
   await board.window.createGroupFromDetail();
   assert.deepEqual(board.requests.map(r => r.endpoint), ['ensure', 'ensure', 'send']);
   assert.deepEqual(board.requests[0].payload, board.requests[1].payload);
   assert.equal(board.rooms.size, 1);
   assert.equal(board.getTask().status, 'doing');
+  assert.equal(board.alerts.length, 0);
+  assert.equal(board.window.location.href, '/');
 });
 
 function runRail({ target, provideNavigation = false } = {}) {

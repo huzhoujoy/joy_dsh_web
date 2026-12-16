@@ -4,7 +4,8 @@
  * 契约（antigravity/codex 签批，2026-12-14）：
  *  - 一切外部能力依赖注入：任务列表 / 名册 / 上次分配存储 / 宿主建群与首发 /
  *    状态重读 / 看板推进，全部从 options 注入，本模块不 import 任何在途文件
- *    （只读复用 src/last-assignee.mjs 的纯函数）；
+ *    （只读复用 src/last-assignee.mjs 的纯函数；2026-12-16 t_39732d30 起另
+ *    引入 src/store.mjs 的 6 角色常量——纯常量、无宿主文件依赖、无副作用）；
  *  - 可合并唤醒（coalesced wakeup）：runOnce 期间再次 wake 只记一个待办，
  *    当前轮结束后合并补跑一轮；宿主级错误按指数退避（5s 起、上限 60s）定时唤醒；
  *  - 每次调用宿主前实时重读 humanStatus：退出 crazy 立刻停止新单准入；
@@ -44,6 +45,14 @@
  * @module crazy-dispatcher
  */
 import { normalizeAssigneeRoleList, extractLastAssigneeFromTasks } from './last-assignee.mjs';
+// 6 角色常量唯一真源（t_39732d30）：store.mjs 为纯模块（仅函数/常量定义，
+// import 无副作用），不违反本模块「不 import 在途文件」纪律。
+import { ROLE_KEYS, ROLE_LABELS } from './store.mjs';
+
+/** 6 角色空位记录（t_39732d30）：每次返回新对象，避免共享引用被意外修改。 */
+function emptyRoles() {
+  return { owner: [], pm: [], tl: [], rd: [], qa: [], uat: [] };
+}
 
 /** 任务级错误：跳过该单，继续检查下一单。 */
 export const HOST_TASK_ERROR_CODES = ['mini-board/invalid', 'mini-board/conflict', 'mini-board/room-gone', 'mini-board/cancelled'];
@@ -115,10 +124,17 @@ export function defaultFirstMessage(task, resolved) {
 
 function membersLine(lines, resolved) {
   if (!resolved) return;
-  const parts = [];
-  if (resolved.rdNames && resolved.rdNames.length > 0) parts.push('研发：' + resolved.rdNames.join('、'));
-  if (resolved.qaNames && resolved.qaNames.length > 0) parts.push('测试：' + resolved.qaNames.join('、'));
-  if (parts.length > 0) lines.push('参与：' + parts.join('；'));
+  // 派单摘要按 ROLE_LABELS 顺序输出 6 角色、空位 -（t_39732d30）。
+  // roleNames 为 6 角色单一出口；兼容旧形态 resolved（仅三平铺字段）时
+  // 缺失角色按空位处理，绝不伪造。
+  const roleNames = resolved.roleNames && typeof resolved.roleNames === 'object'
+    ? resolved.roleNames
+    : { owner: resolved.ownerNames, rd: resolved.rdNames, qa: resolved.qaNames };
+  const parts = ROLE_KEYS.map(function(key) {
+    const names = Array.isArray(roleNames[key]) ? roleNames[key] : [];
+    return ROLE_LABELS[key] + '：' + (names.length > 0 ? names.join('、') : '-');
+  });
+  lines.push('参与：' + parts.join('；'));
 }
 
 /** 错误码提取：Error.code 优先，其次 err.error.code / err.cause.code。 */
@@ -275,7 +291,7 @@ export function createCrazyDispatcher(options = {}) {
       spec: raw.spec && typeof raw.spec === 'object' ? raw.spec : null,
       firstText: typeof raw.firstText === 'string' ? raw.firstText : '',
       members: Array.isArray(raw.members) ? raw.members : [],
-      roles: raw.roles && typeof raw.roles === 'object' ? raw.roles : { owner: [], rd: [], qa: [] },
+      roles: raw.roles && typeof raw.roles === 'object' ? raw.roles : emptyRoles(),
       phase,
       groupId: typeof raw.groupId === 'string' && raw.groupId !== '' ? raw.groupId : null,
       requestId: typeof raw.requestId === 'string' && raw.requestId !== '' ? raw.requestId : null,
@@ -467,7 +483,11 @@ export function createCrazyDispatcher(options = {}) {
 
   // ---------- 单任务角色解析 ----------
   /**
-   * @returns {{ok: true, ownerBot, adminId, memberIds, members, ownerNames, rdNames, qaNames, roles}
+   * 2026-12-16（t_39732d30）：角色循环扩为 ROLE_KEYS 6 角色——owner 仍必填，
+   * 其余 5 角色（pm/tl/rd/qa/uat）尽力而为不阻断；DEFAULT_ROLE_BOTS 绝不进入
+   * 本函数的回退链（显式角色 → last-assignee store → 历史任务提取三级原样保留，
+   * 存量旧任务绝不因默认 Bot 被自动补位建群）。
+   * @returns {{ok: true, ownerBot, adminId, memberIds, members, ownerNames, rdNames, qaNames, roleNames, roles}
    *          | {ok: false, reason: string}}
    */
   function resolveTaskRoles(task, index, storeRecord, tasks) {
@@ -485,10 +505,10 @@ export function createCrazyDispatcher(options = {}) {
       return Array.isArray(roles[role]) ? roles[role] : [];
     };
 
-    const resolvedRoles = { owner: [], rd: [], qa: [] };
-    const resolvedBots = { owner: [], rd: [], qa: [] };
+    const resolvedRoles = emptyRoles();
+    const resolvedBots = emptyRoles();
 
-    for (const role of ['owner', 'rd', 'qa']) {
+    for (const role of ROLE_KEYS) {
       const explicit = explicitOf(role);
       if (explicit.length > 0) {
         // 显式角色：严格解析；失效/同名歧义 → 整单跳过（绝不悄悄换人）。
@@ -522,13 +542,14 @@ export function createCrazyDispatcher(options = {}) {
         candidates = normalizeAssigneeRoleList(fromTasks[historyKey], index.bots)
           .filter((n) => !picked.has(n.toLowerCase()));
       }
-      // 缺陷 4：RD/QA 非必填——仅 Owner 必须有可用配置；RD/QA 解析为空时留空继续，
-      // 最终由「有效 Owner + 2-12 个可入群 Bot」的成员数校验把关。
+      // 缺陷 4（t_39732d30 扩 6）：除 Owner 外 5 角色（pm/tl/rd/qa/uat）非必填——
+      // 仅 Owner 必须有可用配置；其余角色解析为空时留空继续，最终由「有效 Owner +
+      // 2-12 个可入群 Bot」的成员数校验把关。
       if (candidates.length === 0) {
         if (role === 'owner') {
           return { ok: false, reason: 'role-owner-unresolved: 显式为空且记忆/历史全失配，无可用配置' };
         }
-        continue; // rd/qa 留空，不阻断
+        continue; // 非 Owner 角色留空，不阻断
       }
       for (const name of candidates) {
         const r = resolveName(index, name);
@@ -548,10 +569,10 @@ export function createCrazyDispatcher(options = {}) {
     const ownerBot = resolvedBots.owner[0];
     if (!ownerBot) return { ok: false, reason: 'owner-unresolved' };
 
-    // 成员 = owner + rd + qa 去重（宿主语义：admin 必须也是成员）。
+    // 成员 = 6 角色去重（宿主语义：admin 必须也是成员；t_39732d30 扩 6）。
     const memberBots = [];
     const seenIds = new Set();
-    for (const bot of [].concat(resolvedBots.owner, resolvedBots.rd, resolvedBots.qa)) {
+    for (const bot of ROLE_KEYS.flatMap((key) => resolvedBots[key])) {
       if (!isJoinable(bot)) return { ok: false, reason: 'private-bot-in-members: ' + String(bot.name) };
       if (seenIds.has(bot.id)) continue;
       seenIds.add(bot.id);
@@ -564,6 +585,16 @@ export function createCrazyDispatcher(options = {}) {
       return { ok: false, reason: 'members-above-max: ' + memberBots.length + ' > ' + maxMembers };
     }
 
+    // roleNames / roles 均为 6 角色映射（t_39732d30）；ownerNames/rdNames/qaNames
+    // 是升级前的平铺字段，保留兼容既有消费方，新代码一律用 6 角色字段。
+    const resolvedRoleNames = {
+      owner: resolvedRoles.owner,
+      pm: resolvedRoles.pm,
+      tl: resolvedRoles.tl,
+      rd: resolvedRoles.rd,
+      qa: resolvedRoles.qa,
+      uat: resolvedRoles.uat,
+    };
     return {
       ok: true,
       ownerBot,
@@ -573,7 +604,8 @@ export function createCrazyDispatcher(options = {}) {
       ownerNames: resolvedRoles.owner,
       rdNames: resolvedRoles.rd,
       qaNames: resolvedRoles.qa,
-      roles: { owner: resolvedRoles.owner, rd: resolvedRoles.rd, qa: resolvedRoles.qa },
+      roleNames: resolvedRoleNames,
+      roles: resolvedRoleNames,
     };
   }
 
@@ -738,7 +770,7 @@ export function createCrazyDispatcher(options = {}) {
         spec: data.spec || null,
         firstText: typeof data.firstText === 'string' ? data.firstText : '',
         members: Array.isArray(data.members) ? data.members : [],
-        roles: data.roles && typeof data.roles === 'object' ? data.roles : { owner: [], rd: [], qa: [] },
+        roles: data.roles && typeof data.roles === 'object' ? data.roles : emptyRoles(),
         phase: 'reserved',
         groupId: null,
         requestId: null,
@@ -1084,15 +1116,35 @@ export function createCrazyDispatcher(options = {}) {
       if (conflict) wake();
       throw Object.assign(new Error(gate.reason), { code: conflict ? 'mini-board/conflict' : 'mini-board/unavailable' });
     }
-    const { outcome, error } = await driveReservation(saved.taskId);
+    let { outcome, error } = await driveReservation(saved.taskId);
     if (outcome === 'done') return;
+    // 首轮 kept（后台已调度自动重试）不是终态失败：等待自动重试收敛，成功则由调用方
+    // 读取已绑定群并触发前端跳转；隔离等终态失败仍抛错给 UI。
+    if (outcome === 'kept' && scheduleRetryWake()) {
+      for (;;) {
+        const pending = reservations.get(saved.taskId);
+        if (!pending) return; // 已释放：确认完成（仅在 done 后 releaseSlot）
+        if (pending.quarantined === true) {
+          const quarantine = pending.quarantine && typeof pending.quarantine === 'object' ? pending.quarantine : {};
+          error = Object.assign(new Error(String(quarantine.message || '建群/首发连续失败已隔离该单')), {
+            code: typeof quarantine.code === 'string' && quarantine.code !== '' ? quarantine.code : 'mini-board/conflict',
+          });
+          outcome = 'quarantined';
+          break;
+        }
+        if (closed) {
+          throw Object.assign(new Error('看板调度器已关闭，建群确认中断'), { code: 'mini-board/unavailable' });
+        }
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+    }
     // t_55651bd9：单任务失败不再触发整轮退避；按任务重试（nextRetryAt）已由驱动链
     // 记录，只需安排重试唤醒。已隔离（连续失败达阈值）→ 显式报错，重新手动创建
     // 即原键接管（保留原建群/首发键）。
     if (outcome === 'host-unavailable' && nowFn() >= backoffUntil) scheduleBackoff();
     if (outcome === 'kept' || outcome === 'stale') scheduleRetryWake();
     if (outcome === 'quarantined') {
-      if (HOST_TASK_ERROR_CODES.includes(errorCode(error))) throw error;
+      if (errorCode(error).startsWith('mini-board/')) throw error;
       throw Object.assign(new Error('建群/首发连续失败已隔离该单（错误码见预留记录）；手动重新创建可原键接管'), {
         code: 'mini-board/conflict',
       });

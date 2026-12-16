@@ -146,10 +146,10 @@ test('纯函数：extractLastAssigneeFromTasks 跳过分配全失效的任务，
   ];
   const hit = extractLastAssigneeFromTasks(tasks, ROSTER_NAMES);
   assert.equal(hit.owner, 'codex', '最近任务全失效 → 继续找下一条有效记录，不报错不塞假值');
-  assert.deepEqual(extractLastAssigneeFromTasks([], ROSTER_NAMES), { owner: null, owners: [], rd: [], qa: [] });
-  assert.deepEqual(extractLastAssigneeFromTasks(null, ROSTER_NAMES), { owner: null, owners: [], rd: [], qa: [] });
+  assert.deepEqual(extractLastAssigneeFromTasks([], ROSTER_NAMES), { owner: null, owners: [], pm: [], tl: [], rd: [], qa: [], uat: [] });
+  assert.deepEqual(extractLastAssigneeFromTasks(null, ROSTER_NAMES), { owner: null, owners: [], pm: [], tl: [], rd: [], qa: [], uat: [] });
   const allGhost = [{ id: 'g', assignee: 'ghost', roles: { owner: [], rd: [], qa: [] }, createdAt: '2026-12-10T00:00:00.000Z', updatedAt: '2026-12-10T00:00:00.000Z' }];
-  assert.deepEqual(extractLastAssigneeFromTasks(allGhost, ROSTER_NAMES), { owner: null, owners: [], rd: [], qa: [] }, '全部失效 → 全空记录');
+  assert.deepEqual(extractLastAssigneeFromTasks(allGhost, ROSTER_NAMES), { owner: null, owners: [], pm: [], tl: [], rd: [], qa: [], uat: [] }, '全部失效 → 全空记录');
 });
 
 test('纯函数：mergeLastAssigneeRecord 非空才覆盖，空值/失效值不覆盖旧记忆', () => {
@@ -157,24 +157,24 @@ test('纯函数：mergeLastAssigneeRecord 非空才覆盖，空值/失效值不�
   // 空提交不覆盖（验收项 5）
   assert.deepEqual(
     mergeLastAssigneeRecord(saved, { owner: [], rd: [], qa: [] }, ROSTER_NAMES),
-    { owner: ['Chief'], rd: ['minimax'], qa: ['codex'] },
+    { owner: ['Chief'], pm: [], tl: [], rd: ['minimax'], qa: ['codex'], uat: [] },
   );
   // 部分提交：只更新提交的非空角色
   assert.deepEqual(
     mergeLastAssigneeRecord(saved, { owner: ['minimax'], rd: [], qa: [] }, ROSTER_NAMES),
-    { owner: ['minimax'], rd: ['minimax'], qa: ['codex'] },
+    { owner: ['minimax'], pm: [], tl: [], rd: ['minimax'], qa: ['codex'], uat: [] },
   );
   // 失效名字过滤后为空 → 视为留空，不覆盖
   assert.deepEqual(
     mergeLastAssigneeRecord(saved, { owner: ['ghost'], rd: [], qa: [] }, ROSTER_NAMES),
-    { owner: ['Chief'], rd: ['minimax'], qa: ['codex'] },
+    { owner: ['Chief'], pm: [], tl: [], rd: ['minimax'], qa: ['codex'], uat: [] },
   );
   // 大小写归一后覆盖（验收项 3）
   assert.deepEqual(
     mergeLastAssigneeRecord(null, { owner: ['CHIEF'], rd: [], qa: [] }, ROSTER_NAMES),
-    { owner: ['Chief'], rd: [], qa: [] },
+    { owner: ['Chief'], pm: [], tl: [], rd: [], qa: [], uat: [] },
   );
-  assert.deepEqual(mergeLastAssigneeRecord(null, null, ROSTER_NAMES), { owner: [], rd: [], qa: [] });
+  assert.deepEqual(mergeLastAssigneeRecord(null, null, ROSTER_NAMES), { owner: [], pm: [], tl: [], rd: [], qa: [], uat: [] });
 });
 
 test('纯函数：resolveDefaultAssignee 记录优先；无记录回退任务；失效记录保持未选', () => {
@@ -268,14 +268,14 @@ test('纯函数：resolveDetailInitialRoles 四场景（预填 / 不覆盖 / 已
     { id: 'z', status: 'doing', group: { id: 'g1', status: 'created' }, roles: { owner: ['Chief'], rd: [], qa: [] } },
     defaults, ROSTER_NAMES,
   );
-  assert.deepEqual(c.roles, { owner: ['Chief'], rd: [], qa: [] });
+  assert.deepEqual(c.roles, { owner: ['Chief'], pm: [], tl: [], rd: [], qa: [], uat: [] });
   assert.deepEqual(c.prefilledRoles, []);
   // 4) done → 严格零预填（owner 回退 assignee）
   const d = resolveDetailInitialRoles(
     { id: 'w', status: 'done', assignee: 'codex', roles: { owner: [], rd: [], qa: [] } },
     defaults, ROSTER_NAMES,
   );
-  assert.deepEqual(d.roles, { owner: ['codex'], rd: [], qa: [] });
+  assert.deepEqual(d.roles, { owner: ['codex'], pm: [], tl: [], rd: [], qa: [], uat: [] });
   assert.deepEqual(d.prefilledRoles, []);
 });
 
@@ -409,8 +409,8 @@ test('页面：新建提交写记忆并保持默认选中；空提交不覆盖�
     await submit({ preventDefault() {} });
     assert.deepEqual(
       JSON.parse(localStorage.getItem(LAST_KEY)),
-      { owner: ['minimax'], rd: [], qa: [] },
-      '有效 Owner 必须写入记忆',
+      { owner: ['minimax'], pm: [], tl: [], rd: [], qa: [], uat: [] },
+      '有效 Owner 必须写入记忆（记忆快照恒为 6 键，t_39732d30）',
     );
     assert.equal(el('botSelect').value, 'minimax', '提交后保留默认选中，方便连续建单');
     assert.equal(el('titleInput').value, '');
@@ -433,8 +433,8 @@ test('页面：详情弹窗保存人员分配更新记忆；角色全空保存�
     await window.saveDetail();
     assert.deepEqual(
       JSON.parse(localStorage.getItem(LAST_KEY)),
-      { owner: ['minimax'], rd: ['codex'], qa: [] },
-      '非空角色覆盖记忆，空角色保留旧值',
+      { owner: ['minimax'], pm: [], tl: [], rd: ['codex'], qa: [], uat: [] },
+      '非空角色覆盖记忆，空角色保留旧值（记忆快照恒为 6 键）',
     );
 
     // 角色全空保存 → 记忆不变
@@ -444,7 +444,7 @@ test('页面：详情弹窗保存人员分配更新记忆；角色全空保存�
     await window.saveDetail();
     assert.deepEqual(
       JSON.parse(localStorage.getItem(LAST_KEY)),
-      { owner: ['minimax'], rd: ['codex'], qa: [] },
+      { owner: ['minimax'], pm: [], tl: [], rd: ['codex'], qa: [], uat: [] },
       '空保存不得覆盖记忆',
     );
     assert.ok(elements.get('detailModal').classList, '弹窗交互未破坏');
@@ -474,7 +474,7 @@ test('页面：详情弹窗按上次分配预填空角色并显示显式提示�
     assert.equal(hint.textContent, '');
     assert.deepEqual(
       JSON.parse(localStorage.getItem(LAST_KEY)),
-      { owner: ['Chief'], rd: ['minimax'], qa: ['codex'] },
+      { owner: ['Chief'], pm: [], tl: [], rd: ['minimax'], qa: ['codex'], uat: [] },
     );
   });
 });

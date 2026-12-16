@@ -12,18 +12,20 @@
  *     由调用方保持「未选」状态；本模块任何函数都不抛错。
  *
  * 记录形态（localStorage 与页面通用）：
- *   { owner: string[], rd: string[], qa: string[] }
+ *   { owner: string[], pm: string[], tl: string[], rd: string[], qa: string[], uat: string[] }
  * 名字均为宿主真实名（按名册归一后）。
+ * 2026-12-16（t_39732d30）：3 角色扩 6 角色（owner → pm → tl → rd → qa → uat）。
+ * 旧 3 键记录读取时缺失键按空数组容错（走回退链路），绝不抛错、绝不伪造。
  *
- * 决议口径（2026-12-14 第二轮补齐，antigravity 复核派发）：
+ * 决议口径（2026-12-14 第二轮补齐，antigravity 复核派发；2026-12-16 扩 6 角色）：
  *  - 按角色分别决议：saved 中某角色存在非空原始输入（数组中至少 1 个
  *    非空字符串，纯空白不算）→ 该角色严格只按 saved 归一（全部失效则
  *    为空，绝不回退任务列表、绝不塞假值）；该角色在 saved 中缺失/为空/
  *    全空白 → 该角色回退任务提取的对应角色结果。saved 为空对象 {} 时
- *    三个角色全部回退（收口 Chief 验收的空对象注记）。
- *  - 任务提取按 owner/rd/qa 三角色各自独立取最近一条含有效成员的任务
+ *    全部角色回退（收口 Chief 验收的空对象注记）。
+ *  - 任务提取按 6 角色各自独立取最近一条含有效成员的任务
  *    （不在第一条只有 owner 的新任务提前截断）；owner 优先取 roles.owner
- *    多选列表（归一去重），为空再回退 [assignee]；三角色都命中即提前结束。
+ *    多选列表（归一去重），为空再回退 [assignee]；全部角色都命中即提前结束。
  *
  * @module last-assignee
  */
@@ -90,7 +92,7 @@ export function normalizeAssigneeRoleList(list, roster) {
  * @returns {{owner: string|null, owners: string[], rd: string[], qa: string[]}}
  */
 export function extractLastAssigneeFromTasks(tasks, roster) {
-  const empty = { owner: null, owners: [], rd: [], qa: [] };
+  const empty = { owner: null, owners: [], pm: [], tl: [], rd: [], qa: [], uat: [] };
   const list = (Array.isArray(tasks) ? tasks : []).filter(function(t) {
     return t && typeof t === 'object';
   });
@@ -101,54 +103,67 @@ export function extractLastAssigneeFromTasks(tasks, roster) {
     return Number.isNaN(ms) ? 0 : ms;
   };
   const sorted = list.slice().sort(function(a, b) { return timeOf(b) - timeOf(a); });
-  let owners = [];
-  let rd = [];
-  let qa = [];
+  // 6 角色循环（t_39732d30，注入自包含：角色数组内联）：owner 空时额外回退
+  // [assignee]；其余 5 角色独立取最近有效分配。旧 3 键任务没有 pm/tl/uat →
+  // 这些角色保持空（绝不伪造），扫描继续向更早任务回退。
+  const roleKeys = ['owner', 'pm', 'tl', 'rd', 'qa', 'uat'];
+  const found = { owner: [], pm: [], tl: [], rd: [], qa: [], uat: [] };
   for (const t of sorted) {
     const roles = t.roles && typeof t.roles === 'object' ? t.roles : {};
-    if (owners.length === 0) {
-      owners = normalizeAssigneeRoleList(roles.owner, roster);
-      if (owners.length === 0) owners = normalizeAssigneeRoleList([t.assignee], roster);
+    for (const key of roleKeys) {
+      if (found[key].length > 0) continue;
+      let names = normalizeAssigneeRoleList(roles[key], roster);
+      if (key === 'owner' && names.length === 0) names = normalizeAssigneeRoleList([t.assignee], roster);
+      found[key] = names;
     }
-    if (rd.length === 0) rd = normalizeAssigneeRoleList(roles.rd, roster);
-    if (qa.length === 0) qa = normalizeAssigneeRoleList(roles.qa, roster);
-    if (owners.length > 0 && rd.length > 0 && qa.length > 0) break;
+    let allFound = true;
+    for (const key of roleKeys) {
+      if (found[key].length === 0) { allFound = false; break; }
+    }
+    if (allFound) break;
   }
-  return { owner: owners.length > 0 ? owners[0] : null, owners: owners, rd: rd, qa: qa };
+  return {
+    owner: found.owner.length > 0 ? found.owner[0] : null,
+    owners: found.owner,
+    pm: found.pm,
+    tl: found.tl,
+    rd: found.rd,
+    qa: found.qa,
+    uat: found.uat,
+  };
 }
 
 /**
  * 合并「上次分配」记忆：某角色本次提交非空（归一后）才覆盖，空值保留旧记忆。
  *
- * saved/incoming 均为 { owner, rd, qa } 数组形态（incoming 可缺角色键）。
+ * saved/incoming 均为 6 角色数组形态（t_39732d30；incoming 可缺角色键——
+ * 旧 3 键记录/仅提交 owner 的表单都走缺失键容错）。
  * 归一规则：incoming 里的失效名字先被过滤——若过滤后为空，视为「本次该
  * 角色留空」，保留 saved 的旧值（绝不因一次留空/失效名字清掉记忆）。
  *
  * @param {unknown} saved 已保存的记忆（可能为 null）
  * @param {unknown} incoming 本次提交的角色选择
  * @param {unknown} roster 当前有效名册
- * @returns {{owner: string[], rd: string[], qa: string[]}} 合并后的完整记录
+ * @returns {{owner: string[], pm: string[], tl: string[], rd: string[], qa: string[], uat: string[]}} 合并后的完整记录
  */
 export function mergeLastAssigneeRecord(saved, incoming, roster) {
   const readRole = function(rec, key) {
     const value = rec && typeof rec === 'object' ? rec[key] : [];
     return normalizeAssigneeRoleList(value, roster);
   };
-  const base = {
-    owner: readRole(saved, 'owner'),
-    rd: readRole(saved, 'rd'),
-    qa: readRole(saved, 'qa'),
-  };
-  const next = {
-    owner: readRole(incoming, 'owner'),
-    rd: readRole(incoming, 'rd'),
-    qa: readRole(incoming, 'qa'),
-  };
-  return {
-    owner: next.owner.length > 0 ? next.owner : base.owner,
-    rd: next.rd.length > 0 ? next.rd : base.rd,
-    qa: next.qa.length > 0 ? next.qa : base.qa,
-  };
+  // 6 角色循环（注入自包含：角色数组内联，缺失键按空数组容错）。
+  const roleKeys = ['owner', 'pm', 'tl', 'rd', 'qa', 'uat'];
+  const base = {};
+  const next = {};
+  for (const key of roleKeys) {
+    base[key] = readRole(saved, key);
+    next[key] = readRole(incoming, key);
+  }
+  const merged = {};
+  for (const key of roleKeys) {
+    merged[key] = next[key].length > 0 ? next[key] : base[key];
+  }
+  return merged;
 }
 
 /**
@@ -163,7 +178,7 @@ export function mergeLastAssigneeRecord(saved, incoming, roster) {
  * @param {unknown} saved localStorage 读出的记录（无记录为 null）
  * @param {unknown} tasks 前端已加载的任务列表
  * @param {unknown} roster 当前有效名册
- * @returns {{owner: string|null, owners: string[], rd: string[], qa: string[]}}
+ * @returns {{owner: string|null, owners: string[], pm: string[], tl: string[], rd: string[], qa: string[], uat: string[]}}
  */
 export function resolveDefaultAssignee(saved, tasks, roster) {
   const rec = saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : null;
@@ -179,10 +194,17 @@ export function resolveDefaultAssignee(saved, tasks, roster) {
     if (hasRawRoleInput(role)) return normalizeAssigneeRoleList(rec[role], roster);
     return fallback;
   };
+  // owner 回退键是 owners 列表；其余 5 角色用各自键（t_39732d30 扩 6）。
   const owners = pickRole('owner', fromTasks.owners);
-  const rd = pickRole('rd', fromTasks.rd);
-  const qa = pickRole('qa', fromTasks.qa);
-  return { owner: owners.length > 0 ? owners[0] : null, owners: owners, rd: rd, qa: qa };
+  return {
+    owner: owners.length > 0 ? owners[0] : null,
+    owners: owners,
+    pm: pickRole('pm', fromTasks.pm),
+    tl: pickRole('tl', fromTasks.tl),
+    rd: pickRole('rd', fromTasks.rd),
+    qa: pickRole('qa', fromTasks.qa),
+    uat: pickRole('uat', fromTasks.uat),
+  };
 }
 
 /**
@@ -190,53 +212,53 @@ export function resolveDefaultAssignee(saved, tasks, roster) {
  * 默认预选的合并。
  *
  * 规则：
- *  - 任务自身 roles 先提取：owner 取 roles.owner（空则回退 [assignee]），
- *    rd/qa 取 roles.rd/qa；
+ *  - 任务自身 roles 先提取（6 角色，t_39732d30）：owner 取 roles.owner
+ *    （空则回退 [assignee]），pm/tl/rd/qa/uat 各取自身键；缺失键按空数组
+ *    容错（旧 3 键任务不抛错）；
  *  - 已建群（Boolean(task.group)）或已完成（status === 'done'）：严格返回
  *    任务自身已保存的 roles，prefilledRoles 为空（零预填）——建过群的任务
  *    人员配置是既成事实，绝不悄悄改动；
  *  - 未建群且非 done：任务自身已有非空值的角色严格保留原值、绝不覆盖；
  *    仅对任务自身为空的角色，用 defaultRoles（resolveDefaultAssignee 的
- *    输出）中对应的 owners/rd/qa 按名册归一预填，被预填的角色键记入
- *    prefilledRoles（供页面显示显式提示，保存/建群后隐藏）。
+ *    输出）中对应角色键（owner 用 owners 列表）按名册归一预填，被预填的
+ *    角色键记入 prefilledRoles（供页面显示显式提示，保存/建群后隐藏）。
  *
  * @param {unknown} task 单条任务
  * @param {unknown} defaultRoles resolveDefaultAssignee 的决议结果
  * @param {unknown} roster 当前有效名册
- * @returns {{roles: {owner: string[], rd: string[], qa: string[]}, prefilledRoles: string[]}}
+ * @returns {{roles: {owner: string[], pm: string[], tl: string[], rd: string[], qa: string[], uat: string[]}, prefilledRoles: string[]}}
  */
 export function resolveDetailInitialRoles(task, defaultRoles, roster) {
   const t = task && typeof task === 'object' ? task : {};
   const roles = t.roles && typeof t.roles === 'object' ? t.roles : {};
   const hasAssignee = String(t.assignee == null ? '' : t.assignee).trim() !== '';
-  const ownOwner = Array.isArray(roles.owner) && roles.owner.length > 0
-    ? roles.owner
-    : (hasAssignee ? [t.assignee] : []);
-  const ownRd = Array.isArray(roles.rd) ? roles.rd : [];
-  const ownQa = Array.isArray(roles.qa) ? roles.qa : [];
+  // 6 角色循环（注入自包含：角色数组内联，缺失键按空数组容错）。
+  const roleKeys = ['owner', 'pm', 'tl', 'rd', 'qa', 'uat'];
+  const result = {};
+  for (const key of roleKeys) {
+    const list = Array.isArray(roles[key]) ? roles[key] : [];
+    if (key === 'owner' && list.length === 0 && hasAssignee) {
+      result[key] = [t.assignee];
+    } else {
+      result[key] = list;
+    }
+  }
   const locked = Boolean(t.group) || t.status === 'done';
   if (locked) {
     return {
-      roles: { owner: ownOwner, rd: ownRd, qa: ownQa },
+      roles: result,
       prefilledRoles: [],
     };
   }
   const defaults = defaultRoles && typeof defaultRoles === 'object' ? defaultRoles : {};
-  const spec = [
-    { key: 'owner', own: ownOwner, fallback: defaults.owners },
-    { key: 'rd', own: ownRd, fallback: defaults.rd },
-    { key: 'qa', own: ownQa, fallback: defaults.qa },
-  ];
-  const result = { owner: [], rd: [], qa: [] };
   const prefilledRoles = [];
-  for (const item of spec) {
-    if (item.own.length > 0) {
-      result[item.key] = item.own;
-      continue;
-    }
-    const prefilled = normalizeAssigneeRoleList(item.fallback, roster);
-    result[item.key] = prefilled;
-    if (prefilled.length > 0) prefilledRoles.push(item.key);
+  for (const key of roleKeys) {
+    if (result[key].length > 0) continue;
+    // owner 的回退键是 owners 列表；其余角色用自身键。
+    const fallback = key === 'owner' ? defaults.owners : defaults[key];
+    const prefilled = normalizeAssigneeRoleList(fallback, roster);
+    result[key] = prefilled;
+    if (prefilled.length > 0) prefilledRoles.push(key);
   }
   return { roles: result, prefilledRoles: prefilledRoles };
 }

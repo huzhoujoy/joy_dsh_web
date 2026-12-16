@@ -42,16 +42,19 @@ export function safeUrl(u) {
 function buildTaskGoal(task, owner, apiBase) {
   const roles = (task && task.roles) || {};
   const names = (list) => (Array.isArray(list) ? list.filter(Boolean).join('、') : '');
+  // 6 角色分工行（t_39732d30）：按 Owner -> PM -> TL -> RD -> QA -> UAT 固定顺序输出，
+  // 空位显示 -（2026-12-16 CR 收口：与卡片/notice/派单摘要口径统一）。注入自包含纪律：角色数组/标签内联，无外部引用。
+  const roleKeys = ['owner', 'pm', 'tl', 'rd', 'qa', 'uat'];
+  const roleLabels = { owner: 'Owner', pm: 'PM', tl: 'TL', rd: 'RD', qa: 'QA', uat: 'UAT' };
+  const roleParts = roleKeys.map((key) => roleLabels[key] + ' ' + (names(roles[key]) || '-'));
   const ownerNames = names(roles.owner) || '待定';
-  const rdNames = names(roles.rd) || '待定';
-  const qaNames = names(roles.qa) || '待定';
   const id = String((task && task.id) || '');
   const patchPath = apiBase || '/plugins/dsh-mini-board/api/tasks/' + id;
   return [
     '新建任务：' + ((task && task.title) || ''),
     '',
     '目标：' + ((task && task.description) || '请根据任务标题推进'),
-    '分工：负责人 ' + ownerNames + '，开发 ' + rdNames + '，测试 ' + qaNames
+    '分工：' + roleParts.join('，')
       + '。请 @' + (owner || ownerNames) + ' 牵头拆解并开始推进。',
     '',
     '【任务 ID】' + id,
@@ -103,6 +106,78 @@ function buildCreateRoomPayload(task, members, admin) {
     members: members,
     admin: admin,
   };
+}
+
+/**
+ * 看板关键词搜索（2026-12-16，任务 t_9a56abbf）：空格分隔多关键词 AND 匹配。
+ * 纯函数三件套：解析关键词 → 拼装任务可搜索文本 → 判定命中。
+ *
+ * 三个函数会被 toString() 注入看板页面（纪律同 last-assignee.mjs）：
+ *  1. 函数体自包含：不引用模块外的任何变量；只使用单引号字符串；
+ *  2. 函数体内不出现反斜杠、反引号与美元大写字母组合的插值符；
+ *  3. 失配绝不伪造：字段缺失时一律不进入可搜索文本，不塞占位值。
+ */
+
+/**
+ * 把搜索词切分为关键词列表：trim、大小写折叠、按任意空白切分、丢弃空词。
+ * @param {unknown} query 原始搜索词
+ * @returns {string[]} 小写关键词列表（空数组 = 无搜索词）
+ */
+export function parseSearchKeywords(query) {
+  const raw = String(query == null ? '' : query).trim().toLowerCase();
+  const words = [];
+  let current = '';
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    // 32=空格，9~13=Tab/换行族：任何空白字符都视为分隔符（不用正则，零反斜杠）。
+    if (code === 32 || (code >= 9 && code <= 13)) {
+      if (current) { words.push(current); current = ''; }
+    } else {
+      current += raw[i];
+    }
+  }
+  if (current) words.push(current);
+  return words;
+}
+
+/**
+ * 拼装任务的全部可搜索文本（小写）：id、标题、描述、回执、assignee、来源、
+ * 关联群名与群 ID、以及 Owner/RD/QA 全部成员名。缺失字段一律跳过。
+ * @param {object} task 看板任务
+ * @returns {string} 空格连接的 lowercase 文本
+ */
+export function taskSearchHaystack(task) {
+  const t = (task && typeof task === 'object') ? task : {};
+  const roles = (t.roles && typeof t.roles === 'object') ? t.roles : {};
+  const parts = [t.id, t.title, t.description, t.result, t.assignee, t.source];
+  if (t.group && typeof t.group === 'object') {
+    parts.push(t.group.name, t.group.id);
+  }
+  // 角色成员汇总（t_39732d30：3 键扩 6）：6 角色成员全部进入可搜索文本。
+  ['owner', 'pm', 'tl', 'rd', 'qa', 'uat'].forEach(function(key) {
+    const list = roles[key];
+    if (Array.isArray(list)) {
+      list.forEach(function(name) { parts.push(name); });
+    }
+  });
+  return parts
+    .filter(function(v) { return v != null && String(v) !== ''; })
+    .join(' ')
+    .toLowerCase();
+}
+
+/**
+ * 判定任务是否命中全部关键词（AND 语义，大小写不敏感）。
+ * keywords 非数组时先按 parseSearchKeywords 解析原始搜索词（与调用方同口径）。
+ * @param {object} task 看板任务
+ * @param {string[]|string} keywords 关键词列表或原始搜索词
+ * @returns {boolean} 是否命中（空关键词恒命中）
+ */
+export function taskMatchesKeywords(task, keywords) {
+  const kws = Array.isArray(keywords) ? keywords : parseSearchKeywords(keywords);
+  if (!kws.length) return true;
+  const hay = taskSearchHaystack(task);
+  return kws.every(function(kw) { return hay.indexOf(String(kw).trim().toLowerCase()) !== -1; });
 }
 
 // resolveBotByName 的实现已移到 bot-roster.mjs（服务端 src/index.mjs 与本页共用
@@ -173,7 +248,23 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
     }
     .back-link:hover { color: var(--text); border-color: var(--text); }
     h1 { margin: 0; font-size: 16px; font-weight: 600; }
-    .toolbar { display: flex; gap: 8px; align-items: center; }
+    .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .search-wrap { position: relative; display: flex; align-items: center; }
+    #searchInput { width: 230px; padding-right: 28px; }
+    .search-clear {
+      position: absolute;
+      right: 3px;
+      top: 50%;
+      transform: translateY(-50%);
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-size: 16px;
+      line-height: 1;
+      padding: 2px 6px;
+    }
+    .search-clear:hover { color: var(--text); background: var(--surface-2); }
+    .mobile-menu-btn { display: none; white-space: nowrap; }
     .create-bar {
       display: grid;
       grid-template-columns: 2fr 2fr 160px auto;
@@ -219,6 +310,19 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
     }
     @media (max-width: 900px) {
       .board { grid-template-columns: 1fr; }
+      header { position: sticky; top: 0; z-index: 90; }
+      .toolbar { flex: 1 1 100%; }
+      .mobile-menu-btn { display: inline-block; }
+      .search-wrap { flex: 1 1 100%; order: 2; }
+      #searchInput { width: 100%; }
+      .board > .col { display: none; }
+      .board.view-todo > .col[data-col="todo"],
+      .board.view-doing > .col[data-col="doing"],
+      .board.view-done > .col[data-col="done"],
+      .board.view-all > .col { display: block; }
+    }
+    @media (min-width: 901px) {
+      .drawer, .drawer-backdrop { display: none !important; }
     }
     .col {
       background: var(--surface);
@@ -248,6 +352,14 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
       font-size: 11px;
       color: var(--muted);
       margin: -6px 0 8px;
+    }
+    .col-empty {
+      font-size: 12px;
+      color: var(--muted);
+      text-align: center;
+      padding: 18px 8px;
+      border: 1px dashed var(--border);
+      border-radius: 6px;
     }
     .card {
       background: var(--bg);
@@ -343,6 +455,8 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
       gap: 10px;
       margin-bottom: 14px;
     }
+    /* 6 角色网格为 3 列 x 2 行（t_39732d30）；空位角色 tag 虚线样式区分。 */
+    .tag.role-empty { color: var(--muted); border-style: dashed; }
     @media (max-width: 640px) {
       .roles-grid { grid-template-columns: 1fr; }
     }
@@ -420,6 +534,68 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
       border-top: 1px solid var(--border);
     }
     .modal-footer-right { display: flex; gap: 8px; flex-wrap: wrap; }
+    /* 移动端侧边栏抽屉（任务 t_9a56abbf）：左侧滑出 + 半透明遮罩，桌面端强制隐藏。 */
+    .drawer-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.45);
+      z-index: 150;
+      display: none;
+    }
+    .drawer-backdrop.open { display: block; }
+    .drawer {
+      position: fixed;
+      top: 0;
+      left: 0;
+      bottom: 0;
+      width: 232px;
+      background: var(--surface);
+      border-right: 1px solid var(--border);
+      z-index: 200;
+      transform: translateX(-100%);
+      transition: transform 0.2s ease;
+      display: flex;
+      flex-direction: column;
+      padding: 12px;
+    }
+    .drawer.open { transform: translateX(0); }
+    .drawer-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding-bottom: 10px;
+      margin-bottom: 8px;
+      border-bottom: 1px solid var(--border);
+      font-size: 14px;
+    }
+    .drawer-head button {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-size: 16px;
+      line-height: 1;
+      padding: 2px 8px;
+    }
+    .drawer-nav { display: flex; flex-direction: column; gap: 4px; }
+    .drawer-item {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      text-align: left;
+      padding: 9px 10px;
+      border: 1px solid transparent;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--text);
+    }
+    .drawer-item:hover { background: var(--surface-2); }
+    .drawer-item.active {
+      background: var(--surface-2);
+      border-color: var(--accent);
+      color: var(--accent);
+      font-weight: 600;
+    }
   </style>
 </head>
 <body>
@@ -429,6 +605,11 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
       <h1>DSH Mini Board</h1>
     </div>
     <div class="toolbar">
+      <button id="mobileMenuBtn" class="mobile-menu-btn" type="button" aria-controls="drawerSidebar" aria-expanded="false">☰ Todo (0)</button>
+      <div class="search-wrap">
+        <input type="text" id="searchInput" placeholder="搜索标题 / 描述 / ID / 负责人..." autocomplete="off" aria-label="搜索任务" />
+        <button type="button" id="searchClearBtn" class="search-clear" aria-label="清空搜索" hidden>×</button>
+      </div>
       <select id="filterBot"><option value="">全部 Bot</option></select>
       <button id="refreshBtn">刷新</button>
     </div>
@@ -441,16 +622,16 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
     <button class="primary" type="submit">新增任务</button>
   </form>
 
-  <main class="board">
-    <section class="col">
+  <main class="board view-todo" id="boardMain">
+    <section class="col" data-col="todo">
       <div class="col-head"><span>TODO</span><span class="badge" id="count-todo">0</span></div>
       <div id="col-todo"></div>
     </section>
-    <section class="col">
+    <section class="col" data-col="doing">
       <div class="col-head"><span>DOING</span><span class="badge" id="count-doing">0</span></div>
       <div id="col-doing"></div>
     </section>
-    <section class="col">
+    <section class="col" data-col="done">
       <div class="col-head"><span>DONE</span><span class="badge" id="count-done">0</span></div>
       <div class="col-hint">done 超过 7 天自动清理</div>
       <div id="col-done"></div>
@@ -482,24 +663,45 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
 
       <div class="roles-grid">
         <div class="field">
-          <label>Owner 负责人（可多选）</label>
+          <label>Owner 团队主管（可多选）</label>
           <details class="multi-select" id="role-owner" open>
             <summary><span id="summary-owner">未选择</span><span>▾</span></summary>
             <div class="multi-select-menu" id="menu-owner"></div>
           </details>
         </div>
         <div class="field">
-          <label>RD 开发负责人（可多选）</label>
+          <label>PM 项目经理（可多选）</label>
+          <details class="multi-select" id="role-pm" open>
+            <summary><span id="summary-pm">未选择</span><span>▾</span></summary>
+            <div class="multi-select-menu" id="menu-pm"></div>
+          </details>
+        </div>
+        <div class="field">
+          <label>TL 主程（可多选）</label>
+          <details class="multi-select" id="role-tl" open>
+            <summary><span id="summary-tl">未选择</span><span>▾</span></summary>
+            <div class="multi-select-menu" id="menu-tl"></div>
+          </details>
+        </div>
+        <div class="field">
+          <label>RD 开发（可多选）</label>
           <details class="multi-select" id="role-rd" open>
             <summary><span id="summary-rd">未选择</span><span>▾</span></summary>
             <div class="multi-select-menu" id="menu-rd"></div>
           </details>
         </div>
         <div class="field">
-          <label>QA 测试负责人（可多选）</label>
+          <label>QA 测试（可多选）</label>
           <details class="multi-select" id="role-qa" open>
             <summary><span id="summary-qa">未选择</span><span>▾</span></summary>
             <div class="multi-select-menu" id="menu-qa"></div>
+          </details>
+        </div>
+        <div class="field">
+          <label>UAT 验收（可多选）</label>
+          <details class="multi-select" id="role-uat" open>
+            <summary><span id="summary-uat">未选择</span><span>▾</span></summary>
+            <div class="multi-select-menu" id="menu-uat"></div>
           </details>
         </div>
       </div>
@@ -523,6 +725,20 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
     </div>
   </div>
 
+  <div class="drawer-backdrop" id="drawerBackdrop"></div>
+  <aside class="drawer" id="drawerSidebar" aria-hidden="true" aria-label="看板栏目切换">
+    <div class="drawer-head">
+      <strong>看板栏目</strong>
+      <button type="button" id="drawerCloseBtn" aria-label="关闭侧边栏">×</button>
+    </div>
+    <nav class="drawer-nav">
+      <button type="button" class="drawer-item active" data-view="todo" aria-current="true">Todo<span class="badge" id="drawer-count-todo">0</span></button>
+      <button type="button" class="drawer-item" data-view="doing" aria-current="false">Doing<span class="badge" id="drawer-count-doing">0</span></button>
+      <button type="button" class="drawer-item" data-view="done" aria-current="false">Done<span class="badge" id="drawer-count-done">0</span></button>
+      <button type="button" class="drawer-item" data-view="all" aria-current="false">全部<span class="badge" id="drawer-count-all">0</span></button>
+    </nav>
+  </aside>
+
   <script>
     const BASE = ${JSON.stringify(safeBase)};
     // 「上次分配」记忆纯函数（唯一真源 src/last-assignee.mjs，toString 注入；
@@ -533,7 +749,28 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
     const mergeLastAssigneeRecord = (${mergeLastAssigneeRecord.toString()});
     const resolveDefaultAssignee = (${resolveDefaultAssignee.toString()});
     const resolveDetailInitialRoles = (${resolveDetailInitialRoles.toString()});
-    const state = { bots: [], tasks: [], activeTaskId: null, lastAssigneeRecord: null };
+    // 关键词搜索纯函数（任务 t_9a56abbf，唯一真源 src/ui.mjs，toString 注入；
+    // 声明顺序即依赖顺序：后者可引用前者）。
+    const parseSearchKeywords = (${parseSearchKeywords.toString()});
+    const taskSearchHaystack = (${taskSearchHaystack.toString()});
+    const taskMatchesKeywords = (${taskMatchesKeywords.toString()});
+    const state = { bots: [], tasks: [], activeTaskId: null, lastAssigneeRecord: null, searchQuery: '', mobileView: 'todo' };
+    // 移动端单列聚焦视图（任务 t_9a56abbf）：可选栏目与显示名。
+    const MOBILE_VIEWS = ['todo', 'doing', 'done', 'all'];
+    const MOBILE_VIEW_LABELS = { todo: 'Todo', doing: 'Doing', done: 'Done', all: '全部' };
+    // 6 角色流水线（t_39732d30）：唯一真源是 src/store.mjs 的 ROLE_KEYS/DEFAULT_ROLE_BOTS，
+    // 页面侧为内联镜像（防漂移断言见 test/six-role-pipeline.test.mjs T8）。
+    const PAGE_ROLE_KEYS = ['owner', 'pm', 'tl', 'rd', 'qa', 'uat'];
+    const PAGE_DEFAULT_ROLE_BOTS = { owner: 'antigravity', pm: 'codex', tl: 'minimax-pro', rd: 'minimax', qa: 'chief', uat: 'kimi' };
+    // 名册归一 Bot 名（与宿主 findBot 同口径：trim + 忽略大小写）；未命中返回 null。
+    function canonicalBotByName(name) {
+      const wanted = String(name == null ? '' : name).trim().toLowerCase();
+      if (!wanted) return null;
+      for (const bot of state.bots) {
+        if (String(bot).trim().toLowerCase() === wanted) return bot;
+      }
+      return null;
+    }
     const ROOM_KEY = 'dsh_mini_board_open_room';
     const LAST_ASSIGNEE_KEY = 'dsh_mini_board_last_assignee';
     let creatingGroup = false;
@@ -638,8 +875,12 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
 
     function saveLastAssigneeRecord(incoming) {
       const merged = mergeLastAssigneeRecord(currentLastAssigneeRecord(), incoming, state.bots);
-      if (!merged.owner.length && !merged.rd.length && !merged.qa.length) return;
-      state.lastAssigneeRecord = { owner: merged.owner, rd: merged.rd, qa: merged.qa };
+      // 6 角色判空（t_39732d30）：至少一个角色有成员才写记忆；快照恒为 6 键。
+      const roleKeys = ['owner', 'pm', 'tl', 'rd', 'qa', 'uat'];
+      if (roleKeys.every(function(key) { return merged[key].length === 0; })) return;
+      const snapshot = {};
+      roleKeys.forEach(function(key) { snapshot[key] = merged[key]; });
+      state.lastAssigneeRecord = snapshot;
       try {
         window.localStorage.setItem(LAST_ASSIGNEE_KEY, JSON.stringify(merged));
       } catch (err) {
@@ -659,9 +900,14 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
     function formatRoleTags(task) {
       const r = task.roles || {};
       const parts = [];
-      if (r.owner && r.owner.length) parts.push('<span class="tag">Owner: ' + escapeHtml(r.owner.join(', ')) + '</span>');
-      if (r.rd && r.rd.length) parts.push('<span class="tag">RD: ' + escapeHtml(r.rd.join(', ')) + '</span>');
-      if (r.qa && r.qa.length) parts.push('<span class="tag">QA: ' + escapeHtml(r.qa.join(', ')) + '</span>');
+      // 6 角色 tag 按固定顺序输出、空位显示 -（t_39732d30）；空位 tag 用 role-empty 虚线样式区分。
+      const roleKeys = ['owner', 'pm', 'tl', 'rd', 'qa', 'uat'];
+      const roleLabels = { owner: 'Owner', pm: 'PM', tl: 'TL', rd: 'RD', qa: 'QA', uat: 'UAT' };
+      roleKeys.forEach(function(key) {
+        const list = Array.isArray(r[key]) ? r[key] : [];
+        const cls = list.length ? 'tag' : 'tag role-empty';
+        parts.push('<span class="' + cls + '">' + roleLabels[key] + ': ' + escapeHtml(list.length ? list.join(', ') : '-') + '</span>');
+      });
       if (task.group) {
         const isCreated = task.group.status === 'created';
         const label = isCreated ? '群' : task.group.status === 'created_unsent' ? '群已建，待发目标' : '群规格';
@@ -671,10 +917,26 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
     }
 
     function render() {
+      // 关键词搜索过滤（任务 t_9a56abbf）：纯前端实时过滤 state.tasks，
+      // 与 Bot 筛选（loadTasks 服务端过滤）叠加生效，刷新/建单/改状态后自动保留。
+      const keywords = parseSearchKeywords(state.searchQuery);
+      const totals = { todo: 0, doing: 0, done: 0 };
+      const hits = { todo: 0, doing: 0, done: 0 };
       ['todo', 'doing', 'done'].forEach(function(status) {
-        const list = state.tasks.filter(function(t) { return t.status === status; });
-        document.getElementById('count-' + status).textContent = String(list.length);
+        const all = state.tasks.filter(function(t) { return t.status === status; });
+        const list = keywords.length
+          ? all.filter(function(t) { return taskMatchesKeywords(t, keywords); })
+          : all;
+        totals[status] = all.length;
+        hits[status] = list.length;
+        document.getElementById('count-' + status).textContent = keywords.length
+          ? (list.length + '/' + all.length)
+          : String(all.length);
         const container = document.getElementById('col-' + status);
+        if (keywords.length && list.length === 0) {
+          container.innerHTML = '<div class="col-empty">无匹配任务</div>';
+          return;
+        }
         container.innerHTML = list.map(function(task) {
           const statusOptions = ['todo', 'doing', 'done'].map(function(s) {
             return '<option value="' + s + '"' + (task.status === s ? ' selected' : '') + '>' + s.toUpperCase() + '</option>';
@@ -697,6 +959,96 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
           '</div>';
         }).join('');
       });
+      renderDrawerCounts(keywords, totals, hits);
+      renderMobileMenuLabel(totals, hits, keywords);
+    }
+
+    // ---- 搜索与移动端侧边栏辅助函数（任务 t_9a56abbf） ----
+    // 注意：本组函数只允许用回归测试 VM mock 支持的 DOM API
+    // （getElementById + 属性赋值 / addEventListener / classList.add/remove），
+    // document 级监听与 scrollTo/setAttribute 只出现在真实点击事件路径里。
+
+    function renderDrawerCounts(keywords, totals, hits) {
+      ['todo', 'doing', 'done'].forEach(function(status) {
+        const el = document.getElementById('drawer-count-' + status);
+        if (!el) return;
+        el.textContent = keywords.length ? (hits[status] + '/' + totals[status]) : String(totals[status]);
+      });
+      const allEl = document.getElementById('drawer-count-all');
+      if (!allEl) return;
+      const hitSum = hits.todo + hits.doing + hits.done;
+      const totalSum = totals.todo + totals.doing + totals.done;
+      allEl.textContent = keywords.length ? (hitSum + '/' + totalSum) : String(totalSum);
+    }
+
+    function renderMobileMenuLabel(totals, hits, keywords) {
+      const menuBtn = document.getElementById('mobileMenuBtn');
+      if (!menuBtn) return;
+      const view = state.mobileView;
+      let shown;
+      if (view === 'all') {
+        shown = keywords.length ? hits.todo + hits.doing + hits.done : totals.todo + totals.doing + totals.done;
+      } else {
+        shown = keywords.length ? hits[view] : totals[view];
+      }
+      menuBtn.textContent = '☰ ' + MOBILE_VIEW_LABELS[view] + ' (' + String(shown) + ')';
+    }
+
+    function syncSearchClearButton() {
+      const btn = document.getElementById('searchClearBtn');
+      const input = document.getElementById('searchInput');
+      if (btn && input) btn.hidden = !input.value;
+    }
+
+    function clearSearch() {
+      const input = document.getElementById('searchInput');
+      if (input) input.value = '';
+      state.searchQuery = '';
+      syncSearchClearButton();
+      render();
+    }
+
+    function isDrawerOpen() {
+      const drawer = document.getElementById('drawerSidebar');
+      return Boolean(drawer && drawer.classList.contains('open'));
+    }
+
+    function openDrawer() {
+      const drawer = document.getElementById('drawerSidebar');
+      const backdrop = document.getElementById('drawerBackdrop');
+      const menuBtn = document.getElementById('mobileMenuBtn');
+      if (drawer) { drawer.classList.add('open'); drawer.setAttribute('aria-hidden', 'false'); }
+      if (backdrop) backdrop.classList.add('open');
+      if (menuBtn) menuBtn.setAttribute('aria-expanded', 'true');
+    }
+
+    function closeDrawer() {
+      const drawer = document.getElementById('drawerSidebar');
+      const backdrop = document.getElementById('drawerBackdrop');
+      const menuBtn = document.getElementById('mobileMenuBtn');
+      if (drawer) { drawer.classList.remove('open'); drawer.setAttribute('aria-hidden', 'true'); }
+      if (backdrop) backdrop.classList.remove('open');
+      if (menuBtn) menuBtn.setAttribute('aria-expanded', 'false');
+    }
+
+    function setMobileView(view) {
+      state.mobileView = MOBILE_VIEWS.indexOf(view) === -1 ? 'todo' : view;
+      const board = document.getElementById('boardMain');
+      if (board) {
+        MOBILE_VIEWS.forEach(function(v) { board.classList.remove('view-' + v); });
+        board.classList.add('view-' + state.mobileView);
+      }
+      document.querySelectorAll('.drawer-item').forEach(function(el) {
+        const active = el.getAttribute('data-view') === state.mobileView;
+        if (active) {
+          el.classList.add('active');
+          el.setAttribute('aria-current', 'true');
+        } else {
+          el.classList.remove('active');
+          el.setAttribute('aria-current', 'false');
+        }
+      });
+      render();
     }
 
     function renderRoleSelector(roleKey, selectedList) {
@@ -736,7 +1088,7 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
     function renderGroupBox(task) {
       const box = document.getElementById('detailGroupBox');
       if (!task.group) {
-        box.innerHTML = '<strong>关联群状态：</strong>尚未创建群。配置负责人、开发和测试后，可创建任务群并发送目标。';
+        box.innerHTML = '<strong>关联群状态：</strong>尚未创建群。配置角色分工（Owner / PM / TL / RD / QA / UAT）后，可创建任务群并发送目标。';
         return;
       }
       const g = task.group;
@@ -762,7 +1114,8 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
 
     // 详情弹窗角色预填提示（t_00b71691 第二轮：默认预选必须显式告知；
     // 保存/建群成功后立即隐藏，杜绝「未保存却假装已保存」）。
-    const ROLE_HINT_LABELS = { owner: 'Owner', rd: 'RD', qa: 'QA' };
+    // 6 角色提示标签（t_39732d30 扩 6，顺序与 ROLE_KEYS 一致）。
+    const ROLE_HINT_LABELS = { owner: 'Owner', pm: 'PM', tl: 'TL', rd: 'RD', qa: 'QA', uat: 'UAT' };
 
     function renderDetailRoleHint(prefilledRoles) {
       const hint = document.getElementById('detailRoleHint');
@@ -776,7 +1129,7 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
       const labels = keys.map(function(key) {
         return Object.hasOwn(ROLE_HINT_LABELS, key) ? ROLE_HINT_LABELS[key] : String(key);
       });
-      hint.textContent = '已按上次分配默认预选未配置角色（' + labels.join('、') + '），点击「保存配置」或「创建任务群并发送目标」后生效';
+      hint.textContent = '未配置角色已默认预选（' + labels.join('、') + '，来自上次分配或角色默认 Bot），请核对后点击「保存配置」或「创建任务群并发送目标」生效';
       if (hint.style) hint.style.display = 'block';
     }
 
@@ -796,10 +1149,25 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
         resolveDefaultAssignee(currentLastAssigneeRecord(), state.tasks, state.bots),
         state.bots,
       );
-      renderRoleSelector('owner', initialRoles.roles.owner);
-      renderRoleSelector('rd', initialRoles.roles.rd);
-      renderRoleSelector('qa', initialRoles.roles.qa);
-      renderDetailRoleHint(initialRoles.prefilledRoles);
+      // 6 角色默认协同（t_39732d30，antigravity 拍板）：任务未锁定（未建群且非 done）
+      // 且角色仍为空的，预填名册中存在的默认 Bot（与上次分配预填同一显式提示链路）；
+      // 用户可手动清空任意角色 → 提交时该键为 []，后端按显式跳过绝不回填默认。
+      const locked = Boolean(task.group) || task.status === 'done';
+      const prefilledRoles = initialRoles.prefilledRoles.slice();
+      if (!locked) {
+        PAGE_ROLE_KEYS.forEach(function(key) {
+          if (initialRoles.roles[key].length > 0) return;
+          const hit = canonicalBotByName(PAGE_DEFAULT_ROLE_BOTS[key]);
+          if (hit) {
+            initialRoles.roles[key] = [hit];
+            prefilledRoles.push(key);
+          }
+        });
+      }
+      PAGE_ROLE_KEYS.forEach(function(key) {
+        renderRoleSelector(key, initialRoles.roles[key]);
+      });
+      renderDetailRoleHint(prefilledRoles);
       renderGroupBox(task);
       document.getElementById('detailModal').classList.add('open');
     };
@@ -815,10 +1183,15 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
         description: document.getElementById('detailDesc').value.trim(),
         status: document.getElementById('detailStatus').value,
         result: document.getElementById('detailResult').value.trim(),
+        // 6 键恒发（t_39732d30）：未选择的角色为 []——后端按键存在性判定显式跳过，
+        // 绝不回填默认 Bot（PATCH 为整对象替换语义）。
         roles: {
           owner: getSelectedRoles('owner'),
+          pm: getSelectedRoles('pm'),
+          tl: getSelectedRoles('tl'),
           rd: getSelectedRoles('rd'),
           qa: getSelectedRoles('qa'),
+          uat: getSelectedRoles('uat'),
         },
       };
     }
@@ -928,22 +1301,22 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
       const description = document.getElementById('descInput').value.trim();
       const owner = document.getElementById('botSelect').value;
       if (!title) return;
+      // t_39732d30：未选 Owner 时不发 roles 键——后端按契约填全 6 角色默认
+      //（宿主名册门禁）；选了 Owner 只显式发 owner 键，其余 5 角色同样按
+      //「双形态缺席」填默认。显式跳过（L1/L2）在详情弹窗完成：
+      // collectDetailPayload 恒发 6 键，清空的键为 [] 后端按显式跳过绝不回填。
+      const createBody = { title, description, assignee: owner, source: 'ui' };
+      if (owner) createBody.roles = { owner: [owner] };
       await api('/api/tasks', {
         method: 'POST',
-        body: JSON.stringify({
-          title,
-          description,
-          assignee: owner,
-          roles: { owner: owner ? [owner] : [], rd: [], qa: [] },
-          source: 'ui',
-        }),
+        body: JSON.stringify(createBody),
       });
       document.getElementById('titleInput').value = '';
       document.getElementById('descInput').value = '';
       await loadTasks();
       // 记住本次分配（留空不覆盖旧记忆），并把 #botSelect 复位到「上次分配的
       // Owner」——连续建单不必重选（标题/描述已清空，选择保留）。
-      if (owner) saveLastAssigneeRecord({ owner: [owner], rd: [], qa: [] });
+      if (owner) saveLastAssigneeRecord({ owner: [owner] });
       applyDefaultAssignee();
     });
 
@@ -952,6 +1325,38 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
     document.getElementById('detailModal').addEventListener('click', function(e) {
       if (e.target.id === 'detailModal') closeDetail();
     });
+
+    // ---- 搜索框与移动端侧边栏接线（任务 t_9a56abbf） ----
+    document.getElementById('searchInput').addEventListener('input', function() {
+      state.searchQuery = this.value;
+      syncSearchClearButton();
+      render();
+    });
+    document.getElementById('searchClearBtn').addEventListener('click', clearSearch);
+    document.getElementById('mobileMenuBtn').addEventListener('click', function() {
+      if (isDrawerOpen()) closeDrawer(); else openDrawer();
+    });
+    document.getElementById('drawerCloseBtn').addEventListener('click', closeDrawer);
+    document.getElementById('drawerBackdrop').addEventListener('click', closeDrawer);
+    document.querySelectorAll('.drawer-item').forEach(function(el) {
+      el.addEventListener('click', function() {
+        setMobileView(el.getAttribute('data-view'));
+        closeDrawer();
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      });
+    });
+    // Esc：优先关闭侧边栏；侧边栏关闭时清空搜索关键词。
+    // typeof 守卫：回归测试 VM mock 的 document 没有 addEventListener，不能裸调抛错。
+    if (typeof document.addEventListener === 'function') {
+      document.addEventListener('keydown', function(e) {
+        if (e.key !== 'Escape') return;
+        const modal = document.getElementById('detailModal');
+        if (modal && modal.classList.contains('open')) return;
+        if (isDrawerOpen()) { closeDrawer(); return; }
+        const input = document.getElementById('searchInput');
+        if (input && input.value) clearSearch();
+      });
+    }
 
     (async function() {
       await loadMeta();

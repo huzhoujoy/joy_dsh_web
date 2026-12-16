@@ -34,7 +34,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { TaskStore, VALID_STATUSES, GROUP_DISSOLVE_AFTER_MS, hasRealGroup, normalizeRoles } from './store.mjs';
+import { TaskStore, VALID_STATUSES, GROUP_DISSOLVE_AFTER_MS, hasRealGroup, normalizeRoles, applyDefaultRoles, ROLE_KEYS, ROLE_LABELS } from './store.mjs';
 import { renderBoardHtml, buildTaskGoal, buildTaskNotice } from './ui.mjs';
 import { hostStatePath, readHostBotsFile, readHostRoomsFile, resolveDshHome } from './host-state.mjs';
 import { canonicalizeBotNames, extractBotNames } from './bot-roster.mjs';
@@ -159,11 +159,14 @@ function buildGroupGoal(task, apiPrefix) {
 }
 
 function buildAssignedNotice(task, roles) {
-  const labels = [['Owner', roles.owner], ['RD', roles.rd], ['QA', roles.qa]];
-  const assignments = labels.filter(([, names]) => names.length > 0)
-    .map(([label, names]) => label + ' ' + names.join('、'));
+  // 6 角色按 ROLE_KEYS / ROLE_LABELS 顺序输出、空位显示 -（2026-12-16，t_39732d30）。
+  const source = roles && typeof roles === 'object' ? roles : {};
+  const assignments = ROLE_KEYS.map((key) => {
+    const names = Array.isArray(source[key]) ? source[key] : [];
+    return ROLE_LABELS[key] + ' ' + (names.length > 0 ? names.join('、') : '-');
+  });
   const notice = buildTaskNotice(task);
-  return assignments.length ? notice + ' 分工：' + assignments.join('，') + '。' : notice;
+  return notice + ' 分工：' + assignments.join('，') + '。';
 }
 
 export function apply(ctx, userConfig = {}) {
@@ -452,7 +455,8 @@ export function apply(ctx, userConfig = {}) {
   async function rememberManualAssignee(task) {
     try {
       const roles = normalizeRoles((task && task.roles) || {});
-      if (!roles.owner.length && !roles.rd.length && !roles.qa.length) return;
+      // 6 角色全空才跳过持久化（t_39732d30：3 键判空扩 6）。
+      if (ROLE_KEYS.every((key) => roles[key].length === 0)) return;
       await lastAssigneeStore.save(roles);
       wakeCrazyDispatcher();
     } catch (err) {
@@ -488,11 +492,11 @@ export function apply(ctx, userConfig = {}) {
     const groupId = String((payload && payload.groupId) ?? '').trim();
     if (!groupId) throw httpError('缺少真实群 ID', 503, 'mini-board/unconfirmed');
     const spec = payload.spec && typeof payload.spec === 'object' ? payload.spec : {};
-    const roles = payload.roles && typeof payload.roles === 'object' ? payload.roles : { owner: [], rd: [], qa: [] };
+    const roles = payload.roles && typeof payload.roles === 'object' ? payload.roles : { owner: [], pm: [], tl: [], rd: [], qa: [], uat: [] };
     const memberList = Array.isArray(payload.members) ? payload.members : [];
     const memberNames = memberList.length
       ? [...new Set(memberList.map((m) => String((m && m.name) ?? '')).filter(Boolean))]
-      : [...new Set([...(roles.owner || []), ...(roles.rd || []), ...(roles.qa || [])])];
+      : [...new Set(ROLE_KEYS.flatMap((key) => Array.isArray(roles[key]) ? roles[key] : []))];
     const task = store.get(id);
     const group = {
       id: groupId,
@@ -1148,16 +1152,16 @@ export function apply(ctx, userConfig = {}) {
     if (!rawRoles.owner.length && current.assignee) rawRoles.owner = [current.assignee];
     let roles;
     try {
-      roles = {
-        owner: canonicalizeBotNames(roster, rawRoles.owner),
-        rd: canonicalizeBotNames(roster, rawRoles.rd),
-        qa: canonicalizeBotNames(roster, rawRoles.qa),
-      };
+      // 6 角色逐一按名册归一（t_39732d30 扩 6）：空位角色归一后仍为 []。
+      roles = {};
+      for (const key of ROLE_KEYS) {
+        roles[key] = canonicalizeBotNames(roster, rawRoles[key]);
+      }
     } catch (error) {
       throw Object.assign(new Error(error.message, { cause: error }), { code: 'mini-board/invalid' });
     }
     const byName = new Map(roster.map(bot => [bot.name.trim(), bot]));
-    const members = [...new Map([...roles.owner, ...roles.rd, ...roles.qa].map(name => {
+    const members = [...new Map(ROLE_KEYS.flatMap((key) => roles[key]).map(name => {
       const bot = byName.get(name);
       return [bot.id, bot];
     })).values()];
@@ -1238,11 +1242,15 @@ export function apply(ctx, userConfig = {}) {
       if (method === 'POST' && subPath === '/api/tasks') {
         const body = await readJsonBody(req);
         const requestedStatus = body.status || 'todo';
+        // t_39732d30：角色意图（body.roles，键缺席=未显式指定）→ 双缺席键填默认 Bot
+        //（按宿主可用名册门禁）；显式提供的键（哪怕 []/null/「-」）保持显式跳过语义，
+        // 绝不回填默认。store.create 本身保持纯存储语义不填默认。
+        const roles = applyDefaultRoles(body.roles, await resolveAvailableBots());
         let task = await createBoardTask({
           title: body.title,
           description: body.description,
           assignee: body.assignee,
-          roles: body.roles,
+          roles,
           status: body.autoCreateGroup && requestedStatus === 'doing' ? 'todo' : requestedStatus,
           source: body.source || 'localhost-api',
         });
@@ -1486,7 +1494,10 @@ export function apply(ctx, userConfig = {}) {
               name: 'mini_board_create',
               description:
                 'Create a task on the DSH Mini Board kanban. Only title is required; everything else is ' +
-                'optional — omit assignee and roles for an unassigned task (no dispatch, no group). ' +
+                'optional. Six-role pipeline (owner -> pm -> tl -> rd -> qa -> uat): a role omitted from both ' +
+                'the flat args and the roles object is filled with its default pipeline bot (antigravity / ' +
+                'codex / minimax-pro / minimax / chief / kimi) when that bot is in the host roster; pass [] ' +
+                'or "-" to explicitly skip a role (L1/L2) — an explicit empty value is never defaulted. ' +
                 'autoDispatch=true dispatches the new task to the assignee immediately; autoCreateGroup=true ' +
                 'creates a group chat for it and takes precedence over autoDispatch (same as POST /api/tasks). ' +
                 'Bot names must be exact host-registered names (e.g. "Chief", not "chief"). ' +
@@ -1509,27 +1520,48 @@ export function apply(ctx, userConfig = {}) {
                 owner: {
                   type: 'array',
                   items: { type: 'string' },
-                  description: 'Owner bot names, e.g. ["Chief"]. Merged (deduplicated) with roles.owner.',
+                  description: 'Owner (team lead) bot names, e.g. antigravity. Merged (deduplicated) with roles.owner.',
+                },
+                pm: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description: 'PM (project manager) bot names, e.g. codex. Merged (deduplicated) with roles.pm.',
+                },
+                tl: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description: 'TL (tech lead) bot names, e.g. minimax-pro. Merged (deduplicated) with roles.tl.',
                 },
                 rd: {
                   type: 'array',
                   items: { type: 'string' },
-                  description: 'RD (development) bot names, e.g. ["minimax"]. Merged (deduplicated) with roles.rd.',
+                  description: 'RD (development) bot names, e.g. minimax. Merged (deduplicated) with roles.rd.',
                 },
                 qa: {
                   type: 'array',
                   items: { type: 'string' },
-                  description: 'QA (testing) bot names, e.g. ["Chief"]. Merged (deduplicated) with roles.qa.',
+                  description: 'QA (testing) bot names, e.g. chief. Merged (deduplicated) with roles.qa.',
+                },
+                uat: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description: 'UAT (acceptance) bot names, e.g. kimi. Merged (deduplicated) with roles.uat.',
                 },
                 roles: {
                   type: 'object',
                   description:
-                    'Optional roles object; equivalent to the flat owner/rd/qa arrays (both are merged and deduplicated).',
+                    'Optional roles object with the six role keys (owner/pm/tl/rd/qa/uat); equivalent to the ' +
+                    'flat arrays (both forms are merged and deduplicated per key). A role omitted from both ' +
+                    'forms is filled with its default pipeline bot when present in the host roster; pass [] or ' +
+                    '"-" to explicitly skip a role (L1/L2) — explicit empty values are never defaulted.',
                   additionalProperties: false,
                   properties: {
                     owner: { type: 'array', items: { type: 'string' } },
+                    pm: { type: 'array', items: { type: 'string' } },
+                    tl: { type: 'array', items: { type: 'string' } },
                     rd: { type: 'array', items: { type: 'string' } },
                     qa: { type: 'array', items: { type: 'string' } },
+                    uat: { type: 'array', items: { type: 'string' } },
                   },
                 },
                 autoDispatch: {
@@ -1577,8 +1609,10 @@ export function apply(ctx, userConfig = {}) {
                     ? String(args.assignee).trim()
                     : '';
 
-                  // 角色归一：扁平 owner/rd/qa 与 roles 对象合并去重（normalizeRoles 内部
-                  // trim、忽略空串；单字符串经 toList 兜底包装为数组，绝不按字符拆开）。
+                  // 角色意图合并（t_39732d30：3→6 角色）：扁平参数与 roles 对象按键取并集
+                  // 去重（toList 兜底包装单字符串，绝不按字符拆开）；键存在（与值无关——
+                  // []/null/空串/「-」/「--」均算显式意图）→ 绝不填默认；仅双缺席的键由
+                  // applyDefaultRoles 按宿主可用名册门禁填默认 Bot。
                   const toList = (value) => {
                     if (Array.isArray(value)) return value;
                     if (typeof value === 'string' && value.trim()) return [value];
@@ -1586,13 +1620,18 @@ export function apply(ctx, userConfig = {}) {
                   };
                   const rolesArg = args.roles !== undefined && args.roles !== null ? args.roles : null;
                   if (rolesArg !== null && (typeof rolesArg !== 'object' || Array.isArray(rolesArg))) {
-                    return JSON.stringify({ error: 'roles must be a JSON object with optional owner/rd/qa arrays' });
+                    return JSON.stringify({ error: 'roles must be a JSON object with optional owner/pm/tl/rd/qa/uat arrays' });
                   }
-                  const roles = normalizeRoles({
-                    owner: [...toList(rolesArg?.owner), ...toList(args.owner)],
-                    rd: [...toList(rolesArg?.rd), ...toList(args.rd)],
-                    qa: [...toList(rolesArg?.qa), ...toList(args.qa)],
-                  });
+                  const roleIntent = {};
+                  for (const key of ROLE_KEYS) {
+                    // undefined = 未提供；null/[]/空串/跳过记号 = 显式意图（归一为 []）。
+                    const flatPresent = args[key] !== undefined;
+                    const nestedPresent = rolesArg !== null && Object.hasOwn(rolesArg, key);
+                    if (flatPresent || nestedPresent) {
+                      roleIntent[key] = [...toList(rolesArg ? rolesArg[key] : null), ...toList(args[key])];
+                    }
+                  }
+                  const roles = applyDefaultRoles(roleIntent, await resolveAvailableBots());
 
                   // autoDispatch 前置校验（严禁半成品任务）：store.create() 的 assignee 按
                   // assignee → roles.owner[0] → roles.rd[0] 顺序回落，与此处口径一致；

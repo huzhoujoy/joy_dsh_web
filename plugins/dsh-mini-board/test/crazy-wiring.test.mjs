@@ -172,15 +172,16 @@ test('/api/meta 返回 lastAssignee/hostBridge；人工写入持久化；自动�
     assert.equal(res.statusCode, 201);
     const task = res.body.task;
     const saved = JSON.parse(fs.readFileSync(path.join(path.dirname(dataFile), 'last-assignee.json'), 'utf8'));
-    assert.deepEqual(saved.roles, { owner: ['main'], rd: [], qa: [] });
+    // t_39732d30：落盘恒为 6 键；pm/tl/uat 缺席且默认 Bot 均不在名册（仅 main）→ []。
+    assert.deepEqual(saved.roles, { owner: ['main'], pm: [], tl: [], rd: [], qa: [], uat: [] });
 
     const meta1 = await apiCall(api, 'GET', '/api/meta');
-    assert.deepEqual(meta1.body.lastAssignee.roles, { owner: ['main'], rd: [], qa: [] });
+    assert.deepEqual(meta1.body.lastAssignee.roles, { owner: ['main'], pm: [], tl: [], rd: [], qa: [], uat: [] });
 
     // 自动路径：dispatcher 的 markTaskDoing 走 store.update，不得反写 last-assignee。
     api.store.update(task.id, { status: 'doing', groupId: 'auto-room', group: { id: 'auto-room' } });
     const meta2 = await apiCall(api, 'GET', '/api/meta');
-    assert.deepEqual(meta2.body.lastAssignee.roles, { owner: ['main'], rd: [], qa: [] });
+    assert.deepEqual(meta2.body.lastAssignee.roles, { owner: ['main'], pm: [], tl: [], rd: [], qa: [], uat: [] });
   } finally {
     disposeAll(effectDisposers);
   }
@@ -272,7 +273,7 @@ test('桥接可用：严格 confirmed 推进 doing；幂等；created_unsent 禁
         },
       };
       const inj = makeCtx({ dsBotRoster: failing, dshHomePath: dshHome });
-      const api2 = apply(inj.ctx, { dataFile: errDataFile, humanStatusFile });
+      const api2 = apply(inj.ctx, { dataFile: errDataFile, humanStatusFile, crazyQuarantineAfter: 1 });
       try {
         const t = api2.store.create({ title: '错误映射 ' + code, roles: { owner: ['owner'], rd: ['rd'], qa: ['qa'] } });
         const r = await apiCall(api2, 'POST', '/api/tasks/' + t.id + '/create-group', {});
@@ -457,9 +458,10 @@ test('PATCH roles 成功后持久化「上次分配」；/api/meta 可读', asyn
     const res = await apiCall(api, 'PATCH', '/api/tasks/' + task.id, { roles: { owner: ['a'], rd: ['b'], qa: [] } });
     assert.equal(res.statusCode, 200);
     const saved = JSON.parse(fs.readFileSync(path.join(path.dirname(dataFile), 'last-assignee.json'), 'utf8'));
-    assert.deepEqual(saved.roles, { owner: ['a'], rd: ['b'], qa: [] });
+    // PATCH 更新路径绝不填默认；记忆快照恒为 6 键（t_39732d30）。
+    assert.deepEqual(saved.roles, { owner: ['a'], pm: [], tl: [], rd: ['b'], qa: [], uat: [] });
     const meta = await apiCall(api, 'GET', '/api/meta');
-    assert.deepEqual(meta.body.lastAssignee.roles, { owner: ['a'], rd: ['b'], qa: [] });
+    assert.deepEqual(meta.body.lastAssignee.roles, { owner: ['a'], pm: [], tl: [], rd: ['b'], qa: [], uat: [] });
   } finally {
     disposeAll(effectDisposers);
   }
@@ -467,13 +469,13 @@ test('PATCH roles 成功后持久化「上次分配」；/api/meta 可读', asyn
 
 
 const wiringRoles = { owner: ['Owner'], rd: ['Dev'], qa: ['QA'] };
-function bridgeFixture({ mode = 'normal', roster = null, legacy = null } = {}) {
+function bridgeFixture({ mode = 'normal', roster = null, legacy = null, config = {} } = {}) {
   const dataFile = tmpDataFile('mini-board-wiring-final-');
   const humanStatusFile = path.join(path.dirname(dataFile), 'human-status.json');
   writeHumanStatus(humanStatusFile, mode);
   const dshHome = writeHostState(['Owner', 'Dev', 'QA'].map(name => ({ id: name.toLowerCase(), name })));
   const ctx = makeCtx({ dsBotRoster: roster, dsh: legacy, dshHomePath: dshHome });
-  return { ...ctx, humanStatusFile, api: apply(ctx.ctx, { dataFile, humanStatusFile }) };
+  return { ...ctx, humanStatusFile, api: apply(ctx.ctx, { dataFile, humanStatusFile, ...config }) };
 }
 
 function realRoomBridge(onSend = () => {}) {
@@ -516,7 +518,7 @@ test('桥接缺失或无真实 ID 返回 503，禁用旧宿主直建和假群', 
       ensureMiniBoardRoom: async () => ({ status: 'created', room: {} }),
       sendMiniBoardFirstMessage: async () => { sends++; },
     } : null;
-    const { api, effectDisposers } = bridgeFixture({ roster, legacy });
+    const { api, effectDisposers } = bridgeFixture({ roster, legacy, config: { crazyQuarantineAfter: 1 } });
     try {
       const task = api.store.create({ title: '桥接缺失', roles: wiringRoles });
       const res = await apiCall(api, 'POST', '/api/tasks/' + task.id + '/create-group', {});
@@ -592,11 +594,13 @@ test('宿主工具标 done 立即补位，首发写入真实解析的 Owner、RD
     assert.equal(output.task.status, 'done');
     assert.ok(await waitFor(() => api.store.get(target.id)?.status === 'doing'));
     assert.equal(sent.length, 1);
-    assert.match(sent[0].text, /负责人 Owner/);
-    assert.match(sent[0].text, /开发 Dev/);
-    assert.match(sent[0].text, /测试 QA/);
-    assert.match(notices[0], /Owner Owner，RD Dev，QA QA/);
-    assert.deepEqual(api.store.get(target.id).roles, wiringRoles);
+    // t_39732d30：群目标与 notice 的分工行按 ROLE_LABELS 顺序输出 6 角色
+    //（Owner -> PM -> TL -> RD -> QA -> UAT）；notice 空位显示 -，群目标空位同样渲染 -（CR 收口统一口径）。
+    assert.match(sent[0].text, /Owner Owner/);
+    assert.match(sent[0].text, /RD Dev/);
+    assert.match(sent[0].text, /QA QA/);
+    assert.match(notices[0], /Owner Owner，PM -，TL -，RD Dev，QA QA，UAT -/);
+    assert.deepEqual(api.store.get(target.id).roles, { owner: ['Owner'], pm: [], tl: [], rd: ['Dev'], qa: ['QA'], uat: [] });
   } finally {
     disposeAll(effectDisposers);
   }
@@ -617,6 +621,7 @@ test('调度 stdout 输出限频和结构化事件，不打印首发正文或宿
   let clock = Date.now();
   t.mock.method(Date, 'now', () => clock);
   const { api, effectDisposers } = bridgeFixture({
+    config: { crazyQuarantineAfter: 1 },
     roster: realRoomBridge(async input => {
       assert.match(input.text, new RegExp(marker));
       sent++;

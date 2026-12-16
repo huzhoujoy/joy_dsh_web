@@ -241,10 +241,11 @@ test('store：save → read 往返 + 归一（trim/去重/丢空）+ 注入时�
   let tick = 0;
   const store = createLastAssigneeStore({ dataFile: path.join(dir, 'last-assignee.json'), logger: silentLogger(), now: () => 'T' + (++tick) });
   const saved = await store.save({ owner: [' Zeta ', 'Zeta', ''], rd: null, qa: 'Eta' });
-  assert.deepEqual(saved.roles, { owner: ['Zeta'], rd: [], qa: ['Eta'] });
+  // t_39732d30：save 恒写全 6 键（缺席/rd:null 归一为 []）。
+  assert.deepEqual(saved.roles, { owner: ['Zeta'], pm: [], tl: [], rd: [], qa: ['Eta'], uat: [] });
   assert.equal(saved.updatedAt, 'T1');
   const read = store.read();
-  assert.deepEqual(read.roles, { owner: ['Zeta'], rd: [], qa: ['Eta'] });
+  assert.deepEqual(read.roles, { owner: ['Zeta'], pm: [], tl: [], rd: [], qa: ['Eta'], uat: [] });
   assert.equal(read.updatedAt, 'T1');
 });
 
@@ -256,7 +257,7 @@ test('store：重启恢复（新实例读同一文件）+ 原子写无 .tmp 残�
   const s1 = createLastAssigneeStore({ dataFile: file, logger: silentLogger(), now });
   await s1.save({ owner: ['Zeta'], rd: ['Eta'], qa: ['Theta'] });
   const s2 = createLastAssigneeStore({ dataFile: file, logger: silentLogger(), now });
-  assert.deepEqual(s2.read().roles, { owner: ['Zeta'], rd: ['Eta'], qa: ['Theta'] }, '重启后必须恢复');
+  assert.deepEqual(s2.read().roles, { owner: ['Zeta'], pm: [], tl: [], rd: ['Eta'], qa: ['Theta'], uat: [] }, '重启后必须恢复');
   // 并发 5 次 save：全部成功、最终文件是合法 JSON 且为最后一次记录
   await Promise.all([
     s2.save({ owner: ['A1'] }), s2.save({ owner: ['A2'] }), s2.save({ owner: ['A3'] }),
@@ -1389,4 +1390,90 @@ test('接管冲突持久保留原预留，重启后继续熔断且其他手动�
   await restarted.dispatcher.createManualGroup(tasks[1], { spec: { taskId: tasks[1].id } });
   assert.equal(tasks[1].status, 'doing');
   assert.deepEqual(store.read(), [saved]);
+});
+
+// =====================================================================
+// 手动建群首轮误报修复（2026-12-17）：首轮 kept 不再直接抛失败
+// =====================================================================
+
+async function waitUntil(cond, timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (cond()) return true;
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  throw new Error('waitUntil timeout');
+}
+
+test('createManualGroup：首轮 kept 已调度重试时等待自动重试确认成功并返回（不抛错）', async (t) => {
+  const roles = { owner: ['Zeta'], rd: ['Eta'], qa: ['Theta'] };
+  let clock = 1000;
+  let sends = 0;
+  const env = makeDispatcher({
+    tasks: [makeTask({ id: 'keep1', roles })],
+    hostOpts: {
+      send(input) {
+        sends += 1;
+        if (sends === 1) throw hostError('mini-board/unconfirmed');
+        return { status: 'confirmed', groupId: input.groupId, requestId: input.requestId, replayed: true };
+      },
+    },
+    dispatcherOpts: { now: () => clock, backoffBaseMs: 5000 },
+  });
+  t.after(() => env.dispatcher.close());
+
+  const pending = env.dispatcher.createManualGroup(env.state.tasks[0], {
+    spec: { taskId: 'keep1', name: '[keep1] g' }, firstText: 'hello',
+  });
+  await waitUntil(() => env.state.schedules.length >= 1);
+  const [reserving] = env.dispatcher.getReservations();
+  assert.equal(reserving.attempts, 1, '首轮失败已计数');
+  assert.equal(reserving.nextRetryAt, clock + 5000, '已调度 5s 重试');
+  assert.equal(sends, 1);
+  clock = reserving.nextRetryAt;
+  env.state.schedules[env.state.schedules.length - 1].fn(); // 触发自动重试
+  await pending; // 未抛错：等待重试确认成功
+  assert.equal(sends, 2);
+  assert.equal(env.state.tasks[0].status, 'doing', '任务已推进并绑定群');
+  assert.equal(env.dispatcher.getReservations().length, 0, '确认成功后预留已释放');
+});
+
+test('createManualGroup：重试耗尽隔离（终态失败）仍抛错', async (t) => {
+  const roles = { owner: ['Zeta'], rd: ['Eta'], qa: ['Theta'] };
+  let clock = 1000;
+  let sends = 0;
+  const env = makeDispatcher({
+    tasks: [makeTask({ id: 'fail1', roles })],
+    hostOpts: {
+      send() {
+        sends += 1;
+        throw hostError('mini-board/unconfirmed');
+      },
+    },
+    dispatcherOpts: {
+      now: () => clock,
+      backoffBaseMs: 5000,
+      quarantineAfterFailures: 3,
+    },
+  });
+  t.after(() => env.dispatcher.close());
+
+  const pending = env.dispatcher.createManualGroup(env.state.tasks[0], {
+    spec: { taskId: 'fail1', name: '[fail1] g' }, firstText: 'hello',
+  });
+  pending.catch(() => {}); // 首轮 kept 阶段不得抛错；终态失败由 assert.rejects 断言
+
+  await waitUntil(() => env.state.schedules.length >= 1);
+  // 第 2 次尝试
+  let r = env.dispatcher.getReservations()[0];
+  clock = r.nextRetryAt;
+  env.state.schedules[env.state.schedules.length - 1].fn();
+  await waitUntil(() => env.dispatcher.getReservations()[0]?.attempts === 2 && env.state.schedules.length >= 2);
+  // 第 3 次尝试 → 隔离
+  r = env.dispatcher.getReservations()[0];
+  clock = r.nextRetryAt;
+  env.state.schedules[env.state.schedules.length - 1].fn();
+  await assert.rejects(pending, (error) => error && error.code === 'mini-board/unconfirmed' && error.message === 'mini-board/unconfirmed');
+  assert.equal(sends, 3);
+  assert.equal(env.dispatcher.getReservations()[0].quarantined, true);
 });
