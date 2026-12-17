@@ -251,13 +251,17 @@ test('T5 历史兼容：真实 tasks.json 只读拷贝加载——新键 []、�
     const task = byId.get(raw.id);
     assert.ok(task, '任务 ' + raw.id + ' 必须被加载');
     assert.deepEqual(Object.keys(task.roles), ROLE_KEYS, '键序严格 ROLE_KEYS');
-    assert.deepEqual(task.roles.pm, [], '历史任务 pm 必须补 []（绝不回填默认 Bot）');
-    assert.deepEqual(task.roles.tl, [], '历史任务 tl 必须补 []');
-    assert.deepEqual(task.roles.uat, [], '历史任务 uat 必须补 []');
+    const rawRoles = raw.roles && typeof raw.roles === 'object' && !Array.isArray(raw.roles) ? raw.roles : {};
     const expected = normalizeRoles(raw.roles || {});
-    assert.deepEqual(task.roles.owner, expected.owner, 'owner 原值必须完整保留');
-    assert.deepEqual(task.roles.rd, expected.rd, 'rd 原值必须完整保留');
-    assert.deepEqual(task.roles.qa, expected.qa, 'qa 原值必须完整保留');
+    for (const key of ROLE_KEYS) {
+      // 原值完整保留（含显式跳过归一），绝不回填默认 Bot。
+      assert.deepEqual(task.roles[key], expected[key], key + ' 原值必须完整保留');
+      // 存量数据缺键的角色必须补 []——生产 data/tasks.json 会继续被新单写入，
+      // 新的六角色任务（如 pm=codex）不是历史缺键，不能硬断言为空。
+      if (!Object.hasOwn(rawRoles, key)) {
+        assert.deepEqual(task.roles[key], [], key + ' 缺键必须补 []（绝不回填默认 Bot）');
+      }
+    }
   }
   // 生产文件前后字节一致：只读拷贝，测试全程零写入。
   assert.deepEqual(fs.readFileSync(prodFile), before, '生产 data/tasks.json 不得被改写一个字节');

@@ -644,7 +644,7 @@ export function apply(ctx, userConfig = {}) {
     return withGroupLocksRevalidated(() => collectGroupLockIds(store.get(id), patch), async () => {
       // 阻断 3 修复（2026-12-15，第 2 轮收口）+ 第 3 轮收口：doneAt 必须在锁内按
       // 流转时刻的最新状态决定——存量 doing 任务残留的旧 doneAt 按当前时钟强制覆写
-      // （5 天解散计时以 doneAt 为准）；两条 done 请求并发排队时，先取锁者落盘 done
+      // （3 天解散计时以 doneAt 为准）；两条 done 请求并发排队时，先取锁者落盘 done
       // 并盖戳，后取锁者锁内见 latest.status 已 done 严禁覆盖其已有 doneAt。盖戳
       // 必须发生在持锁落盘时刻而非调用时刻——否则排队等待期间时钟已前进，时间戳错误。
       const lockedBefore = store.get(id);
@@ -817,7 +817,7 @@ export function apply(ctx, userConfig = {}) {
   }
 
   // 防重入的巡检（异步）：严格顺序——
-  // ① 现有解散对账 → ② 重试待移群任务 → ③ 查验并自动解散超 5 天关联群及回写
+  // ① 现有解散对账 → ② 重试待移群任务 → ③ 查验并自动解散超 3 天关联群及回写
   // → ④ 带独立保护的 7 天清理。单任务错误隔离，任一步失败不影响看板可用性。
   async function runMaintenanceSweep() {
     if (sweeping) return sweepDone;
@@ -861,13 +861,13 @@ export function apply(ctx, userConfig = {}) {
       } catch (err) {
         note('warn', '待移群重试阶段失败：' + (err instanceof Error ? err.message : String(err)));
       }
-      // ③ 超 5 天关联群自动解散（逐组错误隔离，锁内串行）。
+      // ③ 超 3 天关联群自动解散（逐组错误隔离，锁内串行）。
       try {
         const roster = rosterService;
         if (roster) {
           const { candidates, warnings } = store.dissolveCandidates();
           for (const warning of warnings) {
-            if (warning.code === 'under-five-days') continue;
+            if (warning.code === 'under-dissolve-window') continue;
             note('warn', '群解散扫描告警（' + warning.code + '）：' + warning.message);
           }
           for (const candidate of candidates) {
@@ -875,7 +875,7 @@ export function apply(ctx, userConfig = {}) {
               await withGroupLock(candidate.groupId, async () => {
                 // 阻断 2 修复（2026-12-15，第 1 轮返修）：候选只是进锁前的快照。
                 // 锁内必须重新读取最新状态并重验全部解散资格（全部引用 done、
-                // doneAt 合法且非未来、最晚 doneAt 严格 > 5 天），任一不满足即放弃。
+                // doneAt 合法且非未来、最晚 doneAt 严格 > 3 天），任一不满足即放弃。
                 const recheck = store.dissolveCandidates(Date.now(), GROUP_DISSOLVE_AFTER_MS);
                 const alive = recheck.candidates.find((c) => c.groupId === candidate.groupId);
                 if (!alive) {
@@ -934,7 +934,7 @@ export function apply(ctx, userConfig = {}) {
                     note('warn', '归档确认回写失败（任务 ' + task.id + '，群 ' + candidate.groupId + '）：' + (err instanceof Error ? err.message : String(err)));
                   }
                 }
-                note('info', '已解散超过 5 天的关联群：' + candidate.groupId + (result.status === 'deleted' ? '（' + String(result.name ?? '') + '）' : '（宿主已无此群）'));
+                note('info', '已解散超过 3 天的关联群：' + candidate.groupId + (result.status === 'deleted' ? '（' + String(result.name ?? '') + '）' : '（宿主已无此群）'));
               });
             } catch (err) {
               note('warn', '解散群 ' + candidate.groupId + ' 异常：' + (err instanceof Error ? err.message : String(err)) + '，下轮巡检重试');

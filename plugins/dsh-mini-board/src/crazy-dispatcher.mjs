@@ -64,6 +64,12 @@ export const HOST_UNAVAILABLE_CODE = 'mini-board/host-unavailable';
 export const DEFAULT_MAX_CONCURRENT = 3;
 /** t_55651bd9：单任务连续失败隔离阈值默认值（隔离后释放自动并发占位，不再阻塞整轮）。 */
 export const DEFAULT_QUARANTINE_AFTER_FAILURES = 3;
+/**
+ * 手动建群首轮 kept 等待上限（2026-12-17 误报修复收尾）：等待后台重试收敛必须有
+ * 有界时限——超时按终态抛原语义错误（后台同键重试仍由 scheduleRetryWake 继续，
+ * 手动重新创建仍可原键接管），绝不无限等待挂住 HTTP 请求。可经 options 注入（测试用）。
+ */
+export const DEFAULT_MANUAL_GROUP_WAIT_MS = 120_000;
 /** 群成员数下限/上限（宿主 checkMembers：至少 2 个、至多 ROOM_MAX_MEMBERS=12）。 */
 export const MIN_GROUP_MEMBERS = 2;
 export const MAX_GROUP_MEMBERS = 12;
@@ -166,6 +172,8 @@ function extractGroupId(result) {
  *   （同步或异步均可）；注入后跨重启自动加载并对账在途预留。缺省仅内存。
  * @param {number} [options.maxConcurrent=3] 容量门禁上限（t_55651bd9：仅约束自动准入）
  * @param {number} [options.quarantineAfterFailures=3] t_55651bd9：单任务连续失败隔离阈值
+ * @param {number} [options.manualGroupWaitMs=120000] 手动建群首轮 kept 等待自动重试收敛的
+ *   有界上限（2026-12-17）；超时抛原语义错误，后台同键重试继续，绝不无限等待
  * @param {number} [options.minMembers=2] / [options.maxMembers=12] 群成员数校验区间
  * @param {number} [options.backoffBaseMs=5000] / [options.backoffMaxMs=60000] 指数退避区间
  *   （t_55651bd9：同区间复用为单任务重试退避，经 nextRetryAt 落盘）
@@ -195,6 +203,9 @@ export function createCrazyDispatcher(options = {}) {
   // t_55651bd9：单任务隔离阈值（连续失败次数；隔离后释放自动并发占位，不再阻塞整轮）。
   const quarantineAfterFailures = Number.isFinite(opts.quarantineAfterFailures) && opts.quarantineAfterFailures >= 1
     ? Math.floor(opts.quarantineAfterFailures) : DEFAULT_QUARANTINE_AFTER_FAILURES;
+  // 手动建群等待上限（毫秒）：有限正整数，非法值回落默认（与其他选项同口径）。
+  const manualGroupWaitMs = Number.isFinite(opts.manualGroupWaitMs) && opts.manualGroupWaitMs > 0
+    ? Math.floor(opts.manualGroupWaitMs) : DEFAULT_MANUAL_GROUP_WAIT_MS;
   const scheduleFn = typeof opts.schedule === 'function' ? opts.schedule : (fn, ms) => {
     const t = setTimeout(fn, ms);
     if (t && typeof t.unref === 'function') t.unref();
@@ -1121,6 +1132,9 @@ export function createCrazyDispatcher(options = {}) {
     // 首轮 kept（后台已调度自动重试）不是终态失败：等待自动重试收敛，成功则由调用方
     // 读取已绑定群并触发前端跳转；隔离等终态失败仍抛错给 UI。
     if (outcome === 'kept' && scheduleRetryWake()) {
+      // 有界等待（2026-12-17 收尾）：超时跳出循环按终态处理（落到下方原错误抛出逻辑，
+      // 保留原 mini-board 错误码）；后台同键重试已调度仍会继续，手动可原键接管。
+      const waitDeadline = nowFn() + manualGroupWaitMs;
       for (;;) {
         const pending = reservations.get(saved.taskId);
         if (!pending) return; // 已释放：确认完成（仅在 done 后 releaseSlot）
@@ -1134,6 +1148,10 @@ export function createCrazyDispatcher(options = {}) {
         }
         if (closed) {
           throw Object.assign(new Error('看板调度器已关闭，建群确认中断'), { code: 'mini-board/unavailable' });
+        }
+        if (nowFn() >= waitDeadline) {
+          log('wait-timeout', { taskId: saved.taskId, attempts: pending.attempts, outcome });
+          break;
         }
         await new Promise(resolve => setTimeout(resolve, 25));
       }
