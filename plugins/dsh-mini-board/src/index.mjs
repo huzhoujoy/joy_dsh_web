@@ -602,6 +602,20 @@ export function apply(ctx, userConfig = {}) {
     buildFirstMessage: (task, resolved) => buildGroupGoal({ ...task, roles: resolved.roles }, basePath),
     // t_55651bd9：单任务隔离阈值（可配置 crazyQuarantineAfter，默认 3）。
     quarantineAfterFailures: config.crazyQuarantineAfter,
+    // t_e1f64b57：doing 并发上限与自动准入闸门接看板设置。maxConcurrent 函数形态
+    // → capacity() 每次调用现取最新值（acquireSlot 在准入锁内调用，即锁内最新配置，
+    // 保存即生效；降档走既有 doing-above-cap 自然收敛，升档由 PUT 后 wake 补位）。
+    // 设置损坏时 get() 为 null——正常路径已被 isAdmissionOpen 闸门拦截，此 throw 是
+    // 「不可能发生」的安全网（显式报错，绝不用假默认值掩盖损坏）。
+    maxConcurrent: () => {
+      const settings = boardSettings.get();
+      if (!settings) {
+        throw new Error('board-settings 不可读：自动准入应已被 isAdmissionOpen 闸门拦截（此错误说明闸门缺陷）');
+      }
+      return settings.crazyMaxConcurrent;
+    },
+    // 设置损坏 → 暂停全部新自动准入（手动路径豁免：硬契约，配置损坏不得拦手动建群）。
+    isAdmissionOpen: () => boardSettings.state().ok,
     // t_55651bd9 日志黑洞修复：事件经 onEvent → 限频 stdout（宿主 launch_*.log
     // 实证收集 stdout），携带任务 ID / 来源 / 阶段 / 错误码 / 重试与隔离状态；
     // 事件已在调度器源头白名单过滤，本层仅二次截断，严禁打印首发正文。logger

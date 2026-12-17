@@ -470,3 +470,166 @@ test('A13 PUT 成功唤醒调度器（并发变化对账），GET 不唤醒', as
     assert.equal(woke, before, '被拒的保存不唤醒');
   } finally { dispose(); }
 }));
+
+// ---------- B：疯狂调度器函数形态上限 + 设置损坏闸门（t_e1f64b57） ----------
+
+import { createCrazyDispatcher } from '../src/crazy-dispatcher.mjs';
+
+const B_ROLES = { owner: ['Zeta'], rd: ['Eta'], qa: ['Theta'] };
+
+function makeBTask(over) {
+  return Object.assign({
+    id: 't1', title: '任务一', description: '', status: 'todo',
+    createdAt: '2026-01-01T00:00:00.000Z', roles: { owner: [], rd: [], qa: [] }, assignee: '',
+  }, over || {});
+}
+
+/** 组装被测调度器：cap/admissionOpen 可变（模拟设置保存/损坏），tasks 注入闭包。 */
+function makeBEnv(over) {
+  const o = over || {};
+  const state = {
+    tasks: Array.isArray(o.tasks) ? o.tasks : [],
+    cap: typeof o.cap === 'number' ? o.cap : 3,
+    admissionOpen: o.admissionOpen !== false,
+    events: [],
+    schedules: [],
+  };
+  const dispatcher = createCrazyDispatcher({
+    humanStatus: { readStatus: () => ({ mode: 'crazy', updatedAt: null, problem: null }) },
+    listTasks: () => state.tasks,
+    listBots: () => [
+      { id: 'b1', name: 'Zeta' }, { id: 'b2', name: 'Eta' }, { id: 'b3', name: 'Theta' },
+      { id: 'b4', name: 'Iota' }, { id: 'b5', name: 'Kappa' }, { id: 'b6', name: 'Lambda' },
+    ],
+    host: {
+      ensureMiniBoardRoom: async (spec) => ({ status: 'created', room: { id: 'g-' + spec.taskId, name: spec.name } }),
+      sendMiniBoardFirstMessage: async (input) => ({ status: 'confirmed', groupId: input.groupId, requestId: input.requestId, replayed: false }),
+    },
+    markTaskDoing: async () => {},
+    logger: { info: () => {}, warn: () => {} },
+    onEvent: (e) => state.events.push(e),
+    schedule: (fn, ms) => { state.schedules.push({ fn, ms }); return state.schedules.length; },
+    // t_e1f64b57：两项设置均以函数形态注入——与 index.mjs 生产接线同形态。
+    maxConcurrent: () => state.cap,
+    isAdmissionOpen: () => state.admissionOpen,
+    ...(o.dispatcherOpts || {}),
+  });
+  return { dispatcher, state };
+}
+
+test('B1 函数形态上限每次现取：降档后新准入按最新上限拦截，升档即恢复', async () => {
+  const roles = { ...B_ROLES };
+  const env = makeBEnv({
+    cap: 1,
+    tasks: [makeBTask({ id: 't1', status: 'doing', roles }), makeBTask({ id: 't2', roles }), makeBTask({ id: 't3', roles })],
+  });
+  // cap=1 且已有 doing=1 → at-cap 拒绝（doing 0 + 活跃自动预留 0，1 + 0 >= 1）。
+  const g1 = await env.dispatcher.acquireSlot(makeBTask({ id: 't2', roles }), { spec: { taskId: 't2' } });
+  assert.equal(g1.ok, false);
+  assert.equal(g1.capacity, true, '容量类拒绝：runOnce 跳过、不隔离、不罚退避');
+  assert.match(g1.reason, /at-cap/);
+  assert.equal(env.dispatcher.getReservations().length, 0, '被拒不占席');
+  // 模拟保存设置：cap 1→3（函数形态在准入锁内现取）→ 下一次准入立即用新值。
+  env.state.cap = 3;
+  const g2 = await env.dispatcher.acquireSlot(makeBTask({ id: 't2', roles }), { spec: { taskId: 't2' } });
+  assert.equal(g2.ok, true, '升档后准入立即使用最新配置值');
+  assert.equal(env.dispatcher.getReservations().length, 1);
+});
+
+test('B1b doing 超上限 → doing-above-cap（自然收敛语义不变）', async () => {
+  const roles = { ...B_ROLES };
+  const env = makeBEnv({
+    cap: 1,
+    tasks: [
+      makeBTask({ id: 't1', status: 'doing', roles }),
+      makeBTask({ id: 't2', status: 'doing', roles }),
+      makeBTask({ id: 't3', roles }),
+    ],
+  });
+  const g = await env.dispatcher.acquireSlot(makeBTask({ id: 't3', roles }), { spec: { taskId: 't3' } });
+  assert.equal(g.ok, false);
+  assert.equal(g.capacity, true);
+  assert.match(g.reason, /doing-above-cap: 2 > 1/, '降档后存量 doing 超上限走既有自然收敛文案');
+});
+
+test('B2 设置损坏闸门：自动准入停摆 settings-unreadable，手动建群全面豁免', async () => {
+  const roles = { ...B_ROLES };
+  const env = makeBEnv({
+    cap: 3,
+    admissionOpen: false, // 模拟 boardSettings.state().ok === false（设置损坏）
+    tasks: [makeBTask({ id: 't1', roles }), makeBTask({ id: 't2', roles })],
+  });
+  // 自动准入 → 闸门拒绝；reason 独立文案不借 at-cap，capacity 类语义。
+  const auto = await env.dispatcher.acquireSlot(makeBTask({ id: 't1', roles }), { spec: { taskId: 't1' } });
+  assert.equal(auto.ok, false);
+  assert.equal(auto.capacity, true, '闸门拒绝按容量类：runOnce 跳过、不隔离、不罚轮级退避');
+  assert.match(auto.reason, /^settings-unreadable/);
+  assert.doesNotMatch(auto.reason, /at-cap/, '不得借 at-cap 文案误导日志');
+  assert.equal(env.dispatcher.getReservations().length, 0, '闸门拒绝不占席');
+  // 手动建群豁免（硬契约：配置损坏不得拦手动建群）。
+  const manual = await env.dispatcher.acquireSlot(makeBTask({ id: 't2', roles }), { source: 'manual', spec: { taskId: 't2' } });
+  assert.equal(manual.ok, true, '手动路径豁免设置损坏闸门');
+  assert.equal(manual.reservation.source, 'manual');
+  // 设置修复（闸门重开）→ 自动准入恢复；手动预留不占自动席位。
+  env.state.admissionOpen = true;
+  const auto2 = await env.dispatcher.acquireSlot(makeBTask({ id: 't1', roles }), { spec: { taskId: 't1' } });
+  assert.equal(auto2.ok, true, '闸门重开后自动准入恢复');
+  assert.equal(env.dispatcher.getReservations().length, 2);
+});
+
+test('B3 降档不取消存量：3→1 后既有预留完好可正常释放，新准入按最新上限拦截，升档恢复', async () => {
+  const roles = { ...B_ROLES };
+  const tasks = ['t1', 't2', 't3', 't4', 't5'].map((id) => makeBTask({ id, roles }));
+  const env = makeBEnv({ cap: 3, tasks });
+  for (const id of ['t1', 't2', 't3']) {
+    const g = await env.dispatcher.acquireSlot(makeBTask({ id, roles }), { spec: { taskId: id } });
+    assert.equal(g.ok, true);
+  }
+  // cap 3→1 降档：存量预留不受影响（降档语义 = 只控新准入，不取消存量）。
+  env.state.cap = 1;
+  assert.equal(env.dispatcher.getReservations().length, 3, '降档不取消存量预留');
+  const blocked = await env.dispatcher.acquireSlot(makeBTask({ id: 't4', roles }), { spec: { taskId: 't4' } });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.capacity, true);
+  assert.match(blocked.reason, /at-cap/, '新准入按最新上限：doing 0 + 活跃自动预留 2 >= 1');
+  // 存量预留仍可正常释放（收敛路径不受上限影响）。
+  await env.dispatcher.releaseSlot('t1');
+  assert.equal(env.dispatcher.getReservations().length, 2);
+  // 手动建群在满档时仍豁免容量（手动不占自动席位）。
+  const manual = await env.dispatcher.acquireSlot(makeBTask({ id: 't5', roles }), { source: 'manual', spec: { taskId: 't5' } });
+  assert.equal(manual.ok, true, '手动建群豁免容量门禁');
+  // cap 1→3 升档：自动准入恢复。
+  env.state.cap = 3;
+  const resumed = await env.dispatcher.acquireSlot(makeBTask({ id: 't4', roles }), { spec: { taskId: 't4' } });
+  assert.equal(resumed.ok, true, '升档后新准入立即使用最新值');
+});
+
+test('B4 apply 集成：设置文件损坏 → 调度器自动准入被闸门拦截、手动豁免；PUT 修复后恢复', async () => withHostHome(async () => {
+  const dataFile = tmpDataFile();
+  // 损坏文件先于 apply 写入 → 构造期 loadOnce 标记 ok=false（显式告警，不回退默认值）。
+  fs.writeFileSync(path.join(path.dirname(dataFile), 'board-settings.json'), '{ broken json', 'utf8');
+  const { api, dispose } = await makeBoardApi({ dataFile });
+  try {
+    await settleInitialSweep(api);
+    assert.equal(api.boardSettings.state().ok, false, '损坏设置 → ok=false');
+    assert.equal(api.boardSettings.get(), null, '损坏时 get() 返回 null，绝不用假默认值掩盖');
+    // 注入 todo 任务（临时实例内存注入；acquireSlot 锁内经 listTasks 重验）。
+    api.store.tasks.push(makeBTask({ id: 't-b4', roles: B_ROLES }));
+    api.store.tasks.push(makeBTask({ id: 't-b4m', roles: B_ROLES }));
+    // 自动准入 → 设置损坏闸门拦截。
+    const auto = await api.crazyDispatcher.acquireSlot(makeBTask({ id: 't-b4', roles: B_ROLES }), { spec: { taskId: 't-b4' } });
+    assert.equal(auto.ok, false);
+    assert.match(auto.reason, /^settings-unreadable/);
+    // 手动建群豁免（硬契约）。
+    const manual = await api.crazyDispatcher.acquireSlot(makeBTask({ id: 't-b4m', roles: B_ROLES }), { source: 'manual', spec: { taskId: 't-b4m' } });
+    assert.equal(manual.ok, true, '设置损坏不得拦手动建群（硬契约）');
+    // PUT 整组合法值 → 200，损坏态清除，自动准入恢复。
+    const putRes = mockRes();
+    await api.handlePluginRequest(mockReq('PUT', '/api/settings',
+      { crazyMaxConcurrent: 3, groupDissolveAfterDays: 3, doneTaskRetentionDays: 7 }), putRes);
+    assert.equal(putRes.statusCode, 200);
+    assert.equal(api.boardSettings.state().ok, true, '成功保存后损坏态清除');
+    const auto2 = await api.crazyDispatcher.acquireSlot(makeBTask({ id: 't-b4', roles: B_ROLES }), { spec: { taskId: 't-b4' } });
+    assert.equal(auto2.ok, true, '修复后自动准入恢复');
+  } finally { dispose(); }
+}));

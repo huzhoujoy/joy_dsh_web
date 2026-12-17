@@ -170,7 +170,12 @@ function extractGroupId(result) {
  * @param {function} [options.onEvent] 观测事件回调 (event) => void
  * @param {object} [options.reservationStore] 缺陷 2：预留持久化 { read(), write(list) }
  *   （同步或异步均可）；注入后跨重启自动加载并对账在途预留。缺省仅内存。
- * @param {number} [options.maxConcurrent=3] 容量门禁上限（t_55651bd9：仅约束自动准入）
+ * @param {number|function} [options.maxConcurrent=3] 容量门禁上限（t_55651bd9：仅约束自动准入）。
+ *   t_e1f64b57：支持函数形态——每次容量判定现取最新配置值（设置可热更，锁内即最新）；
+ *   数值形态保持向后兼容（创建期固化）。
+ * @param {function} [options.isAdmissionOpen] t_e1f64b57：自动准入闸门（设置损坏等
+ *   场景由 index 注入 false）；缺省恒开。仅约束自动准入，手动路径全面豁免
+ *   （硬契约：配置损坏不得拦手动建群）。
  * @param {number} [options.quarantineAfterFailures=3] t_55651bd9：单任务连续失败隔离阈值
  * @param {number} [options.manualGroupWaitMs=120000] 手动建群首轮 kept 等待自动重试收敛的
  *   有界上限（2026-12-17）；超时抛原语义错误，后台同键重试继续，绝不无限等待
@@ -195,7 +200,17 @@ export function createCrazyDispatcher(options = {}) {
   const onEvent = typeof opts.onEvent === 'function' ? opts.onEvent : null;
   const logger = opts.logger && typeof opts.logger === 'object' ? opts.logger : console;
   const nowFn = typeof opts.now === 'function' ? opts.now : () => Date.now();
-  const maxConcurrent = Number.isFinite(opts.maxConcurrent) && opts.maxConcurrent > 0 ? opts.maxConcurrent : DEFAULT_MAX_CONCURRENT;
+  // t_e1f64b57：并发上限支持函数形态——每次容量判定现取最新值（acquireSlot 在准入
+  // 锁内调用，即读最新配置）；数值形态保持向后兼容（创建期固化）。非法值回落默认
+  // （与其他选项同口径）。
+  const maxConcurrentFn = typeof opts.maxConcurrent === 'function'
+    ? opts.maxConcurrent
+    : (Number.isFinite(opts.maxConcurrent) && opts.maxConcurrent > 0
+      ? () => opts.maxConcurrent
+      : () => DEFAULT_MAX_CONCURRENT);
+  // t_e1f64b57：自动准入闸门（index 注入 settings 完好性检查；缺省恒开）。仅约束
+  // 自动准入——手动路径豁免是硬契约：配置损坏不得拦手动建群。
+  const isAdmissionOpen = typeof opts.isAdmissionOpen === 'function' ? opts.isAdmissionOpen : () => true;
   const minMembers = Number.isFinite(opts.minMembers) && opts.minMembers > 0 ? opts.minMembers : MIN_GROUP_MEMBERS;
   const maxMembers = Number.isFinite(opts.maxMembers) && opts.maxMembers > 0 ? opts.maxMembers : MAX_GROUP_MEMBERS;
   const backoffBaseMs = Number.isFinite(opts.backoffBaseMs) && opts.backoffBaseMs > 0 ? opts.backoffBaseMs : 5000;
@@ -643,6 +658,8 @@ export function createCrazyDispatcher(options = {}) {
 
   function capacity(tasks) {
     const taskList = Array.isArray(tasks) ? tasks : [];
+    // t_e1f64b57：每次调用现取上限（acquireSlot 在准入锁内调用 → 锁内即最新配置）。
+    const maxConcurrent = maxConcurrentFn();
     const doing = taskList.filter((t) => t && t.status === 'doing').length;
     if (doing > maxConcurrent) {
       return { admit: false, doing, reserved: 0, reason: 'doing-above-cap: ' + doing + ' > ' + maxConcurrent + '（暂停自动准入，自然收敛）' };
@@ -771,6 +788,12 @@ export function createCrazyDispatcher(options = {}) {
       // t_55651bd9 新契约 + 防雪崩：容量门禁与熔断仅自动准入检查；手动建群全面
       // 豁免（允许超过上限，且不触发熔断告警）。
       if (data.source !== 'manual') {
+        // t_e1f64b57：设置损坏闸门——暂停全部新自动准入（手动路径豁免：硬契约，
+        // 配置损坏不得拦手动建群）。reason 独立文案、不借 at-cap，避免日志误导；
+        // capacity: true 使 runOnce 按容量类跳过（不隔离、不罚轮级退避）。
+        if (!isAdmissionOpen()) {
+          return { ok: false, reason: 'settings-unreadable: 看板设置损坏，自动准入已暂停（修复设置后自动恢复）', capacity: true };
+        }
         const cap = capacity(tasks);
         if (!cap.admit) {
           return { ok: false, reason: cap.reason, capacity: true };
