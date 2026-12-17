@@ -1477,3 +1477,39 @@ test('createManualGroup：重试耗尽隔离（终态失败）仍抛错', async 
   assert.equal(sends, 3);
   assert.equal(env.dispatcher.getReservations()[0].quarantined, true);
 });
+
+test('createManualGroup：首轮 kept 等待有界——超时抛原语义错误且预留保留（后台重试仍被调度）', async (t) => {
+  const roles = { owner: ['Zeta'], rd: ['Eta'], qa: ['Theta'] };
+  let sends = 0;
+  const env = makeDispatcher({
+    tasks: [makeTask({ id: 'wait1', roles })],
+    hostOpts: {
+      send() {
+        sends += 1;
+        throw hostError('mini-board/unconfirmed');
+      },
+    },
+    dispatcherOpts: {
+      now: () => Date.now(), // 真实时钟：deadline 随墙钟推进
+      backoffBaseMs: 5000,
+      manualGroupWaitMs: 150, // 注入短上限；绝不拿默认 120s 等
+    },
+  });
+  t.after(() => env.dispatcher.close());
+
+  const started = Date.now();
+  await assert.rejects(
+    env.dispatcher.createManualGroup(env.state.tasks[0], {
+      spec: { taskId: 'wait1', name: '[wait1] g' }, firstText: 'hello',
+    }),
+    (error) => error && error.code === 'mini-board/unconfirmed',
+  );
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 5000, `超时须有界返回（实际 ${elapsed}ms，远小于默认 120s 上限）`);
+  assert.equal(sends, 1, '超时后不再打宿主（后台重试只被调度、未被触发）');
+  const [reserving] = env.dispatcher.getReservations();
+  assert.ok(reserving, '超时后预留保留（不释放）');
+  assert.equal(reserving.quarantined, false, '超时不触发隔离');
+  assert.equal(reserving.attempts, 1, '尝试计数停留在首轮');
+  assert.ok(env.state.schedules.length >= 1, '后台同键重试仍被调度');
+});

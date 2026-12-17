@@ -89,16 +89,24 @@ async function startHost(home) {
           }
           const book = 'group-' + room.id
           const native = harness.promptMode !== 'ledger'
+          if (harness.promptMode === 'unpersisted') {
+            // Evidence that can NEVER become persisted: it exists in the room ledger's
+            // in-memory view only (never appended to the real write queue / disk).
+            const row = {
+              seq: rt.ledger.lastSeq(book) + 1, who: 'User', rpcId: requestId,
+              text: content[0].text, time: Date.now(),
+              session: true, messageId: 'first-inbox-id', eventSeq: 10, eventSession: sessionId,
+            }
+            harness.neverPersist(book, row)
+            assert.equal(rt.ledger.isPersisted(book, row), false)
+            harness.pendingLedgerWrite = Promise.resolve()
+            return
+          }
           const row = rt.ledger.append(book, {
             seq: rt.ledger.lastSeq(book) + 1, who: 'User', rpcId: requestId,
             text: content[0].text, time: Date.now(),
             ...(native ? { session: true, messageId: 'first-inbox-id', eventSeq: 10, eventSession: sessionId } : {}),
           })
-          if (harness.promptMode === 'unpersisted') {
-            assert.equal(rt.ledger.isPersisted(book, row), false)
-            harness.pendingLedgerWrite = rt.ledger.written(book)
-            return
-          }
           await rt.ledger.flush(book)
           if (harness.promptMode === 'lost-response') throw new Error('controller response lost')
         },
@@ -110,6 +118,21 @@ async function startHost(home) {
   roster.install(rt)
   privacy.install(rt)
   ledger.install(rt)
+  // Harness-only view: books registered here have evidence that lives ONLY in memory
+  // and is never written by the real ledger write queue, so isPersisted stays false
+  // for the entire confirmation window. All other books use the real ledger untouched.
+  const neverPersistedBooks = new Map()
+  const realLedger = rt.ledger
+  rt.ledger = {
+    ...realLedger,
+    open(book) { return neverPersistedBooks.get(book) ?? realLedger.open(book) },
+    records(book) { return neverPersistedBooks.get(book)?.records ?? realLedger.records(book) },
+    hasBook(book) { return neverPersistedBooks.has(book) || realLedger.hasBook(book) },
+    isPersisted(book, record) { return neverPersistedBooks.has(book) ? false : realLedger.isPersisted(book, record) },
+  }
+  harness.neverPersist = (book, row) => {
+    neverPersistedBooks.set(book, { records: [row], bySeq: new Map([[row.seq, row]]) })
+  }
   groups.install(rt)
   channel.install(rt)
   await rt.load()
