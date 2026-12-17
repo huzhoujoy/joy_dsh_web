@@ -596,6 +596,28 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
       color: var(--accent);
       font-weight: 600;
     }
+
+    /* t_e1f64b57：看板设置面板（损坏告警横幅 / 说明 / 保存状态）。 */
+    .settings-error {
+      margin: 0 0 12px;
+      padding: 8px 10px;
+      border: 1px solid #d33;
+      border-radius: 6px;
+      background: rgba(221, 51, 51, 0.08);
+      color: #d33;
+      font-size: 13px;
+      line-height: 1.5;
+    }
+    .settings-hint {
+      margin: 4px 0 10px;
+      color: #888;
+      font-size: 12px;
+      line-height: 1.5;
+    }
+    .settings-status {
+      margin-right: 10px;
+      font-size: 13px;
+    }
   </style>
 </head>
 <body>
@@ -612,6 +634,7 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
       </div>
       <select id="filterBot"><option value="">全部 Bot</option></select>
       <button id="refreshBtn">刷新</button>
+      <button id="settingsBtn">设置</button>
     </div>
   </header>
 
@@ -633,7 +656,7 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
     </section>
     <section class="col" data-col="done">
       <div class="col-head"><span>DONE</span><span class="badge" id="count-done">0</span></div>
-      <div class="col-hint">done 超过 7 天自动清理</div>
+      <div class="col-hint" id="doneRetainHint">done 超过 7 天自动清理</div>
       <div id="col-done"></div>
     </section>
   </main>
@@ -725,6 +748,35 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
     </div>
   </div>
 
+  <div class="modal-backdrop" id="settingsModal">
+    <div class="modal">
+      <div class="modal-head">
+        <h2>看板设置</h2>
+        <button type="button" onclick="closeSettings()">关闭</button>
+      </div>
+      <div class="settings-error" id="settingsError" style="display:none;"></div>
+      <div class="field">
+        <label>疯狂模式 doing 并发上限</label>
+        <input type="number" id="settingCrazyMaxConcurrent" min="1" step="1" placeholder="默认 3" />
+      </div>
+      <div class="field">
+        <label>进入 done 后自动解散群（天）</label>
+        <input type="number" id="settingGroupDissolveAfterDays" min="1" step="1" placeholder="默认 3" />
+      </div>
+      <div class="field">
+        <label>done 任务自动清理（天）</label>
+        <input type="number" id="settingDoneTaskRetentionDays" min="1" step="1" placeholder="默认 7" />
+      </div>
+      <div class="settings-hint">保存后立即生效：并发上限在下次自动准入时按最新值控制（降档不取消存量任务）；解散/清理窗口从下一轮巡检生效。设置损坏时自动准入与解散/清理会暂停，重新保存即可恢复。手动创建任务群不受这些配置影响。</div>
+      <div class="modal-footer">
+        <div class="modal-footer-right">
+          <span class="settings-status" id="settingsStatus"></span>
+          <button type="button" class="ok" id="settingsSaveBtn">保存设置</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div class="drawer-backdrop" id="drawerBackdrop"></div>
   <aside class="drawer" id="drawerSidebar" aria-hidden="true" aria-label="看板栏目切换">
     <div class="drawer-head">
@@ -754,7 +806,7 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
     const parseSearchKeywords = (${parseSearchKeywords.toString()});
     const taskSearchHaystack = (${taskSearchHaystack.toString()});
     const taskMatchesKeywords = (${taskMatchesKeywords.toString()});
-    const state = { bots: [], tasks: [], activeTaskId: null, lastAssigneeRecord: null, searchQuery: '', mobileView: 'todo' };
+    const state = { bots: [], tasks: [], activeTaskId: null, lastAssigneeRecord: null, searchQuery: '', mobileView: 'todo', settings: null };
     // 移动端单列聚焦视图（任务 t_9a56abbf）：可选栏目与显示名。
     const MOBILE_VIEWS = ['todo', 'doing', 'done', 'all'];
     const MOBILE_VIEW_LABELS = { todo: 'Todo', doing: 'Doing', done: 'Done', all: '全部' };
@@ -826,6 +878,9 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
       // 阶段二 B-2（t_50332908）：服务端增量字段——宿主桥接可用性 + 「上次分配」
       // 记忆（服务端记忆优先；localStorage 仅作旧浏览器兜底预填）。
       state.lastAssigneeRecord = meta.lastAssignee && meta.lastAssignee.roles ? meta.lastAssignee.roles : null;
+      // t_e1f64b57：增量设置快照（损坏 → ok=false；done 列提示动态展示）。
+      state.settings = meta.settings || null;
+      renderDoneRetainHint();
       const botSelect = document.getElementById('botSelect');
       const filterBot = document.getElementById('filterBot');
       botSelect.innerHTML = '<option value="">Owner（选填）</option>' +
@@ -837,6 +892,82 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
           return '<option value="' + escapeHtml(b) + '">' + escapeHtml(b) + '</option>';
         }).join('');
     }
+
+    // ---- t_e1f64b57：看板设置面板（三项整组读写；损坏态显式展示、重新保存可恢复） ----
+
+    // done 列提示随设置快照动态更新（损坏 → 显式提示暂停，绝不显示假默认值）。
+    function renderDoneRetainHint() {
+      const hint = document.getElementById('doneRetainHint');
+      if (!hint) return;
+      const settings = state.settings;
+      if (settings && settings.ok === false) {
+        hint.textContent = '看板设置损坏：自动清理已暂停，请在设置中重新保存';
+        return;
+      }
+      const days = settings && settings.values ? settings.values.doneTaskRetentionDays : 7;
+      hint.textContent = 'done 超过 ' + days + ' 天自动清理';
+    }
+
+    window.openSettings = async function() {
+      const errorBox = document.getElementById('settingsError');
+      const statusBox = document.getElementById('settingsStatus');
+      errorBox.style.display = 'none';
+      statusBox.textContent = '';
+      let view;
+      try {
+        view = await api('/api/settings');
+      } catch (err) {
+        alert('读取看板设置失败：' + err.message);
+        return;
+      }
+      const values = view.values;
+      // 损坏态 get()=null：输入框留空（placeholder 提示默认值），绝不预填假值。
+      document.getElementById('settingCrazyMaxConcurrent').value = values ? String(values.crazyMaxConcurrent) : '';
+      document.getElementById('settingGroupDissolveAfterDays').value = values ? String(values.groupDissolveAfterDays) : '';
+      document.getElementById('settingDoneTaskRetentionDays').value = values ? String(values.doneTaskRetentionDays) : '';
+      if (view.ok === false) {
+        errorBox.textContent = '看板设置损坏：' + (view.error || '未知错误') + '。自动准入与解散/清理已暂停，请重新填写三项并保存以恢复。';
+        errorBox.style.display = 'block';
+      }
+      document.getElementById('settingsModal').classList.add('open');
+    };
+
+    window.closeSettings = function() {
+      document.getElementById('settingsModal').classList.remove('open');
+    };
+
+    window.saveSettings = async function() {
+      const statusBox = document.getElementById('settingsStatus');
+      const readPositiveInt = function(id) {
+        const raw = String(document.getElementById(id).value).trim();
+        if (!/^\d+$/.test(raw)) return null;
+        const n = Number(raw);
+        return Number.isSafeInteger(n) && n > 0 ? n : null;
+      };
+      const body = {
+        crazyMaxConcurrent: readPositiveInt('settingCrazyMaxConcurrent'),
+        groupDissolveAfterDays: readPositiveInt('settingGroupDissolveAfterDays'),
+        doneTaskRetentionDays: readPositiveInt('settingDoneTaskRetentionDays'),
+      };
+      if (body.crazyMaxConcurrent === null || body.groupDissolveAfterDays === null || body.doneTaskRetentionDays === null) {
+        statusBox.textContent = '保存失败：三项均须为正整数';
+        return;
+      }
+      const saveBtn = document.getElementById('settingsSaveBtn');
+      saveBtn.disabled = true;
+      try {
+        const view = await api('/api/settings', { method: 'PUT', body: JSON.stringify(body) });
+        state.settings = view;
+        renderDoneRetainHint();
+        document.getElementById('settingsError').style.display = 'none';
+        statusBox.textContent = '已保存';
+      } catch (err) {
+        // 400（字段校验）/ 500（落盘失败）均显式展示服务端错误，绝不静默成功。
+        statusBox.textContent = '保存失败：' + err.message;
+      } finally {
+        saveBtn.disabled = false;
+      }
+    };
 
     async function loadTasks() {
       const assignee = document.getElementById('filterBot').value;
@@ -1321,6 +1452,12 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
     });
 
     document.getElementById('refreshBtn').addEventListener('click', loadTasks);
+    // t_e1f64b57：设置面板接线（元素级监听；VM mock stub 同样提供 addEventListener）。
+    document.getElementById('settingsBtn').addEventListener('click', function() { window.openSettings(); });
+    document.getElementById('settingsSaveBtn').addEventListener('click', function() { window.saveSettings(); });
+    document.getElementById('settingsModal').addEventListener('click', function(e) {
+      if (e.target.id === 'settingsModal') window.closeSettings();
+    });
     document.getElementById('filterBot').addEventListener('change', loadTasks);
     document.getElementById('detailModal').addEventListener('click', function(e) {
       if (e.target.id === 'detailModal') closeDetail();
@@ -1350,6 +1487,9 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
     if (typeof document.addEventListener === 'function') {
       document.addEventListener('keydown', function(e) {
         if (e.key !== 'Escape') return;
+        // t_e1f64b57：设置 modal 优先关闭（与详情 modal 同款行为）。
+        const settingsModal = document.getElementById('settingsModal');
+        if (settingsModal && settingsModal.classList.contains('open')) { window.closeSettings(); return; }
         const modal = document.getElementById('detailModal');
         if (modal && modal.classList.contains('open')) return;
         if (isDrawerOpen()) { closeDrawer(); return; }
