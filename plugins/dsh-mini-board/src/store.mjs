@@ -19,8 +19,8 @@ export const ROLE_SKIP_TOKENS = new Set(['-', '--']);
 // 2026-12-14（用户批准方案 1）：done 任务自动清理窗口（7 天）与解散群判定宽限期（5 分钟）。
 export const DONE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export const GROUP_GRACE_MS = 5 * 60 * 1000;
-// 2026-12-14（任务 t_ecebf9be）：done 关联群自动解散窗口——严格大于 5 天才解散。
-export const GROUP_DISSOLVE_AFTER_MS = 5 * 24 * 60 * 60 * 1000;
+// 2026-12-14（任务 t_ecebf9be）：done 关联群自动解散窗口——严格大于 3 天才解散（2026-12-17 用户要求由 5 天调整为 3 天）。
+export const GROUP_DISSOLVE_AFTER_MS = 3 * 24 * 60 * 60 * 1000;
 
 function normalizeBotList(input) {
   if (!Array.isArray(input)) {
@@ -538,13 +538,13 @@ export class TaskStore {
   }
 
   /**
-   * 扫描超 5 天未解散的 done 关联群候选（2026-12-14，任务 t_ecebf9be）。
+   * 扫描超 3 天未解散的 done 关联群候选（2026-12-14，任务 t_ecebf9be；2026-12-17 窗口 5 天→3 天）。
    *
    * 规则（严格）：
    * - 只看真实群任务（hasRealGroup）；无 groupId / ready_spec 不参与。
    * - 按 groupId 分组；组内任一引用任务非 done → 该组顺延（incomplete-reference）。
    * - doneAt 缺失/非法/未来时间 → 记入 warnings，不解散（绝不塞假默认值）。
-   * - 全部引用有效且严格满足 nowMs - doneAt > 5 天才产出候选；恰好 5 天不解散。
+   * - 全部引用有效且严格满足 nowMs - doneAt > 3 天才产出候选；恰好 3 天不解散。
    * - 已被宿主权威确认归档（groupArchived + 有效 groupArchivedConfirmedAt）的
    *   组直接跳过（不再重复解散）。
    *
@@ -596,7 +596,7 @@ export class TaskStore {
       // 阻断 1 修复（2026-12-15，第 1 轮返修）：共享群解散按「最晚 doneAt」判定——
       // 全部引用都严格超过窗口才解散；任一引用未满窗口则整组顺延。
       if (nowMs - latestDoneMs <= afterMs) {
-        warnings.push({ id: doneRefs[0].id, code: 'under-five-days', message: '群 ' + groupId + ' 关联任务 done 未满 5 天，顺延解散' });
+        warnings.push({ id: doneRefs[0].id, code: 'under-dissolve-window', message: '群 ' + groupId + ' 关联任务 done 未满 3 天，顺延解散' });
         continue;
       }
       candidates.push({

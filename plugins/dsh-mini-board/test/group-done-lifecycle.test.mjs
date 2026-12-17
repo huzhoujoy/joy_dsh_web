@@ -2,7 +2,7 @@
 //
 // 覆盖：done → 关联群自动移入 done 分组（PATCH / mini_board_update 双入口）、
 // missing 归档同步、deleting/失败/服务缺失 → groupMovePending + 巡检补偿、
-// 改回 doing/换绑清旧状态、5 天精确边界（<5d / ===5d / >5d / 缺失 / 非法 / 未来）、
+// 改回 doing/换绑清旧状态、3 天精确边界（<3d / ===3d / >3d / 缺失 / 非法 / 未来）、
 // 多任务同群顺延、自动解散（deleted/missing/deferred/抛错/回写失败）、
 // 巡检防重叠、7 天清理独立保护、UI pending 提示。
 //
@@ -20,7 +20,7 @@ import { pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const DAY = 24 * 60 * 60 * 1000;
-const FIVE_DAYS = 5 * DAY;
+const THREE_DAYS = 3 * DAY;
 
 // --- 加载真实 @deepseek-ai/dsh-tools（defineTool）：零污染钩子，缺包环境整体跳过 ---
 const REAL_PKG_DIR = '/Users/mavis/.dsh/profiles/web/node_modules/@deepseek-ai/dsh-tools';
@@ -343,7 +343,7 @@ test('confirmGroupArchived：写盘失败 → 内存回滚并抛错', () => {
   assert.equal(task.groupDissolve, null);
 });
 
-test('dissolveCandidates：5 天精确边界（<5d / ===5d / >5d）', () => {
+test('dissolveCandidates：3 天精确边界（<3d / ===3d / >3d）', () => {
   const now = Date.now();
   const mk = (id, groupId, doneAgo) => doneTaskWithGroup({
     id, groupId,
@@ -351,14 +351,14 @@ test('dissolveCandidates：5 天精确边界（<5d / ===5d / >5d）', () => {
     doneAt: new Date(now - doneAgo).toISOString(),
   });
   const { store } = writeStore([
-    mk('t_lt5', 'grp_lt5', 4 * DAY),
-    mk('t_eq5', 'grp_eq5', FIVE_DAYS),
-    mk('t_gt5', 'grp_gt5', FIVE_DAYS + 1000),
+    mk('t_lt3', 'grp_lt3', 2 * DAY),
+    mk('t_eq3', 'grp_eq3', THREE_DAYS),
+    mk('t_gt3', 'grp_gt3', THREE_DAYS + 1000),
   ]);
   const { candidates, warnings } = store.dissolveCandidates(now);
-  assert.deepEqual(candidates.map((c) => c.groupId), ['grp_gt5'], '恰好 5 天不解散，严格大于才解散');
-  assert.ok(warnings.some((w) => w.code === 'under-five-days' && w.id === 't_lt5'));
-  assert.ok(warnings.some((w) => w.code === 'under-five-days' && w.id === 't_eq5'));
+  assert.deepEqual(candidates.map((c) => c.groupId), ['grp_gt3'], '恰好 3 天不解散，严格大于才解散');
+  assert.ok(warnings.some((w) => w.code === 'under-dissolve-window' && w.id === 't_lt3'));
+  assert.ok(warnings.some((w) => w.code === 'under-dissolve-window' && w.id === 't_eq3'));
 });
 
 test('dissolveCandidates：doneAt 缺失 / 非法 / 未来 → 告警且不解散', () => {
@@ -387,7 +387,7 @@ test('dissolveCandidates：多任务同群——任一未完成即顺延', () =>
   assert.ok(warnings.some((w) => w.code === 'incomplete-reference'));
 });
 
-test('dissolveCandidates：多任务同群全部 done 且都超 5 天 → 单候选', () => {
+test('dissolveCandidates：多任务同群全部 done 且都超 3 天 → 单候选', () => {
   const now = Date.now();
   const old = new Date(now - 6 * DAY).toISOString();
   const { store } = writeStore([
@@ -648,7 +648,7 @@ test('巡检：pending 任务移群 missing → 归档确认', async () => {
   });
 });
 
-test('巡检：超 5 天候选 → deleteRoomIfIdle deleted → 全部引用权威归档', async () => {
+test('巡检：超 3 天候选 → deleteRoomIfIdle deleted → 全部引用权威归档', async () => {
   await withHostHome(async () => {
     const now = Date.now();
     const old = new Date(now - 6 * DAY).toISOString();
@@ -668,7 +668,7 @@ test('巡检：超 5 天候选 → deleteRoomIfIdle deleted → 全部引用权�
       assert.notEqual(task.groupArchivedConfirmedAt, '');
       assert.equal(task.groupDissolve.result.status, 'deleted');
     }
-    assert.ok(notes.some(([level, m]) => level === 'info' && m.includes('已解散超过 5 天')));
+    assert.ok(notes.some(([level, m]) => level === 'info' && m.includes('已解散超过 3 天')));
   });
 });
 
@@ -863,15 +863,15 @@ test('UI：无群任务 done → 不弹提示', async () => {
 
 // ---- 第 1 轮返修（2026-12-15）：codex 复核 4 阻断 + 2 非阻断的边界固化 ----
 
-test('返修·阻断1：共享群按最晚 doneAt 判定——存在未满 5 天引用整组顺延', () => {
+test('返修·阻断1：共享群按最晚 doneAt 判定——存在未满 3 天引用整组顺延', () => {
   const now = Date.now();
   const { store } = writeStore([
     doneTaskWithGroup({ id: 't_old', groupId: 'grp_mix', group: { id: 'grp_mix', name: '混合', status: 'created' }, doneAt: new Date(now - 8 * DAY).toISOString() }),
     doneTaskWithGroup({ id: 't_young', groupId: 'grp_mix', group: { id: 'grp_mix', name: '混合', status: 'created' }, doneAt: new Date(now - 1 * DAY).toISOString() }),
   ]);
   const { candidates, warnings } = store.dissolveCandidates(now);
-  assert.deepEqual(candidates, [], '存在未满 5 天引用 → 整组顺延，绝不提前解散');
-  assert.ok(warnings.some((w) => w.code === 'under-five-days'));
+  assert.deepEqual(candidates, [], '存在未满 3 天引用 → 整组顺延，绝不提前解散');
+  assert.ok(warnings.some((w) => w.code === 'under-dissolve-window'));
 });
 
 test('返修·阻断3：store.update 首次进入 done + 真实群 → 同一次落盘原子写入 groupMovePending', () => {
@@ -1465,6 +1465,6 @@ test('收口4·dispatched_cli 占位 ID 不是真实群：不传宿主移群/解
       doneAt: new Date(Date.now() - 8 * DAY).toISOString(),
     })]);
     assert.deepEqual(store.dissolveCandidates().candidates, [],
-      'dispatched_cli 占位群即使 done 超 5 天也不得成为解散候选');
+      'dispatched_cli 占位群即使 done 超 3 天也不得成为解散候选');
   });
 });
