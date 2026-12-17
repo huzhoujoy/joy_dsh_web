@@ -200,3 +200,273 @@ test('A8 publicView 形态：正常 / 损坏两态', async () => {
   assert.equal(view.values, null);
   assert.ok(view.error);
 });
+
+// ---------- API 级 harness（复制自 group-done-lifecycle.test.mjs 的隔离惯例） ----------
+// 加载真实 @deepseek-ai/dsh-tools（defineTool）：零污染钩子，缺包环境整体跳过。
+import { EventEmitter } from 'node:events';
+import { register, registerHooks } from 'node:module';
+import { pathToFileURL } from 'node:url';
+
+const ROOT = path.resolve(import.meta.dirname, '..');
+const REAL_PKG_DIR = '/Users/mavis/.dsh/profiles/web/node_modules/@deepseek-ai/dsh-tools';
+let toolsTargetUrl = '';
+if (fs.existsSync(path.join(REAL_PKG_DIR, 'package.json'))) {
+  const realPkg = JSON.parse(fs.readFileSync(path.join(REAL_PKG_DIR, 'package.json'), 'utf8'));
+  const entry = realPkg.exports?.['.']?.import || realPkg.exports?.['.']?.default
+    || realPkg.module || realPkg.main || 'index.js';
+  toolsTargetUrl = pathToFileURL(fs.realpathSync(path.join(REAL_PKG_DIR, entry))).href;
+}
+const TOOLS_AVAILABLE = toolsTargetUrl !== '';
+const toolsResolve = (specifier, context, nextResolve) => {
+  if (specifier === '@deepseek-ai/dsh-tools' && TOOLS_AVAILABLE) {
+    return { url: toolsTargetUrl, format: 'module', shortCircuit: true };
+  }
+  return nextResolve(specifier, context);
+};
+if (typeof registerHooks === 'function') {
+  registerHooks({ resolve: toolsResolve });
+} else {
+  const hookSource = [
+    'const TARGET = ' + JSON.stringify(toolsTargetUrl) + ';',
+    'export function resolve(specifier, context, nextResolve) {',
+    '  if (specifier === "@deepseek-ai/dsh-tools" && TARGET) {',
+    '    return { url: TARGET, format: \"module\", shortCircuit: true };',
+    '  }',
+    '  return nextResolve(specifier, context);',
+    '}',
+  ].join('\n');
+  register('data:text/javascript,' + encodeURIComponent(hookSource), import.meta.url);
+}
+
+const { apply } = await import(pathToFileURL(path.join(ROOT, 'src', 'index.mjs')).href);
+
+function tmpDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function tmpDataFile() {
+  return path.join(tmpDir('board-settings-data-'), 'tasks.json');
+}
+
+async function withHostHome(fn) {
+  const home = tmpDir('board-settings-home-');
+  fs.mkdirSync(path.join(home, 'bot'), { recursive: true });
+  fs.writeFileSync(path.join(home, 'bot', 'state.json'), JSON.stringify({ bots: {}, rooms: {} }), 'utf8');
+  const prev = process.env.DSH_HOME;
+  process.env.DSH_HOME = home;
+  try {
+    return await fn();
+  } finally {
+    if (prev === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = prev;
+  }
+}
+
+function mockRes() {
+  const res = { statusCode: null, headers: null, body: '' };
+  res.writeHead = (code, headers) => { res.statusCode = code; res.headers = headers; };
+  res.end = (chunk) => { res.body = chunk == null ? '' : String(chunk); };
+  return res;
+}
+
+function mockReq(method, url, body) {
+  const req = new EventEmitter();
+  req.method = method;
+  req.url = url;
+  if (body !== undefined) req.body = body;
+  return req;
+}
+
+function makeCtx() {
+  const effectDisposers = [];
+  const notes = [];
+  const ctx = {
+    inject: (_deps, cb) => {
+      cb({
+        webServer: { register: () => () => {} },
+        dsBotRoster: null,
+        tools: { register: () => () => {} },
+      });
+    },
+    effect: (fn) => {
+      const disposer = fn();
+      if (typeof disposer === 'function') effectDisposers.push(disposer);
+      return disposer;
+    },
+    logger: {
+      debug: (m) => notes.push(['debug', m]),
+      info: (m) => notes.push(['info', m]),
+      warn: (m) => notes.push(['warn', m]),
+    },
+  };
+  return { ctx, effectDisposers, notes };
+}
+
+async function makeBoardApi(userConfig = {}) {
+  const dataFile = userConfig.dataFile || tmpDataFile();
+  const { ctx, effectDisposers, notes } = makeCtx();
+  const api = apply(ctx, Object.assign({ dataFile }, userConfig));
+  await new Promise((resolve) => setImmediate(resolve));
+  const dispose = () => {
+    for (const d of effectDisposers) {
+      try { d(); } catch { /* best effort */ }
+    }
+  };
+  return { api, dataFile, notes, dispose };
+}
+
+// 启动巡检是异步自跑的：轮询等待 store 稳定，spy 安装才不受在途轮次干扰。
+async function settleInitialSweep(api) {
+  let last = '';
+  for (let i = 0; i < 100; i += 1) {
+    const snapshot = JSON.stringify(api.store.tasks);
+    if (snapshot === last) return;
+    last = snapshot;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+// ---------- A（API 级）：GET/PUT /api/settings + /api/meta 快照 ----------
+
+test('A9 GET 缺文件 → 200 默认 3/3/7 且不建文件；PUT 整组 → 200 落盘、重启读回', async () => withHostHome(async () => {
+  const dataFile = tmpDataFile();
+  const settingsFile = path.join(path.dirname(dataFile), 'board-settings.json');
+  const { api, dispose } = await makeBoardApi({ dataFile });
+  try {
+    const getRes = mockRes();
+    await api.handlePluginRequest(mockReq('GET', '/api/settings'), getRes);
+    assert.equal(getRes.statusCode, 200);
+    const getView = JSON.parse(getRes.body);
+    assert.equal(getView.ok, true);
+    assert.equal(getView.error, null);
+    assert.deepEqual(getView.values, DEFAULT_VALUES);
+    assert.equal(getView.version, BOARD_SETTINGS_VERSION);
+    assert.equal(fs.existsSync(settingsFile), false, '只读不建文件');
+
+    const putRes = mockRes();
+    await api.handlePluginRequest(mockReq('PUT', '/api/settings',
+      { crazyMaxConcurrent: 2, groupDissolveAfterDays: 5, doneTaskRetentionDays: 21 }), putRes);
+    assert.equal(putRes.statusCode, 200);
+    const putView = JSON.parse(putRes.body);
+    assert.equal(putView.ok, true);
+    assert.deepEqual(putView.values, { crazyMaxConcurrent: 2, groupDissolveAfterDays: 5, doneTaskRetentionDays: 21 });
+    assert.ok(fs.existsSync(settingsFile), '首次保存即落盘（与 dataFile 同目录）');
+
+    // 重启保留：新 apply 实例（同 dataFile）读回同值。
+    const reopened = await makeBoardApi({ dataFile });
+    try {
+      const get2 = mockRes();
+      await reopened.api.handlePluginRequest(mockReq('GET', '/api/settings'), get2);
+      assert.deepEqual(JSON.parse(get2.body).values, { crazyMaxConcurrent: 2, groupDissolveAfterDays: 5, doneTaskRetentionDays: 21 });
+    } finally { reopened.dispose(); }
+  } finally { dispose(); }
+}));
+
+test('A10 PUT 非法 → 400 指明字段且内存不变；GET 仍默认', async () => withHostHome(async () => {
+  const { api, dispose } = await makeBoardApi();
+  try {
+    const bad = await (async (body) => {
+      const res = mockRes();
+      await api.handlePluginRequest(mockReq('PUT', '/api/settings', body), res);
+      return res;
+    })({ crazyMaxConcurrent: '2', groupDissolveAfterDays: 3, doneTaskRetentionDays: 7 });
+    assert.equal(bad.statusCode, 400);
+    assert.match(JSON.parse(bad.body).error, /crazyMaxConcurrent/);
+
+    const missing = mockRes();
+    await api.handlePluginRequest(mockReq('PUT', '/api/settings', { crazyMaxConcurrent: 2 }), missing);
+    assert.equal(missing.statusCode, 400);
+    assert.match(JSON.parse(missing.body).error, /groupDissolveAfterDays|doneTaskRetentionDays/);
+
+    const getRes = mockRes();
+    await api.handlePluginRequest(mockReq('GET', '/api/settings'), getRes);
+    assert.deepEqual(JSON.parse(getRes.body).values, DEFAULT_VALUES, '被拒的保存绝不改变生效值');
+  } finally { dispose(); }
+}));
+
+test('A11 PUT 落盘失败 → 500 且 GET 仍显示上次生效值', async () => withHostHome(async () => {
+  const dataFile = tmpDataFile();
+  const dir = path.dirname(dataFile);
+  const { api, dispose } = await makeBoardApi({ dataFile });
+  try {
+    const ok = mockRes();
+    await api.handlePluginRequest(mockReq('PUT', '/api/settings',
+      { crazyMaxConcurrent: 4, groupDissolveAfterDays: 3, doneTaskRetentionDays: 7 }), ok);
+    assert.equal(ok.statusCode, 200);
+
+    // 目录只读 → writeFileSync EACCES（tmp 都建不出来）。
+    fs.chmodSync(dir, 0o500);
+    try {
+      const fail = mockRes();
+      await api.handlePluginRequest(mockReq('PUT', '/api/settings',
+        { crazyMaxConcurrent: 9, groupDissolveAfterDays: 9, doneTaskRetentionDays: 9 }), fail);
+      assert.equal(fail.statusCode, 500);
+      assert.match(JSON.parse(fail.body).error, /落盘失败/);
+    } finally { fs.chmodSync(dir, 0o700); }
+
+    const getRes = mockRes();
+    await api.handlePluginRequest(mockReq('GET', '/api/settings'), getRes);
+    assert.deepEqual(JSON.parse(getRes.body).values,
+      { crazyMaxConcurrent: 4, groupDissolveAfterDays: 3, doneTaskRetentionDays: 7 },
+      '落盘失败后生效值保持上次成功保存');
+  } finally { dispose(); }
+}));
+
+test('A12 损坏文件 → 构造显式告警；GET/meta 呈 ok=false+error；成功 PUT 恢复', async () => withHostHome(async () => {
+  const dataFile = tmpDataFile();
+  const settingsFile = path.join(path.dirname(dataFile), 'board-settings.json');
+  fs.writeFileSync(settingsFile, '{broken', 'utf8');
+  const { api, notes, dispose } = await makeBoardApi({ dataFile });
+  try {
+    assert.ok(notes.some(([level, m]) => level === 'warn' && /暂停自动准入与到期处置/.test(m)),
+      '构造时发现损坏必须显式告警');
+    const getRes = mockRes();
+    await api.handlePluginRequest(mockReq('GET', '/api/settings'), getRes);
+    assert.equal(getRes.statusCode, 200);
+    const view = JSON.parse(getRes.body);
+    assert.equal(view.ok, false);
+    assert.equal(view.values, null);
+    assert.ok(view.error);
+
+    const metaRes = mockRes();
+    await api.handlePluginRequest(mockReq('GET', '/api/meta'), metaRes);
+    assert.equal(metaRes.statusCode, 200);
+    const meta = JSON.parse(metaRes.body);
+    assert.equal(meta.settings.ok, false, 'meta 增量快照同呈损坏态');
+    assert.ok(Array.isArray(meta.bots), '既有 meta 字段不受影响');
+
+    // 界面恢复路径：成功 PUT 即清除损坏态。
+    const putRes = mockRes();
+    await api.handlePluginRequest(mockReq('PUT', '/api/settings', DEFAULT_VALUES), putRes);
+    assert.equal(putRes.statusCode, 200);
+    const get2 = mockRes();
+    await api.handlePluginRequest(mockReq('GET', '/api/settings'), get2);
+    assert.equal(JSON.parse(get2.body).ok, true);
+    assert.deepEqual(JSON.parse(get2.body).values, DEFAULT_VALUES);
+  } finally { dispose(); }
+}));
+
+test('A13 PUT 成功唤醒调度器（并发变化对账），GET 不唤醒', async () => withHostHome(async () => {
+  const { api, dispose } = await makeBoardApi();
+  try {
+    await settleInitialSweep(api);
+    let woke = 0;
+    api.crazyDispatcher.wake = () => { woke += 1; };
+
+    const putRes = mockRes();
+    await api.handlePluginRequest(mockReq('PUT', '/api/settings',
+      { crazyMaxConcurrent: 1, groupDissolveAfterDays: 3, doneTaskRetentionDays: 7 }), putRes);
+    assert.equal(putRes.statusCode, 200);
+    assert.ok(woke > 0, '保存成功后必须唤醒调度器对账并发');
+
+    const before = woke;
+    const getRes = mockRes();
+    await api.handlePluginRequest(mockReq('GET', '/api/settings'), getRes);
+    assert.equal(woke, before, '只读不唤醒');
+
+    const badRes = mockRes();
+    await api.handlePluginRequest(mockReq('PUT', '/api/settings', { crazyMaxConcurrent: 0 }), badRes);
+    assert.equal(badRes.statusCode, 400);
+    assert.equal(woke, before, '被拒的保存不唤醒');
+  } finally { dispose(); }
+}));

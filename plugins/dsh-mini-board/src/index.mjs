@@ -43,6 +43,8 @@ import { createReservationStore } from './reservation-store.mjs';
 import { createHumanStatusWatcher, DEFAULT_HUMAN_STATUS_FILE } from './human-status-watcher.mjs';
 import { createCrazyDispatcher } from './crazy-dispatcher.mjs';
 import { createLastAssigneeStore } from './last-assignee-store.mjs';
+// t_e1f64b57：看板设置（doing 并发 / 解散窗口 / 清理窗口，三项可配置、重启保留）。
+import { createBoardSettings } from './board-settings.mjs';
 
 // schemastery 守卫式动态加载（2026-12-14 实测修复，参照 dsh-human-status commit
 // a8d4dd1e41）：link: 挂载的插件按仓库真实路径解析裸包名，而仓库 node_modules
@@ -400,6 +402,14 @@ export function apply(ctx, userConfig = {}) {
 
   // 预留持久化文件与 dataFile 同目录（测试注入 tmp dataFile 即完全隔离）。
   const reservationStore = createReservationStore(path.join(path.dirname(config.dataFile), 'crazy-reservations.json'));
+  // 看板设置（t_e1f64b57）：文件与 dataFile 同目录（沿用预留文件惯例；多实例共享
+  // 数据目录时即共享设置——与 crazy-reservations.json 既有惯例一致，不按 dataFile 再细分）。
+  // 损坏 → state().ok=false：自动准入由 dispatcher 闸门拦截、巡检跳过到期处置；
+  // 界面重新保存即恢复。
+  const boardSettings = createBoardSettings({
+    filePath: path.join(path.dirname(config.dataFile), 'board-settings.json'),
+    logger: { warn: (m) => note('warn', m) },
+  });
   // 「上次分配」后端记忆（仅人工路径写入；自动补位只读不反写）。
   const lastAssigneeStore = createLastAssigneeStore({
     dataFile: path.join(path.dirname(config.dataFile), 'last-assignee.json'),
@@ -1227,7 +1237,34 @@ export function apply(ctx, userConfig = {}) {
           basePath,
           lastAssignee,
           hostBridge: { enabled: bridgeAvailable() },
+          // t_e1f64b57：增量设置快照（done 列提示等动态展示用）；既有断言只查
+          // bots/statuses，增量字段向后兼容。
+          settings: boardSettings.publicView(),
         });
+        return true;
+      }
+
+      // t_e1f64b57：看板设置读写（鉴权继承 boardAuthRule，恒定 required，不另做）。
+      // GET 返回三项 + version + ok 状态；损坏时 ok=false + error（values=null），
+      // 界面据此显示警告并引导重新保存恢复。
+      if (method === 'GET' && subPath === '/api/settings') {
+        sendJson(res, 200, boardSettings.publicView());
+        return true;
+      }
+
+      // PUT 整组读写：请求体必须恰好携带三字段（缺字段/字符串/小数/null/0/负数/
+      // 未知键 → 400，错误指明字段）；落盘失败 → 500，内存与磁盘保持上次生效值。
+      // 成功后唤醒调度器对账并发变化（降档自然收敛 / 升档补位）；解散/清理窗口
+      // 变化由既有 5 分钟巡检消费（TL 设计：不新增机制）。
+      if (method === 'PUT' && subPath === '/api/settings') {
+        const body = await readJsonBody(req);
+        const result = await boardSettings.set(body);
+        if (!result.ok) {
+          sendJson(res, result.status, { error: result.error });
+          return true;
+        }
+        wakeCrazyDispatcher();
+        sendJson(res, 200, boardSettings.publicView());
         return true;
       }
 
@@ -1717,5 +1754,7 @@ export function apply(ctx, userConfig = {}) {
     // 阶段二 B-2 接线句柄（测试/联调用；宿主不消费）：
     reservationStore, lastAssigneeStore, humanStatusWatcher, crazyDispatcher,
     bridgeAvailable, getBridge, resolveBridgeRoster,
+    // t_e1f64b57：看板设置句柄（测试/联调用；宿主不消费）。
+    boardSettings,
   };
 }
