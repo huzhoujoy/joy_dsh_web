@@ -1,11 +1,12 @@
 .frame {
   position: relative; /* anchors the drag handles, which straddle column borders */
   display: grid;
-  grid-template-rows: minmax(0, 1fr) auto;
+  grid-template-rows: minmax(0, 1fr) auto auto;
   height: 100%;
   box-sizing: border-box;
   overflow: hidden;
   background: var(--dsw-alias-bg-base);
+  --dsh-shell-nav-height: 56px;
 }
 
 /* Only discrete collapse/expand and fold changes ease the tracks (the TSX holds
@@ -392,6 +393,22 @@
   min-height: 0;
   overflow: auto;
   background: var(--dsw-alias-bg-base);
+}
+
+/* Narrow-viewport navigation row: the last grid row. The drawer column and its
+   mask span the full frame height and the sidebar shell reserves this height
+   inside its own padding, so the tab bar stays visible below the scrolling list. */
+.navRow {
+  grid-column: 1 / -1;
+  min-width: 0;
+  /* Above the drawer column (71) so the tab bar stays clickable while the
+     session list covers the rest of the frame. */
+  position: relative;
+  z-index: 72;
+  background: var(--dsw-specific-sidebar-fill);
+  border-top: 0.5px solid var(--dsw-alias-border-l3);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  box-sizing: border-box;
 }
 
 .overlayLayer {

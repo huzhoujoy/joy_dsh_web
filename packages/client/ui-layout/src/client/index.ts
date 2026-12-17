@@ -13,7 +13,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type {} from '@deepseek-ai/dsh-client-ui-theme/client'
 import type { HostObservable, SnapshotSelectorHook } from '@deepseek-ai/dsh-client-ui-slots/client'
-import type { PanelInfo } from './service.ts'
+import type { PanelInfo, SidebarPresentation } from './service.ts'
 import { AppFrame } from './AppFrame.tsx'
 import type { AppFrameInjected } from './AppFrame.tsx'
 import { createLayoutStore } from './stores.ts'
@@ -28,7 +28,7 @@ import { ThemePresenter } from './theme-presenter.ts'
 // OwnerShare contracts below are the render-side halves registrants compose
 // against; the frame components and the store factory are package-internal.
 export { LayoutController } from './service.ts'
-export type { ILayout, MainPanelId, PanelInfo } from './service.ts'
+export type { ILayout, MainPanelId, PanelInfo, SidebarPresentation } from './service.ts'
 
 /** Selector hook over root-scoped panel selection. */
 export type UsePanelInfo = SnapshotSelectorHook<PanelInfo>
@@ -94,6 +94,13 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
      * Session binding and remains mounted across main-panel navigation.
      */
     'shell.bottom': { kind: 'single'; scope: 'root' }
+    /**
+     * Narrow-viewport bottom navigation bar, mounted as the last row of the
+     * frame only while the frame is below the drawer breakpoint. A phone
+     * client registers its tab bar here to switch between the sidebar
+     * (session list) panel and the conversation; wide layouts never render it.
+     */
+    'shell.nav': { kind: 'single'; scope: 'root' }
     /**
      * Frame-wide floating layer, above every column and outside their scroll
      * containers. Deliberately generic and unowned by any feature: a badge, a
@@ -194,8 +201,24 @@ export function apply(ctx: ClientContext): void {
       getSnapshot: () => ctx.slots.entries('sidebar').length > 0,
       subscribe: listener => ctx.slots.subscribe('sidebar', listener),
     }
+    // The frame reports its resolved sidebar presentation through this source;
+    // snapshots stay referentially stable while drawer/collapsed are unchanged.
+    let sidebarState: SidebarPresentation = { drawer: false, collapsed: true }
+    const sidebarListeners = new Set<() => void>()
+    const sidebarSource: HostObservable<SidebarPresentation> = {
+      getSnapshot: () => sidebarState,
+      subscribe: (listener) => {
+        sidebarListeners.add(listener)
+        return () => { sidebarListeners.delete(listener) }
+      },
+    }
+    const reportSidebar = (next: SidebarPresentation): void => {
+      if (next.drawer === sidebarState.drawer && next.collapsed === sidebarState.collapsed) return
+      sidebarState = next
+      for (const listener of sidebarListeners) listener()
+    }
     const layout = new LayoutController(instance.actions, id =>
-      ctx.slots.entries('main').some(entry => entry.options.key === id), panelInfo)
+      ctx.slots.entries('main').some(entry => entry.options.key === id), panelInfo, sidebarSource)
     const disposePanelInfo = ctx.slots.provideRoot({ hooks: { panelInfo: layout.panelInfo } })
     const disposeService = ctx.reflect.provide('layout', layout)
     const disposeRegistration = ctx.slots.register({
@@ -206,11 +229,12 @@ export function apply(ctx: ClientContext): void {
         'main': { kind: 'keyed', scope: 'root' },
         'rightbar': { kind: 'single', scope: 'root' },
         'shell.bottom': { kind: 'single', scope: 'root' },
+        'shell.nav': { kind: 'single', scope: 'root' },
         'shell.overlay': { kind: 'list', scope: 'root' },
         'shell.leading': { kind: 'single', scope: 'root' },
       },
       store,
-      inject: (): AppFrameInjected => ({ hooks: { foldedLandscape, sidebarOccupied } }),
+      inject: (): AppFrameInjected => ({ hooks: { foldedLandscape, sidebarOccupied }, reportSidebar }),
     }, AppFrame)
     const disposeShortcut = ctx.shortcuts.register({
       id: 'sidebar.left.toggle' as ShortcutCommandId, label: () => t('toggle'), aliases: ['sidebar', 'toggle left sidebar'],

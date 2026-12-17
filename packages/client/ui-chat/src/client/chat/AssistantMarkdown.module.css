@@ -9,6 +9,11 @@
 .root {
   display: flex;
   flex-direction: column;
+  /* Assistant rows stream continuously: isolate layout so a chunk never
+     re-lays out the transcript outside this row. No paint containment because
+     a wide markdown table extends past this box, and no content-visibility
+     because folding measures this row's own height while hiding it. */
+  contain: layout style;
   font-size: var(--dsh-content-font-size, 14px);
   line-height: calc(24px + var(--dsh-content-font-delta, 0px));
   color: var(--dsw-alias-label-primary);

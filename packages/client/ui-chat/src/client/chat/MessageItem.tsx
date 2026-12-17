@@ -20,8 +20,14 @@ import css from './MessageItem.module.css'
 
 const EMPTY_TEXT_FACTS: Readonly<Partial<UserTextFacts>> = {}
 
-type UserImage = Extract<UserMessageNode['content'][number], { type: 'image' }>
-type UserFile = Extract<UserMessageNode['content'][number], { type: 'file' }>
+type UserContentBlock = Extract<UserMessageNode['content'][number], { type: 'text' | 'image' | 'file' }>
+/** Matches only well-formed text/image/file blocks; anything else stays in `rest`. */
+function isUserContentBlock(block: unknown): block is UserContentBlock {
+  if (typeof block !== 'object' || block === null || !('type' in block)) return false
+  if (block.type === 'text') return 'text' in block && typeof block.text === 'string'
+  if (block.type === 'image' || block.type === 'file') return 'attachment' in block && block.attachment !== undefined
+  return false
+}
 function contentParts(content: readonly unknown[]): {
   text: string
   attachments: UserContentAttachment[]
@@ -31,15 +37,13 @@ function contentParts(content: readonly unknown[]): {
   const attachments: UserContentAttachment[] = []
   const rest: unknown[] = []
   for (const block of content) {
-    const b = block as { type?: string; text?: string; attachment?: unknown }
-    if (b.type === 'text' && typeof b.text === 'string') texts.push(b.text)
-    else if (b.type === 'image' && b.attachment !== undefined) {
-      attachments.push({ type: 'image', image: { attachment: (b as UserImage).attachment } })
+    if (!isUserContentBlock(block)) {
+      rest.push(block)
+      continue
     }
-    else if (b.type === 'file' && b.attachment !== undefined) {
-      attachments.push({ type: 'file', file: (b as UserFile).attachment })
-    }
-    else rest.push(block)
+    if (block.type === 'text') texts.push(block.text)
+    else if (block.type === 'image') attachments.push({ type: 'image', image: { attachment: block.attachment } })
+    else attachments.push({ type: 'file', file: block.attachment })
   }
   return { text: texts.join(''), attachments, rest }
 }

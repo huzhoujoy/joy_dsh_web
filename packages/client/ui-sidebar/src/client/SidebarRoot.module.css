@@ -25,6 +25,13 @@
   --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
 }
 
+/* Narrow-viewport drawer: the frame's navigation row occupies the bottom of
+   the column, so the sidebar shell reserves that height inside its own box.
+   The shell keeps its own New Session row above the scrolling list. */
+.root[data-narrow-drawer] {
+  padding-bottom: calc(6px + var(--dsh-shell-nav-height, 56px) + env(safe-area-inset-bottom, 0px));
+}
+
 /* macOS desktop: the AppFrame column owns the translucent sidebar tint; an
    opaque fill here would sit on top of it and block the window vibrancy. */
 :global([data-platform='darwin']) .root {
@@ -664,6 +671,37 @@
   margin: 0;
   padding: 0;
   overflow: visible;
+}
+
+/* Narrow-viewport drawer: the session list is the primary surface, so the
+   shell scroll area stops sharing its height with the list and gives the
+   workspace region the remaining column height to scroll on its own. */
+.root[data-narrow-drawer]:not(.collapsed) .scrollRegion {
+  min-height: 0;
+}
+
+.root[data-narrow-drawer]:not(.collapsed) .scrollArea {
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  margin-left: 0;
+  margin-right: 0;
+}
+
+.root[data-narrow-drawer]:not(.collapsed) .scrollArea::before,
+.root[data-narrow-drawer]:not(.collapsed) .scrollArea::after {
+  display: none;
+}
+
+.root[data-narrow-drawer]:not(.collapsed) .regionArea {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.root[data-narrow-drawer]:not(.collapsed) .scrollFade {
+  display: none;
 }
 
 /* The entry wrapper paints the row fill, so it carries the shared paint inset

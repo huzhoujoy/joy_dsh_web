@@ -101,6 +101,7 @@ function mountFrame(windowWidth = frameWidth, content?: AppFrameProps['renderSlo
       usePanelInfo={usePanelInfo}
       useFoldedLandscape={bindSnapshotSelector(foldedLandscape)}
       useSidebarOccupied={bindSnapshotSelector(sidebarOccupied)}
+      reportSidebar={() => {}}
       useSessionStatus={useSessionStatus}
       useSessionRetainInfo={() => undefined}
       useContextMenu={contextMenuHook()} useResource={useResource}
@@ -336,7 +337,7 @@ describe('AppFrame normal width concessions', () => {
     resize(767)
     expect(frame.dataset.animating).toBeUndefined()
     act(() => { instance.actions.toggleSidebar() })
-    expect(sidebarOwner()).toEqual({ collapsed: false, width: 360, drawer: true, animating: true })
+    expect(sidebarOwner()).toEqual({ collapsed: false, width: 660, drawer: true, animating: true })
     resize(951)
     act(() => { instance.actions.toggleSidebar() })
     expect(tracks(frame)[0]).toBe(475.5)
@@ -791,7 +792,7 @@ describe('sidebar drawer', () => {
     const main = getByTestId('main-content')
     const leading = getByTestId('shell.leading-content')
     expect(tracks(frame)).toEqual([0, 0])
-    expect(sidebarOwner()).toEqual({ collapsed: true, width: 280, drawer: true, animating: false })
+    expect(sidebarOwner()).toEqual({ collapsed: true, width: 335, drawer: true, animating: false })
     expect(sidebar.parentElement?.hasAttribute('inert')).toBe(true)
     const mask = frame.querySelector('[data-sidebar-mask]')
     expect(mask).not.toBeNull()

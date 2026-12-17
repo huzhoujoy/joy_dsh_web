@@ -88,6 +88,10 @@ export class ChatViewport {
   private historyScrolling = new Set<EventTarget>()
   private historyPointer = false
   private historyTouch = false
+  /** Cached anchor rows by anchor key; invalidated when the attached column changes. */
+  private anchorIndex: Map<string, HTMLElement> | null = null
+  /** Cached node-key anchor rows for Turn navigation; invalidated with the anchor index. */
+  private nodeAnchorIndex: Map<string, HTMLElement> | null = null
   /** Rows measured before an instant close; see {@link ChatViewport.keepAboveClosing}. */
   private closing: ClosingLayout | null = null
   /** Discards a closing measurement that no size observation consumed by the end of its frame. */
@@ -175,6 +179,8 @@ export class ChatViewport {
     this.observer = null
     this.elements = null
     this.events = null
+    this.anchorIndex = null
+    this.nodeAnchorIndex = null
     this.tailRequested = false
     this.tailInput = false
     this.retarget = null
@@ -189,6 +195,9 @@ export class ChatViewport {
    */
   connect(events: ViewportEvents): () => void {
     this.events = events
+    // Committed rows may have been added, removed, or re-keyed since the last anchor lookup.
+    this.anchorIndex = null
+    this.nodeAnchorIndex = null
     return () => { if (this.events === events) this.events = null }
   }
 
@@ -667,14 +676,51 @@ export class ChatViewport {
   }
 
   private anchor(key: string, identity: 'position' | 'node' = 'position'): HTMLElement | null {
-    if (this.elements === null) return null
+    const elements = this.elements
+    if (elements === null) return null
     // Reading anchors name exact parts; Turn navigation names the original Node.
-    let nodePart: HTMLElement | null = null
-    for (const row of this.elements.list.querySelectorAll<HTMLElement>('[data-chat-anchor-key]:not([hidden]):not([hidden] *)')) {
-      if (row.dataset.chatAnchorKey === key || (identity === 'node' && row.dataset.chatNodeKey === key)) return row
-      if (nodePart === null && row.dataset.chatNodeKey === key) nodePart = row
+    const valid = (row: HTMLElement | undefined): row is HTMLElement =>
+      row !== undefined && row.isConnected && !row.matches('[hidden], [hidden] *')
+    // Node identity also accepts an exact anchor match, as the original single scan did.
+    const lookup = (rebuild: boolean): HTMLElement | null => {
+      const exact = this.anchors(elements, rebuild).get(key)
+      if (identity === 'position') return valid(exact) ? exact : null
+      const part = this.nodeAnchors(elements, rebuild).get(key)
+      if (!valid(exact)) return valid(part) ? part : null
+      if (!valid(part)) return exact
+      // Same DOM-order precedence as a single scan over the rows.
+      return exact.compareDocumentPosition(part) & Node.DOCUMENT_POSITION_PRECEDING ? part : exact
     }
-    return nodePart
+    // A live DOM change replaced or hid the indexed row: rebuild both indexes once and look again.
+    return lookup(false) ?? lookup(true)
+  }
+
+  private anchors(elements: ViewportElements, rebuild = false): Map<string, HTMLElement> {
+    if (rebuild || this.anchorIndex === null) {
+      const index = new Map<string, HTMLElement>()
+      for (const row of elements.list.querySelectorAll<HTMLElement>(
+        '[data-chat-anchor-key]:not([hidden]):not([hidden] *)',
+      )) {
+        const key = row.dataset.chatAnchorKey
+        if (key !== undefined && !index.has(key)) index.set(key, row)
+      }
+      this.anchorIndex = index
+    }
+    return this.anchorIndex
+  }
+
+  private nodeAnchors(elements: ViewportElements, rebuild = false): Map<string, HTMLElement> {
+    if (rebuild || this.nodeAnchorIndex === null) {
+      const index = new Map<string, HTMLElement>()
+      for (const row of elements.list.querySelectorAll<HTMLElement>(
+        '[data-chat-anchor-key][data-chat-node-key]:not([hidden]):not([hidden] *)',
+      )) {
+        const key = row.dataset.chatNodeKey
+        if (key !== undefined && !index.has(key)) index.set(key, row)
+      }
+      this.nodeAnchorIndex = index
+    }
+    return this.nodeAnchorIndex
   }
 
   /**

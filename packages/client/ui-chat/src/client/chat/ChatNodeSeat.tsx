@@ -6,6 +6,7 @@ import type { ChatNodeHookContext, ChatNodeOwnerProps, ChatFlowSlotProps, UsePre
 import { hasAssistantReplyContent } from '../contract/assistant-content.ts'
 import type { ChatNode } from '../contract/chat-nodes.ts'
 import type { ChatNodeStore } from '../contract/snapshot.ts'
+import type { ChatStoreState } from '../contract/store.ts'
 import { isAtOrOutside } from '../contract/group-tree.ts'
 import { turnProcessAlwaysOpen } from '../contract/turn-process.ts'
 import { turnProcessOpen } from '../stores.ts'
@@ -59,8 +60,10 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
   const turn = turnOf(routedNode)
   const processPresentation = useChatNodeProcess(nodeKey)
   const processSpec = processPresentation?.spec
-  const storedOpen = useStore(state => processSpec !== undefined
-    && turnProcessOpen(state, processSpec, bottom === true && deferCollapse))
+  // Narrow the subscription to this Seat's own disclosure verdict: unrelated Turn
+  // disclosure edits in the store must not re-render every Seat.
+  const storedOpen = useStore(useCallback((state: Readonly<ChatStoreState>) => processSpec !== undefined
+    && turnProcessOpen(state, processSpec, bottom === true && deferCollapse), [processSpec, bottom, deferCollapse]))
   const liveProcess = processPresentation !== undefined && !processPresentation.turnClosed
   const interleavedInput = processPresentation?.hasInterleavedInput === true
   const alwaysOpen = liveProcess || interleavedInput || turnProcessAlwaysOpen(routedNode)

@@ -12,6 +12,9 @@ export const zh = {
   'navigation.label': '导航',
   'panels.more': '更多',
   'version.copied': '版本号复制成功',
+  'mobile.tabs.label': '移动端导航',
+  'mobile.tab.sessions': '会话',
+  'mobile.tab.conversation': '对话',
 } satisfies Record<string, string>
 
 /** The sidebar namespace key union. */
@@ -29,6 +32,9 @@ export const en = {
   'navigation.label': 'Navigation',
   'panels.more': 'More',
   'version.copied': 'Version copied',
+  'mobile.tabs.label': 'Mobile navigation',
+  'mobile.tab.sessions': 'Sessions',
+  'mobile.tab.conversation': 'Chat',
 } satisfies Record<SidebarKey, string>
 
 /** Japanese copy, checked against the English keys. */
@@ -43,6 +49,9 @@ export const ja = {
   'navigation.label': 'ナビゲーション',
   'panels.more': 'その他',
   'version.copied': 'バージョンをコピーしました',
+  'mobile.tabs.label': 'モバイルナビゲーション',
+  'mobile.tab.sessions': 'セッション',
+  'mobile.tab.conversation': 'チャット',
 } satisfies Record<keyof typeof en, string>
 
 /** Spanish dictionary, checked against the English keys. */
@@ -57,6 +66,9 @@ export const es = {
   'navigation.label': 'Navegación',
   'panels.more': 'Más',
   'version.copied': 'Versión copiada',
+  'mobile.tabs.label': 'Navegación móvil',
+  'mobile.tab.sessions': 'Sesiones',
+  'mobile.tab.conversation': 'Chat',
 } satisfies Record<keyof typeof en, string>
 
 /** French dictionary, checked against the English keys. */
@@ -71,6 +83,9 @@ export const fr = {
   'navigation.label': 'Navigation',
   'panels.more': 'Plus',
   'version.copied': 'Version copiée',
+  'mobile.tabs.label': 'Navigation mobile',
+  'mobile.tab.sessions': 'Séances',
+  'mobile.tab.conversation': 'Discussion',
 } satisfies Record<keyof typeof en, string>
 
 /** German dictionary, checked against the English keys. */
@@ -85,6 +100,9 @@ export const de = {
   'navigation.label': 'Navigation',
   'panels.more': 'Mehr',
   'version.copied': 'Version kopiert',
+  'mobile.tabs.label': 'Mobile Navigation',
+  'mobile.tab.sessions': 'Sitzungen',
+  'mobile.tab.conversation': 'Chat',
 } satisfies Record<keyof typeof en, string>
 
 /** Russian dictionary, checked against the English keys. */
@@ -99,6 +117,9 @@ export const ru = {
   'navigation.label': 'Навигация',
   'panels.more': 'Ещё',
   'version.copied': 'Версия скопирована',
+  'mobile.tabs.label': 'Мобильная навигация',
+  'mobile.tab.sessions': 'Сессии',
+  'mobile.tab.conversation': 'Чат',
 } satisfies Record<keyof typeof en, string>
 
 /** Portuguese dictionary, checked against the English keys. */
@@ -113,4 +134,7 @@ export const pt = {
   'navigation.label': 'Navegação',
   'panels.more': 'Mais',
   'version.copied': 'Versão copiada',
+  'mobile.tabs.label': 'Navegação móvel',
+  'mobile.tab.sessions': 'Sessões',
+  'mobile.tab.conversation': 'Conversa',
 } satisfies Record<keyof typeof en, string>

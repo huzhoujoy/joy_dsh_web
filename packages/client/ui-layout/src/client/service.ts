@@ -24,10 +24,20 @@ export interface PanelInfo {
 /** The layout store's bound action set (framework-baked, draft params peeled). */
 export type PanelActions = BoundActions<ReturnType<typeof createLayoutStore>>
 
+/** Resolved sidebar presentation the root frame reports to consumers. */
+export interface SidebarPresentation {
+  /** True while the sidebar is presented as a drawer over the center column. */
+  readonly drawer: boolean
+  /** True while the sidebar is closed (a hidden drawer, or a collapsed column). */
+  readonly collapsed: boolean
+}
+
 /** Panel navigation and geometry actions exposed through ctx.layout. */
 export interface ILayout {
   /** Selected central panel from the same root store used by `usePanelInfo`. */
   readonly panelInfo: HostObservable<PanelInfo>
+  /** Resolved sidebar presentation published by the root frame. */
+  readonly sidebar: HostObservable<SidebarPresentation>
   /**
    * Select a global central panel without changing the current Session.
    * @param panelId - registered main key, or null to show the Conversation.
@@ -61,11 +71,13 @@ export class LayoutController implements ILayout {
    * @param panels - actions of the instance shared with the root entry.
    * @param hasMainPanel - checks the live main-slot registry for a panel id.
    * @param panelInfo - root store's shared central-panel selection source.
+   * @param sidebar - root frame's published sidebar presentation source.
    */
   constructor(
     private readonly panels: PanelActions,
     private readonly hasMainPanel: (id: MainPanelId) => boolean,
     readonly panelInfo: HostObservable<PanelInfo>,
+    readonly sidebar: HostObservable<SidebarPresentation>,
   ) {}
 
   /** Select a global panel or return to the Conversation. */

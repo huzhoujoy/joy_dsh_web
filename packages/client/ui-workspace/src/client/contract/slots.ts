@@ -292,6 +292,11 @@ export type WorkspaceBrowserInjected = {
     hostInfo: HostObservable<RemoteHostFacts>
     workspaceShortcuts: HostObservable<WorkspaceShortcutState>
     shortcuts: HostObservable<readonly ShortcutCatalogEntry[]>
+    /**
+     * Resolved sidebar presentation published by the root frame. The browser
+     * takes the full column height while the sidebar runs as a narrow drawer.
+     */
+    sidebarPresentation: HostObservable<{ readonly drawer: boolean; readonly collapsed: boolean }>
   }
   /** Open the browser search and focus its input. */
   requestSearch: () => void

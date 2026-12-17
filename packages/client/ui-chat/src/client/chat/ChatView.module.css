@@ -141,6 +141,10 @@
    measurement/mount unit for a virtualizer without changing the column gap. */
 .flowItem {
   min-width: 0;
+  /* Isolate each row's layout so a streaming or collapsing row never
+     re-lays out its siblings. Paint containment is omitted because a wide
+     markdown table breaks out past the message column's right edge. */
+  contain: layout style;
 }
 
 /* Bottom room: sized by the viewport owner while rows above the reader close,
@@ -260,6 +264,10 @@
   display: flex;
   flex-direction: column;
   align-items: flex-start;
+  /* The status mounts and unmounts at the tail; contain its layout and style
+     so a tick never invalidates the transcript above it. Paint containment is
+     omitted because the 0.5px divider draws 4px above this box's top edge. */
+  contain: layout style;
   --dsh-chat-flow-gap: 12px;
   --dsw-alias-label-shimmer: var(--dsw-alias-label-deep-diving-shimmer);
   color: var(--dsw-alias-label-deep-diving);

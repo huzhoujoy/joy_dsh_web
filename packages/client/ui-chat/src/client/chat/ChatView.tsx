@@ -82,8 +82,10 @@ export function ChatView({
   }), [getTriggerProps, resolveFilePath, sessionId])
   const order = useChat(s => s.order)
   const groupedEntries = useConversation(snapshot => snapshot.views.grouped('chat')?.entries)
-  const entries = useMemo<readonly RenderEntry[]>(() => groupedEntries
-    ?? order.map(key => ({ kind: 'node', key: key as NodeKey })), [groupedEntries, order])
+  // Keep the ungrouped entry array identity tied to `order`: rebuilding it per
+  // render would invalidate the flow's row memo on unrelated Session updates.
+  const orderEntries = useMemo<readonly RenderEntry[]>(() => order.map(key => ({ kind: 'node', key: key as NodeKey })), [order])
+  const entries = groupedEntries ?? orderEntries
   const nodeStore = useChat(s => s.nodes)
   // A folded Conversation withholds inherited history: the Chat requests no older pages and shows no history control.
   const inheritedFolded = useConversation(snapshot => snapshot.inheritedHistoryFolded === true)

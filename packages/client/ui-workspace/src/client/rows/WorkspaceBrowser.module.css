@@ -647,3 +647,26 @@
     transition: none;
   }
 }
+
+/* Narrow-viewport panel: below the shell's drawer breakpoint the session list
+   is the whole sidebar surface, so it takes the remaining column height and
+   owns the only vertical scroller. These rules come last so they win over the
+   scroll-state handoff above, which would otherwise freeze the list while the
+   shell viewport still has room to scroll. */
+.root.mobilePanel {
+  flex: 1;
+  max-height: none;
+  min-height: 0;
+}
+
+.root.mobilePanel .listArea,
+.root.mobilePanel:not(.rail) .listArea {
+  flex: 1;
+  min-height: 0;
+  margin-left: 0;
+  margin-right: 0;
+  padding-left: 4px;
+  padding-right: 4px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}

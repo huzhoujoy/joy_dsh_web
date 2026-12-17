@@ -13,6 +13,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type { SidebarPanelMetadata, SidebarRootInjected, SidebarSectionInjected } from './contract/slots.ts'
 import { createPanelPins } from './panel-pins.ts'
 import { HeaderLeadingControls } from './HeaderLeadingControls.tsx'
+import { MobileTabBar, type MobileTabBarInjected } from './MobileTabBar.tsx'
 import { SidebarRoot } from './SidebarRoot.tsx'
 import { PanelIcon, PanelTrailing } from './PanelIcon.tsx'
 import { en, ja, es, fr, de, ru, pt, zh, type SidebarKey } from './locales.ts'
@@ -85,6 +86,8 @@ export function apply(ctx: ClientContext): void {
     trackEntryClick: (attributes) => { ctx.get('productAnalytics')?.track('sidebar_menu_click', attributes) },
     hooks: { panels, shortcuts: ctx.shortcuts.catalog, entryPins: panelPins.unpinned, entryActions },
   })
+  // Narrow-viewport drawer presentation source, shared with the bottom tab bar.
+  const sidebarPresentation = ctx.layout.sidebar
   ctx.slots.inject('sidebar', function* () {
     yield ctx.slots.registerFactory({
       name: 'sidebar.panel.icon', scope: 'root', inline: true,
@@ -119,5 +122,16 @@ export function apply(ctx: ClientContext): void {
     locale: NS,
     inject: injectProps,
   }, HeaderLeadingControls))
+  // Narrow-viewport bottom tab bar: the frame mounts this seat only below the
+  // drawer breakpoint, so wide layouts never render it.
+  ctx.slots.inject('shell.nav', () => ctx.slots.register({
+    name: 'shell.nav',
+    locale: NS,
+    inject: (): MobileTabBarInjected => ({
+      toggleSidebar: () => { ctx.layout.toggleSidebar() },
+      selectPanel: (id) => { ctx.layout.selectPanel(id) },
+      hooks: { listOpen: sidebarPresentation },
+    }),
+  }, MobileTabBar))
   syncPanels()
 }

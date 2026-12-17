@@ -16,10 +16,12 @@ function fakePanels(): PanelActions {
   }
 }
 
+const closedSidebar = () => createSnapshotStore({ drawer: false, collapsed: true })
+
 describe('LayoutController', () => {
   it('forwards right column transitions to the constructor-supplied actions', () => {
     const panels = fakePanels()
-    const service = new LayoutController(panels, () => true, createSnapshotStore({ activePanelId: null }))
+    const service = new LayoutController(panels, () => true, createSnapshotStore({ activePanelId: null }), closedSidebar())
 
     service.openRightbar(true, false)
     service.openRightbar(true, true)
@@ -36,7 +38,7 @@ describe('LayoutController', () => {
 
   it('can toggle the sidebar immediately after construction', () => {
     const panels = fakePanels()
-    const service = new LayoutController(panels, () => true, createSnapshotStore({ activePanelId: null }))
+    const service = new LayoutController(panels, () => true, createSnapshotStore({ activePanelId: null }), closedSidebar())
 
     service.toggleSidebar()
 
@@ -46,7 +48,7 @@ describe('LayoutController', () => {
 
   it('forwards panel selection and returning to the Conversation without changing geometry', () => {
     const panels = fakePanels()
-    const service = new LayoutController(panels, () => true, createSnapshotStore({ activePanelId: null }))
+    const service = new LayoutController(panels, () => true, createSnapshotStore({ activePanelId: null }), closedSidebar())
     const panelId = 'panel-a' as MainPanelId
     service.selectPanel(panelId)
     service.selectPanel(panelId)
@@ -62,8 +64,8 @@ describe('LayoutController', () => {
   it('keeps separately constructed controllers bound to their own instances', () => {
     const first = fakePanels()
     const second = fakePanels()
-    const firstService = new LayoutController(first, () => true, createSnapshotStore({ activePanelId: null }))
-    const secondService = new LayoutController(second, () => true, createSnapshotStore({ activePanelId: null }))
+    const firstService = new LayoutController(first, () => true, createSnapshotStore({ activePanelId: null }), closedSidebar())
+    const secondService = new LayoutController(second, () => true, createSnapshotStore({ activePanelId: null }), closedSidebar())
     firstService.toggleSidebar()
     expect(first.toggleSidebar).toHaveBeenCalledTimes(1)
     expect(second.toggleSidebar).not.toHaveBeenCalled()
@@ -75,7 +77,7 @@ describe('LayoutController', () => {
   it('rejects an absent main entry without changing selection or cancelling pending navigation', () => {
     const panels = fakePanels()
     const present = new Set(['panel-a'])
-    const service = new LayoutController(panels, id => present.has(id), createSnapshotStore({ activePanelId: null }))
+    const service = new LayoutController(panels, id => present.has(id), createSnapshotStore({ activePanelId: null }), closedSidebar())
     service.selectPanel('panel-a' as MainPanelId)
     const navigation = service.beginNavigation()
     present.delete('panel-a')
@@ -87,7 +89,7 @@ describe('LayoutController', () => {
   })
 
   it('supersedes asynchronous navigation on another request, any valid selection, and disposal', () => {
-    const service = new LayoutController(fakePanels(), () => true, createSnapshotStore({ activePanelId: null }))
+    const service = new LayoutController(fakePanels(), () => true, createSnapshotStore({ activePanelId: null }), closedSidebar())
     const first = service.beginNavigation()
     const second = service.beginNavigation()
     expect(first.aborted).toBe(true)

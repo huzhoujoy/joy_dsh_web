@@ -124,6 +124,7 @@ function mount(overrides: Partial<WorkspaceBrowserProps> = {}) {
     settleWorkspaceAction: () => { request.set(null) },
     useContextMenuOpener: selector => selector(null),
     useShortcuts: select => select([]),
+    useSidebarPresentation: select => select({ drawer: false, collapsed: true }),
     useWorkspaceShortcuts: bindSnapshotSelector(controls.state),
     requestSearch: controls.search,
     requestAddWorkspace: controls.add,

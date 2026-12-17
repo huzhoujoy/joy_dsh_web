@@ -1,5 +1,9 @@
 .root {
   min-width: 0;
+  /* Isolate the group's layout so folding or streaming inside it never
+     re-lays out the transcript rows around it. Paint containment is omitted
+     because a member's wide markdown table extends past the message column. */
+  contain: layout style;
 }
 
 .title {

@@ -1,5 +1,5 @@
 /** Ordered Chat rows, local echoes, and running status share the flow slot's parent. */
-import { memo, type ReactElement } from 'react'
+import { memo, useMemo, type ReactElement } from 'react'
 import type { PendingSubmission } from '@deepseek-ai/dsh-api-session-controller/client'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
 import type { ChatFlowSlotProps } from '../contract/slots.ts'
@@ -33,6 +33,8 @@ export const ChatFlow = memo(function ChatFlow({
   const running = useSession(snapshot => snapshot.running)
   const disconnected = useConnectionState(state => state === 'disconnected' || state === 'connecting')
   const latestTurnAnchor = useChat(snapshot => snapshot.navigation.items().at(-1)?.anchorKey)
+  // Primitive selectors compare by value; a fresh object projection per render
+  // would defeat the snapshot equality check and re-render the flow every frame.
   const runningStartTime = useChatNode(latestTurnAnchor ?? '', (node) => {
     const location = node?.location
     return location?.kind === 'turn' || location?.kind === 'step'
@@ -44,12 +46,18 @@ export const ChatFlow = memo(function ChatFlow({
     return (location?.kind === 'turn' || location?.kind === 'step') && location.turn.status === 'open'
   })
   const holding = !running && latestTurnOpen
-  const seatProps = {
+  // Memoize the shared Seat props so memoized Seats skip re-rendering when the
+  // flow itself re-renders for an unrelated running/latest-turn change.
+  const seatProps = useMemo(() => ({
     nodeStore, useChatNode, useChatNodeBottom, useChatNodeProcess, usePresentation,
     useStore, actions, renderSlot, t, useGroupAction, deferCollapse,
     cwd, openFile, inspectCall, inspectRequest, forkAt, loadImage,
-  }
-  const rows = entries.map((entry) => {
+  }), [
+    nodeStore, useChatNode, useChatNodeBottom, useChatNodeProcess, usePresentation,
+    useStore, actions, renderSlot, t, useGroupAction, deferCollapse,
+    cwd, openFile, inspectCall, inspectRequest, forkAt, loadImage,
+  ])
+  const baseRows = useMemo<ReactElement[]>(() => entries.map((entry) => {
     switch (entry.kind) {
       case 'node':
         return <ChatNodeSeat {...seatProps} key={chatRenderKey(entry)} nodeKey={entry.key}
@@ -60,7 +68,10 @@ export const ChatFlow = memo(function ChatFlow({
       default:
         return assertNever(entry)
     }
-  })
+  }), [entries, seatProps, useChatGroup, useGroupHeaderAction])
+  // Copy the memoized row list before the in-place splice below mutates it;
+  // returning the cached array itself would corrupt it on the next render.
+  const rows = [...baseRows]
   // Transcript echoes open the running Turn and precede the status; steering
   // and Inbox echoes follow it, so the status stays on the running Turn's tail.
   // The first transcript echo opens the next Turn, whose first claim takes the
