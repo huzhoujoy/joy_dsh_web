@@ -223,3 +223,28 @@ restart`）+ 原 41 例 **41/41** + 原 27 例独立套件 **27/27**，断言零
   `DSBOT_PKG=/绝对路径/隔离包 node --test plugins/dsh-mini-board/test/host-bridge-crazy.test.mjs`。
   测试使用真实宿主状态存储和群账本，在 Session 控制器边界模拟派工入账与故障。
   发布仍走本文件的 profile 补丁流程，线上端到端验证另行执行。
+
+---
+
+## 同步说明（2026-12-17，minimax · 开发收尾）
+
+### 本参考副本已同步为活补丁
+- 参考副本此前停留在 2026-12-14 版（sha256 `12df4965…`），其后活补丁
+  `~/.dsh/profiles/web/patches/ds-bot@0.4.12.patch` 已陆续累积：t_ecebf9be 桥接 hunks、
+  12-16 批次（broadcast-inbox.js / inbox.js / rt-types.d.ts 等触及面），以及 12-17 手动建群
+  误报修复（`sendMiniBoardFirstMessage` 在 confirmSendForHttp 后增加有界轮询：25ms 间隔、
+  5s 上限、cancelled 立即抛、超时仍抛原 unconfirmed）。
+- 已用 cp 同步并校验逐字节一致：sha256 `275b56e5e52142a8b14655ce1453f378db28cf2e85b757b141e8792f93feff5d`。
+  本目录仍为参考副本，活补丁真源在 profiles；改动一律走上述 `pnpm patch` / `pnpm patch-commit`
+  流程，勿直接改 node_modules。
+
+### 补丁目录 hash 陈旧与 pnpm install 影响
+- 已安装包目录名 `…ds-bot@0.4.12_patch_hash=bb23528f…` 是上次 `pnpm patch-commit`/安装时
+  生成的 hash；12-17 补丁文件被编辑后文件 sha 变为 `275b56e5…`，目录名未随之更新——属预期，
+  不是损坏。
+- 影响：下次 `pnpm install` 时 pnpm 会按当前补丁文件内容重新计算 hash，并在新 hash 目录下
+  重装（补丁内容不变，仅目录名更新）；此后每次修改补丁文件同理。勿手动重命名 node_modules
+  目录、勿手动同步目录内容，生效一律走 pnpm patch 流程。
+- 重建校验记录（2026-12-17，隔离环境 /tmp/dsb-iso-minfix，临时可清理）：以已安装副本反向
+  apply 活补丁得 pristine 0.4.12 → 正向 apply 补丁 → 与已安装副本 cmp 逐字节一致
+  （channel.js / client.js / index.js / store.js / roster.js 全部 IDENTICAL）。
