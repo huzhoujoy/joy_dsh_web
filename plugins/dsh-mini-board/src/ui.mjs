@@ -947,7 +947,10 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
       const statusBox = document.getElementById('settingsStatus');
       const readPositiveInt = function(id) {
         const raw = String(document.getElementById(id).value).trim();
-        if (!/^\d+$/.test(raw)) return null;
+        // t_e1f64b57 UAT 阻断修复：整个 HTML 是模板字面量，旧校验正则里的反斜杠
+        // d 转义会被模板反转义丢失（浏览器收到只匹配字面 d 的正则，拒绝一切
+        // 正整数）。正整数校验必须用模板安全写法 [0-9]；模板内严禁反斜杠正则转义。
+        if (!/^[0-9]+$/.test(raw)) return null;
         const n = Number(raw);
         return Number.isSafeInteger(n) && n > 0 ? n : null;
       };

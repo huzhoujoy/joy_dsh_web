@@ -1003,3 +1003,89 @@ test('D4 建群结果不确定（网络断/503 未确认）：均提示「结果
     assert.equal(board2.button().textContent, '创建任务群并发送目标');
   } finally { board2.dispose(); }
 }));
+
+
+// ---------- E：看板设置面板客户端校验（真实 HTTP 路径 + 真实渲染输出） ----------
+// t_e1f64b57 UAT 阻断修复回归：ui.mjs 整个 HTML 是一个模板字面量（191–1536 行），
+// 内联校验正则 /^\d+$/ 的 \d 被模板反转义丢失，浏览器收到的是「只匹配字面 d」的
+// 正则——拒绝一切正整数，设置面板完全无法保存。本节不测源码字符串：经真实 HTTP
+// 路径（GET / 返回看板 HTML）取回真实内联脚本，VM 运行后断言客户端校验行为——
+// 正整数被接受并真实 PUT /api/settings 落盘；非法值被拒绝且不发请求。
+// 修复前 E1 红（'2' 被误拒、无 PUT）；修复后 E1/E2 绿。
+async function makeESettingsBoard() {
+  const dataFile = tmpDataFile();
+  const { ctx, effectDisposers } = makeCtx();
+  const api = apply(ctx, { dataFile });
+  const htmlRes = mockRes();
+  await api.handlePluginRequest(mockReq('GET', '/', undefined), htmlRes);
+  assert.equal(htmlRes.statusCode, 200);
+  assert.match(String(htmlRes.headers['Content-Type']), /text\/html/);
+  const elements = new Map();
+  const document = {
+    getElementById(id) {
+      if (!elements.has(id)) elements.set(id, {
+        value: '', textContent: '', disabled: false, style: {},
+        addEventListener() {}, classList: { add() {}, remove() {} },
+      });
+      return elements.get(id);
+    },
+    querySelectorAll() { return []; },
+  };
+  const requests = [];
+  const window = {
+    document, sessionStorage: dMemoryStorage(), location: { href: '/plugins/dsh-mini-board' },
+    alert: () => {}, setInterval() {},
+  };
+  window.window = window.self = window.top = window;
+  const realFetch = async (url, options = {}) => {
+    const body = options.body ? JSON.parse(options.body) : undefined;
+    const res = mockRes();
+    await api.handlePluginRequest(mockReq(options.method || 'GET', url, body), res);
+    return dJsonResponse(res.statusCode, JSON.parse(res.body));
+  };
+  window.fetch = async (url, options = {}) => {
+    requests.push({ method: options.method || 'GET', url, body: options.body ? JSON.parse(options.body) : undefined });
+    return realFetch(url, options);
+  };
+  const script = htmlRes.body.match(/<script>([\s\S]*?)<\/script>/)[1];
+  new vm.Script(script).runInNewContext(window);
+  await new Promise(setImmediate);
+  return {
+    window, requests, api, dataFile,
+    // 与脚本内同一 document：getElementById 按需创建，测试先建后取值。
+    el: (id) => document.getElementById(id),
+    dispose: () => { for (const d of effectDisposers) { try { d(); } catch { /* best effort */ } } },
+  };
+}
+
+test('E1 设置面板客户端校验接受正整数：2/3/7 恰好一次 PUT /api/settings 真实落盘并显示「已保存」', async () => withHostHome(async () => {
+  const board = await makeESettingsBoard();
+  try {
+    board.el('settingCrazyMaxConcurrent').value = '2';
+    board.el('settingGroupDissolveAfterDays').value = '3';
+    board.el('settingDoneTaskRetentionDays').value = '7';
+    await board.window.saveSettings();
+    const puts = board.requests.filter((r) => r.method === 'PUT' && r.url.endsWith('/api/settings'));
+    assert.equal(puts.length, 1, '正整数必须发出恰好一次 PUT /api/settings');
+    assert.deepEqual(puts[0].body, { crazyMaxConcurrent: 2, groupDissolveAfterDays: 3, doneTaskRetentionDays: 7 });
+    assert.equal(board.el('settingsStatus').textContent, '已保存');
+    const saved = JSON.parse(fs.readFileSync(path.join(path.dirname(board.dataFile), 'board-settings.json'), 'utf8'));
+    assert.equal(saved.crazyMaxConcurrent, 2, '端到端：服务端真实落盘生效');
+  } finally { board.dispose(); }
+}));
+
+test('E2 设置面板客户端校验拒绝非法值：0/abc/1.5/-1/空/3e2/ddd 均不发请求并提示「三项均须为正整数」', async () => withHostHome(async () => {
+  const board = await makeESettingsBoard();
+  try {
+    for (const bad of ['0', 'abc', '1.5', '-1', '', '3e2', 'ddd']) {
+      board.requests.length = 0;
+      board.el('settingsStatus').textContent = '';
+      board.el('settingCrazyMaxConcurrent').value = bad;
+      board.el('settingGroupDissolveAfterDays').value = '3';
+      board.el('settingDoneTaskRetentionDays').value = '7';
+      await board.window.saveSettings();
+      assert.equal(board.requests.filter((r) => r.method === 'PUT').length, 0, JSON.stringify(bad) + ' 不得发出 PUT');
+      assert.equal(board.el('settingsStatus').textContent, '保存失败：三项均须为正整数');
+    }
+  } finally { board.dispose(); }
+}));
