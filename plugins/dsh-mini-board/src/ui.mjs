@@ -839,7 +839,14 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
         headers: { 'Content-Type': 'application/json' },
       }, options || {}));
       const data = await res.json().catch(function() { return null; });
-      if (!res.ok || !data) throw new Error(data && data.error || '看板请求失败（HTTP ' + res.status + '）');
+      if (!res.ok || !data) {
+        // t_e1f64b57：错误分级元数据（纯增量、向后兼容）——status 为 HTTP 状态码
+        //（服务端桥接错误码映射 400/409/410/503），供建群失败区分「确定错误」与
+        //「结果待确认」。fetch 网络失败抛出的 TypeError 无 status，调用方按不确定处理。
+        const err = new Error(data && data.error || '看板请求失败（HTTP ' + res.status + '）');
+        err.status = res.status;
+        throw err;
+      }
       return data;
     }
 
@@ -1369,6 +1376,9 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
       const taskPath = '/api/tasks/' + encodeURIComponent(taskId);
       const button = document.getElementById('createGroupButton');
       button.disabled = true;
+      // t_e1f64b57：loading 立即可见——点击同步切换按钮文案（先于任何 await），
+      // 防双击 creatingGroup 与 disabled 保留不变。
+      button.textContent = '保存任务配置…';
       const patchTask = async function(patch) {
         const data = await api(taskPath, { method: 'PATCH', body: JSON.stringify(patch) });
         if (!data.task || data.task.id !== taskId) throw new Error('看板未确认任务已保存');
@@ -1387,6 +1397,7 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
           return;
         }
         phase = '创建任务群';
+        button.textContent = '创建任务群并发送目标…（最长约 2 分钟）';
         const data = await api(taskPath + '/create-group', { method: 'POST', body: '{}' });
         const serverGroup = data && data.task && data.task.group;
         if (!isRealGroup(serverGroup) || serverGroup.status !== 'created') {
@@ -1396,10 +1407,25 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
         await loadTasks();
         goToRoom(serverGroup);
       } catch (err) {
-        alert(phase + '失败：' + err.message);
+        // t_e1f64b57：错误分级——保存失败明确显示且绝不发建群请求；确定性建群
+        // 错误（400/409/410）保留真实信息；结果不确定（网络断/超时/503 未确认等）
+        // 提示「待确认」：服务端按同键继续处理，用户可原键重试或稍后刷新查询。
+        // 失败均在 finally 恢复可操作。
+        const message = err && err.message ? err.message : String(err);
+        if (phase === '保存任务配置') {
+          alert('保存失败：' + message + '。未发送建群请求，请修正后重试。');
+        } else {
+          const status = err && typeof err.status === 'number' ? err.status : 0;
+          if (status === 400 || status === 409 || status === 410) {
+            alert('建群失败：' + message);
+          } else {
+            alert('建群结果待确认：' + message + '。服务端按同键继续处理（后台重试持续），可原键重试或稍后刷新查询。');
+          }
+        }
       } finally {
         creatingGroup = false;
         button.disabled = false;
+        button.textContent = '创建任务群并发送目标';
       }
     };
 

@@ -286,6 +286,8 @@ function makeCtx(over = {}) {
         webServer: { register: () => () => {} },
         // t_e1f64b57：C 节巡检测试注入假 roster（解散路径需要）；缺省 null 与 A 节一致。
         dsBotRoster: over.roster || null,
+        // t_e1f64b57：D 节手动建群测试注入假 dsh.listBots（建群成员解析需要）；缺省 null 与 A/B/C 节一致。
+        dsh: over.dsh || null,
         tools: { register: () => () => {} },
       });
     },
@@ -798,4 +800,206 @@ test('C4 锁内重验现取最新配置：等锁期间调高窗口 → 本轮跳
     await api.runMaintenanceSweep();
     assert.deepEqual(calls.deleteRoomIfIdle, [], '下轮按新值：99 天窗口绝不解散');
   } finally { dispose(); }
+}));
+
+// ---------- D：手动建群 loading 与错误分级（ui.mjs createGroupFromDetail） ----------
+// VM harness 沿用 regression.test.mjs B1 的隔离惯例（黄金文件只读，harness 复制不引用）：
+// 真实 apply() + 真实 dispatcher/桥接契约，仅在 fetch 层注入客户端可见的响应形态。
+import vm from 'node:vm';
+import { renderBoardHtml } from '../src/ui.mjs';
+
+function dMemoryStorage() {
+  const values = new Map();
+  return {
+    getItem: (key) => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, String(value)),
+    removeItem: (key) => values.delete(key),
+  };
+}
+
+function dJsonResponse(status, data) {
+  return { status, ok: status >= 200 && status < 300, json: async () => data };
+}
+
+// opts 在每次 fetch 调用时读取：测试可在运行中切换拦截形态（模拟失败后恢复）。
+// patchIntercept/createIntercept 返回 undefined 时走真实服务端；抛错即模拟网络失败。
+async function makeDBoard(opts = {}) {
+  const bots = ['主管', '开发', '测试'].map((name, i) => ({ id: 'bot-' + i, name }));
+  const requests = [];
+  const rooms = new Map();
+  const bridge = {
+    async ensureMiniBoardRoom(spec) {
+      requests.push({ endpoint: 'ensure', payload: spec });
+      const existing = rooms.get(spec.taskId);
+      if (existing) return { status: 'existing', room: existing };
+      const room = { id: 'room-d-live', name: '真实任务群' };
+      rooms.set(spec.taskId, room);
+      return { status: 'created', room };
+    },
+    async sendMiniBoardFirstMessage(input) {
+      requests.push({ endpoint: 'send', payload: input });
+      if (opts.send) return opts.send(input);
+      return { status: 'confirmed', groupId: input.groupId, requestId: input.requestId };
+    },
+  };
+  const dataFile = tmpDataFile();
+  const { ctx, effectDisposers } = makeCtx({ roster: bridge, dsh: { listBots: async () => bots } });
+  const api = apply(ctx, { dataFile, humanStatusFile: path.join(path.dirname(dataFile), 'human-status.json') });
+  const task = api.store.create({
+    title: '核对估值',
+    description: '用真实接口复核最新一批数据。',
+    roles: { owner: ['主管'], rd: ['开发'], qa: ['测试'] },
+  });
+  const elements = new Map();
+  const document = {
+    getElementById(id) {
+      if (!elements.has(id)) elements.set(id, {
+        value: '', addEventListener() {}, classList: { add() {}, remove() {} },
+      });
+      return elements.get(id);
+    },
+    querySelectorAll(selector) {
+      const role = /^#menu-(\w+) /.exec(selector)?.[1];
+      return (task.roles[role] || []).map((value) => ({ value }));
+    },
+  };
+  const alerts = [];
+  const window = {
+    document, sessionStorage: dMemoryStorage(), location: { href: '/plugins/dsh-mini-board' },
+    alert: (msg) => alerts.push(msg), setInterval() {},
+  };
+  window.window = window.self = window.top = window;
+  const realFetch = async (url, options = {}) => {
+    const body = options.body ? JSON.parse(options.body) : undefined;
+    const res = mockRes();
+    await api.handlePluginRequest(mockReq(options.method || 'GET', url, body), res);
+    return dJsonResponse(res.statusCode, JSON.parse(res.body));
+  };
+  window.fetch = async (url, options = {}) => {
+    assert.equal(options.credentials, 'same-origin');
+    const method = options.method || 'GET';
+    const isPatchTask = method === 'PATCH' && url.includes('/api/tasks/');
+    const isCreateGroup = method === 'POST' && url.endsWith('/create-group');
+    if (isPatchTask && opts.patchIntercept) {
+      const custom = await opts.patchIntercept(url, options);
+      if (custom !== undefined) return custom;
+    }
+    if (isCreateGroup && opts.createIntercept) {
+      const custom = await opts.createIntercept(url, options);
+      if (custom !== undefined) return custom;
+    }
+    const response = await realFetch(url, options);
+    if (isCreateGroup && opts.delayCreateResponse) await opts.delayCreateResponse;
+    return response;
+  };
+  const script = renderBoardHtml().match(/<script>([\s\S]*?)<\/script>/)[1];
+  new vm.Script(script).runInNewContext(window);
+  await new Promise(setImmediate);
+  window.openDetail(task.id);
+  return {
+    window, alerts, requests, api, taskId: task.id,
+    button: () => elements.get('createGroupButton'),
+    getTask: () => api.store.get(task.id),
+    dispose: () => { for (const d of effectDisposers) { try { d(); } catch { /* best effort */ } } },
+  };
+}
+
+async function waitForD(predicate, label) {
+  for (let i = 0; i < 100; i += 1) {
+    if (predicate()) return;
+    await new Promise(setImmediate);
+  }
+  assert.fail('等待超时：' + label);
+}
+
+test('D1 手动建群两阶段 loading 立即可见：点击同步切「保存任务配置…」，PATCH 后切建群阶段，双击被拦，成功恢复并跳转', async () => withHostHome(async () => {
+  let releaseCreate;
+  const gate = new Promise((resolve) => { releaseCreate = resolve; });
+  const board = await makeDBoard({ delayCreateResponse: gate });
+  try {
+    const click = board.window.createGroupFromDetail();
+    // 同步断言：第一阶段文案先于任何 await 设置——loading 立即可见。
+    assert.equal(board.button().textContent, '保存任务配置…');
+    assert.equal(board.button().disabled, true);
+    // 双击：creatingGroup 防重入，不产生任何新请求。
+    await board.window.createGroupFromDetail();
+    assert.equal(board.requests.length, 0);
+    // 等 PATCH 完成进入建群阶段（服务端已收建群请求，客户端响应被 gate 压住）。
+    await waitForD(() => board.button().textContent === '创建任务群并发送目标…（最长约 2 分钟）', '第二阶段文案');
+    assert.ok(board.requests.some((r) => r.endpoint === 'ensure'), '服务端已进入建群流程');
+    // 建群阶段双击依旧被拦，不重复建群。
+    await board.window.createGroupFromDetail();
+    assert.equal(board.requests.filter((r) => r.endpoint === 'ensure').length, 1, '双击不重复建群');
+    releaseCreate();
+    await click;
+    assert.equal(board.window.location.href, '/');
+    assert.equal(board.getTask().status, 'doing');
+    assert.equal(board.getTask().group.goalSent, true);
+    assert.equal(board.button().disabled, false, '成功后按钮恢复');
+    assert.equal(board.button().textContent, '创建任务群并发送目标');
+    assert.deepEqual(board.alerts, [], '成功路径无告警');
+  } finally { board.dispose(); }
+}));
+
+test('D2 保存阶段失败：明确「保存失败」且绝不发建群请求；按钮恢复后修正重试成功', async () => withHostHome(async () => {
+  const opts = { patchIntercept: async () => dJsonResponse(500, { error: '模拟保存失败' }) };
+  const board = await makeDBoard(opts);
+  try {
+    await board.window.createGroupFromDetail();
+    assert.equal(board.alerts.length, 1);
+    assert.match(board.alerts[0], /保存失败：模拟保存失败/);
+    assert.match(board.alerts[0], /未发送建群请求，请修正后重试/);
+    assert.deepEqual(board.requests, [], '未发送任何建群请求');
+    assert.equal(board.button().disabled, false, '失败后必须恢复可操作');
+    assert.equal(board.button().textContent, '创建任务群并发送目标');
+    assert.equal(board.getTask().status, 'todo', '保存失败不改任务状态');
+    // 模拟修正后恢复：撤掉拦截重试 → 保存成功并建群成功、跳转不变。
+    opts.patchIntercept = undefined;
+    await board.window.createGroupFromDetail();
+    assert.equal(board.window.location.href, '/');
+    assert.equal(board.getTask().status, 'doing');
+    assert.equal(board.alerts.length, 1, '重试成功不新增告警');
+  } finally { board.dispose(); }
+}));
+
+test('D3 确定性建群错误（409）：保留真实信息、不显示「待确认」；按钮恢复', async () => withHostHome(async () => {
+  const board = await makeDBoard({
+    createIntercept: async () => dJsonResponse(409, { error: '该任务已有进行中的建群预留' }),
+  });
+  try {
+    await board.window.createGroupFromDetail();
+    assert.equal(board.alerts.length, 1);
+    assert.equal(board.alerts[0], '建群失败：该任务已有进行中的建群预留');
+    assert.ok(!board.alerts[0].includes('待确认'), '确定性错误不得伪装成待确认');
+    assert.ok(!board.alerts[0].includes('保存失败'), '保存已成功，不得误报保存失败');
+    assert.equal(board.button().disabled, false);
+    assert.equal(board.button().textContent, '创建任务群并发送目标');
+    assert.deepEqual(board.requests, [], '拦截的 409 未触及宿主桥接');
+  } finally { board.dispose(); }
+}));
+
+test('D4 建群结果不确定（网络断/503 未确认）：均提示「结果待确认」且可原键重试；按钮恢复', async () => withHostHome(async () => {
+  const board1 = await makeDBoard({
+    createIntercept: async () => { throw new TypeError('Failed to fetch'); },
+  });
+  try {
+    await board1.window.createGroupFromDetail();
+    assert.equal(board1.alerts.length, 1);
+    assert.match(board1.alerts[0], /^建群结果待确认：Failed to fetch/);
+    assert.match(board1.alerts[0], /服务端按同键继续处理/);
+    assert.match(board1.alerts[0], /可原键重试或稍后刷新查询/);
+    assert.equal(board1.button().disabled, false);
+    assert.equal(board1.button().textContent, '创建任务群并发送目标');
+  } finally { board1.dispose(); }
+
+  const board2 = await makeDBoard({
+    createIntercept: async () => dJsonResponse(503, { error: '首发结果未确认' }),
+  });
+  try {
+    await board2.window.createGroupFromDetail();
+    assert.equal(board2.alerts.length, 1);
+    assert.match(board2.alerts[0], /^建群结果待确认：首发结果未确认/);
+    assert.equal(board2.button().disabled, false);
+    assert.equal(board2.button().textContent, '创建任务群并发送目标');
+  } finally { board2.dispose(); }
 }));
