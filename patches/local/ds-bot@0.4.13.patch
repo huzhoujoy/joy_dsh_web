@@ -1,0 +1,1840 @@
+diff --git a/client.js b/client.js
+index 37b8bec..6b579a8 100644
+--- a/client.js
++++ b/client.js
+@@ -39646,6 +39646,10 @@ function teamActions({ call: call2, after, partFor, roster, ui, live: live2, car
+       const sessionId = typeof target === "string" ? target : target?.sessionId;
+       return after(call2("resume", { botId, ...sessionId === void 0 ? {} : { sessionId }, ...target?.roomId === void 0 ? {} : { roomId: target.roomId } }));
+     },
++    broadcastHistory: (archived, before) => call2("broadcast-history", { archived, before }),
++    broadcastDetails: (id) => call2("broadcast-details", { id }),
++    broadcastRead: (id) => after(call2("broadcast-read", { id })),
++    broadcastArchive: (id) => after(call2("broadcast-archive", { id })),
+     // Dismiss one blocked-Bot failure notice (`botId`, optional `at`) or a batch (`[{ botId, at }]`).
+     dismissBlocked: (botIdOrItems, at3) => after(call2("dismiss-blocked", Array.isArray(botIdOrItems) ? { items: botIdOrItems } : { botId: botIdOrItems, ...typeof at3 === "number" && Number.isFinite(at3) ? { at: at3 } : {} })),
+     // Escape hatch when continuous context overflow prevents auto-switching, or manual `/new-part`.
+@@ -43258,7 +43262,7 @@ body[data-bt-motion=lively] :is(.bt-row,.bt-tile)>.bt-mark:hover .bt-badge-alert
+ 
+ .bt-side{display:flex;flex-direction:column;min-height:0;flex:1 1 auto;gap:2px;padding:0 12px 8px 0;color:var(--bt-ink);font-family:var(--bt-font);user-select:none;-webkit-user-select:none}
+ .bt-side :is(input,textarea){user-select:text;-webkit-user-select:text}
+-.bt-side-top{display:flex;flex-wrap:nowrap;justify-content:flex-start;align-items:center;gap:2px;height:52px;box-sizing:border-box;flex:none;margin-right:-12px;padding:0 2px 0 4px}
++.bt-side-top{display:flex;flex-wrap:nowrap;justify-content:flex-end;align-items:center;gap:2px;height:52px;box-sizing:border-box;flex:none;margin-right:-12px;padding:0 2px 0 4px}
+ .bt-brand{display:inline-flex;align-items:center;gap:6px;margin-right:auto;padding:4px 8px 4px 4px;border:0;border-radius:8px;background:none;cursor:pointer;font-family:inherit;font-size:15px;line-height:20px;font-weight:600;letter-spacing:-.01em;color:var(--bt-ink);white-space:nowrap}
+ .bt-brand-whale{display:inline-flex;color:var(--bt-accent)}
+ .bt-round{flex:none;width:36px;height:36px;border-radius:50%;border:1px solid var(--bt-line);background:var(--bt-main);color:var(--bt-ink);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;padding:0;transition:background-color .12s ease,transform .12s ease}
+@@ -49469,7 +49473,7 @@ body[data-bt-goal="2"] [class*="_scroll"]:has(> [class*="_column"]){padding-top:
+ [data-composer-card] button[class*="_primary"]:hover:not(:disabled){background-color:color-mix(in srgb,var(--bt-accent) 90%,transparent)!important}
+ [data-composer-card] button[class*="_primary"]:active:not(:disabled){scale:.9}
+ [data-composer-card] button[class*="_primary"] svg{width:14px;height:14px}
+-[data-composer-card] button[class*="_primary"]:disabled{display:none!important}
++[data-composer-card] button[class*="_primary"]:disabled{opacity:.4;cursor:default}
+ [data-composer-dock]{display:none!important}
+ @media (hover:none){
+   [data-chat-flow-kind=user] [class*="_actions"] button{width:44px;height:44px}
+@@ -77773,13 +77777,16 @@ function PresentedFiles({ files, openFile, actions }) {
+     onOpen: open
+   });
+ }
+-function CopyButton({ text }) {
++function CopyButton({ text, actions }) {
+   const [copied, setCopied] = (0, import_react62.useState)(false);
+-  const copy2 = () => {
+-    void navigator.clipboard?.writeText(text)?.then(() => {
++  const copy2 = async () => {
++    try {
++      if (!await (0, import_dsh_client_ui_primitives.writeClipboard)(text)) throw new Error(t("Could not copy the message"));
+       setCopied(true);
+       setTimeout(() => setCopied(false), 1e3);
+-    });
++    } catch (error) {
++      actions?.reportError?.(error, "copy");
++    }
+   };
+   const label = copied ? t("Copied") : t("Copy");
+   return (0, import_react62.createElement)(
+@@ -77927,7 +77934,7 @@ function UserMessageCell({ node, sessionId, useRoster, actions, renderMessageIma
+       prepared === void 0 ? (0, import_react62.createElement)(ProjectedContent, { ...fold, fullSecrets, revealedSecrets, onToggleSecret: toggleSecret, roster, sessionId, actions, renderMessageImages, openFile, openSkill, mentionRefs: shownMentionRefs }) : (0, import_react62.createElement)(HostContent, { ...fold, prepared, loadImage: loadImage2, renderFactorySlot, mentionRefs: shownMentionRefs }),
+       sentAt || via ? (0, import_react62.createElement)("div", { className: "bt-utime", title: clockLabel(data.time) }, ...via ? [(0, import_react62.createElement)(ViaTag, { key: "via", via })] : [], sentAt) : null
+     ),
+-    text === "" ? null : (0, import_react62.createElement)("div", { className: "bt-utools", "data-open": toolsOpen || void 0 }, (0, import_react62.createElement)(CopyButton, { text: copyText }))
++    text === "" ? null : (0, import_react62.createElement)("div", { className: "bt-utools", "data-open": toolsOpen || void 0 }, (0, import_react62.createElement)(CopyButton, { text: copyText, actions }))
+   );
+ }
+ var USER_MESSAGE_CSS = `
+@@ -82373,7 +82380,6 @@ function TeamSidebar(props) {
+   const top = wideContent ? (0, import_react67.createElement)(
+     "div",
+     { className: "bt-side-top" },
+-    (0, import_react67.createElement)("span", { className: "bt-brand" }, (0, import_react67.createElement)(BrandName)),
+     (0, import_react67.createElement)(UpdateButton, { useUpdate: props.useUpdate, actions }),
+     (0, import_react67.createElement)("button", { type: "button", className: "bt-round", "aria-label": t("Search"), title: t("Search"), onClick: () => actions.openPalette() }, (0, import_react67.createElement)(SearchIcon)),
+     (0, import_react67.createElement)(InboxEntry, { roster, open: inboxOpen, actions: rowActions }),
+@@ -113842,8 +113848,131 @@ function Empty({ text, soft = false }) {
+     (0, import_react127.createElement)("span", { className: "bt-ib-empty-text" }, text)
+   );
+ }
++function BroadcastBody({ text }) {
++  const ref = (0, import_react127.useRef)(null);
++  (0, import_react127.useLayoutEffect)(() => {
++    for (const link of ref.current?.querySelectorAll("a[href]") ?? []) {
++      if (link.protocol !== "https:" && link.protocol !== "http:") link.removeAttribute("href");
++    }
++  });
++  return (0, import_react127.createElement)("div", { ref }, (0, import_react127.createElement)(import_dsh_client_ui_primitives.MarkdownText, {
++    text: text.replaceAll("![", "&#33;["),
++    labels: mdLabels(),
++    omitHtml: true
++  }));
++}
++function BroadcastHistory({ actions, activeId, select, unreadVersion }) {
++  const [archived, setArchived] = (0, import_react127.useState)(false);
++  const [page, setPage] = (0, import_react127.useState)(null);
++  const [detail, setDetail] = (0, import_react127.useState)(null);
++  const [error, setError] = (0, import_react127.useState)("");
++  const [busy, setBusy] = (0, import_react127.useState)(false);
++  const [pageVersion, reload] = (0, import_react127.useState)(0);
++  (0, import_react127.useEffect)(() => {
++    if (activeId !== null) return;
++    let live2 = true;
++    actions.broadcastHistory(archived).then((value) => {
++      if (live2) {
++        setError("");
++        setPage(value);
++      }
++    }).catch((failure) => {
++      if (live2) setError(failure.message);
++    });
++    return () => {
++      live2 = false;
++    };
++  }, [activeId, archived, unreadVersion, pageVersion]);
++  (0, import_react127.useEffect)(() => {
++    if (activeId === null) return;
++    let live2 = true;
++    actions.broadcastDetails(activeId).then((row) => {
++      if (!live2) return;
++      setError("");
++      setDetail(row);
++      if (row.read_at === null) return actions.broadcastRead(activeId);
++    }).catch((failure) => {
++      if (live2) setError(failure.message);
++    });
++    return () => {
++      live2 = false;
++    };
++  }, [activeId]);
++  function switchHistory(next) {
++    if (archived === next) return;
++    setError("");
++    setPage(null);
++    setArchived(next);
++  }
++  function selectBroadcast(id) {
++    setError("");
++    setDetail(null);
++    select(id);
++  }
++  async function nextPage() {
++    setBusy(true);
++    try {
++      const next = await actions.broadcastHistory(archived, page.next);
++      setPage((current2) => current2 === page ? { rows: [...page.rows, ...next.rows], next: next.next } : current2);
++    } catch (failure) {
++      setError(failure.message);
++    } finally {
++      setBusy(false);
++    }
++  }
++  async function archive() {
++    setBusy(true);
++    try {
++      await actions.broadcastArchive(activeId);
++      selectBroadcast(null);
++    } catch (failure) {
++      setError(failure.message);
++    } finally {
++      setBusy(false);
++    }
++  }
++  return (0, import_react127.createElement)(
++    "div",
++    { className: "bt-ib-broadcast" },
++    error ? (0, import_react127.createElement)("p", { role: "alert" }, error) : null,
++    activeId !== null ? (0, import_react127.createElement)(
++      "div",
++      null,
++      (0, import_react127.createElement)("button", { type: "button", onClick: () => selectBroadcast(null), disabled: busy }, t("Back")),
++      detail?.id === activeId ? (0, import_react127.createElement)(
++        "article",
++        null,
++        (0, import_react127.createElement)("h2", null, detail.title),
++        (0, import_react127.createElement)("p", null, detail.source, " · ", new Date(detail.occurred_at).toLocaleString()),
++        (0, import_react127.createElement)(BroadcastBody, { text: detail.markdown }),
++        detail.archived_at === null ? (0, import_react127.createElement)("button", { type: "button", disabled: busy, onClick: archive }, t("Archive")) : null
++      ) : error ? null : (0, import_react127.createElement)("p", { role: "status" }, t("Loading…"))
++    ) : (0, import_react127.createElement)(
++      "div",
++      null,
++      (0, import_react127.createElement)(
++        Segmented,
++        { label: "播报", value: archived ? "archive" : "history" },
++        (0, import_react127.createElement)("button", { type: "button", "aria-pressed": !archived, onClick: () => switchHistory(false) }, "历史"),
++        (0, import_react127.createElement)("button", { type: "button", "aria-pressed": archived, onClick: () => switchHistory(true) }, "已归档")
++      ),
++      error ? (0, import_react127.createElement)("button", { type: "button", onClick: () => reload((value) => value + 1) }, t("Retry")) : null,
++      page === null && !error ? (0, import_react127.createElement)("p", { role: "status" }, t("Loading…")) : null,
++      page?.rows.length === 0 ? (0, import_react127.createElement)(Empty, { text: "暂无播报" }) : null,
++      (0, import_react127.createElement)("div", { className: "bt-ib-list" }, page?.rows.map((row) => (0, import_react127.createElement)("button", {
++        key: row.id,
++        type: "button",
++        className: "bt-ib-row bt-ib-reply-row",
++        onClick: () => selectBroadcast(row.id)
++      }, row.read_at === null ? (0, import_react127.createElement)("span", { className: "bt-ib-unread-dot" }) : null, row.title))),
++      page?.next != null ? (0, import_react127.createElement)("button", { type: "button", disabled: busy, onClick: nextPage }, t("Load more")) : null
++    )
++  );
++}
+ function InboxPane({ paneLeft, modal, roster, actions, useSessions, useWork, useComputer, useSessionStatus, useBotCompletions, useBrowserHolds, useBrowserTabs, useBrowserPages }) {
+   const [tab, setTab] = (0, import_react127.useState)("wait");
++  const [broadcastId, setBroadcastId] = (0, import_react127.useState)(null);
++  const broadcastVersion = inboxItems(roster).filter((item) => item.kind === "broadcast").map((item) => item.id).join("|");
+   const [who, setWho] = (0, import_react127.useState)("all");
+   const [dismissingAll, setDismissingAll] = (0, import_react127.useState)(false);
+   const dismissingAllRef = (0, import_react127.useRef)(false);
+@@ -114113,7 +114242,15 @@ function InboxPane({ paneLeft, modal, roster, actions, useSessions, useWork, use
+                   { type: "button", "aria-pressed": tab === "replies", onClick: () => setTab("replies") },
+                   t("New replies"),
+                   replies.length > 0 ? (0, import_react127.createElement)("span", { className: "bt-ib-tab-n" }, String(replies.length)) : null
+-                )
++                ),
++                roster.inbox?.broadcasts ? (0, import_react127.createElement)("button", {
++                  type: "button",
++                  "aria-pressed": tab === "broadcast",
++                  onClick: () => {
++                    setBroadcastId(null);
++                    setTab("broadcast");
++                  }
++                }, "播报") : null
+               )
+             ),
+             (0, import_react127.createElement)("button", { type: "button", className: "bt-icon-btn bt-ib-close", "aria-label": t("Close"), title: t("Close"), onClick: () => actions.closeInbox?.() }, (0, import_react127.createElement)(CloseIcon))
+@@ -114197,6 +114334,17 @@ function InboxPane({ paneLeft, modal, roster, actions, useSessions, useWork, use
+                   )
+                 ),
+                 (0, import_react127.createElement)("div", { className: "bt-ib-list" }, rows2.map((item) => {
++                  if (item.kind === "broadcast") return (0, import_react127.createElement)("button", {
++                    key: item.id,
++                    type: "button",
++                    className: "bt-ib-row bt-ib-reply-row",
++                    "data-item-id": item.id,
++                    disabled: readOnly,
++                    onClick: () => {
++                      setBroadcastId(item.ref);
++                      setTab("broadcast");
++                    }
++                  }, (0, import_react127.createElement)("span", { className: "bt-ib-unread-dot", "aria-hidden": true }), item.text);
+                   const bot = item.botId === void 0 ? void 0 : roster.byId?.[item.botId];
+                   const room2 = item.roomId === void 0 ? void 0 : roster.roomsById?.[item.roomId];
+                   return (0, import_react127.createElement)(TriageCard, {
+@@ -114221,7 +114369,7 @@ function InboxPane({ paneLeft, modal, roster, actions, useSessions, useWork, use
+                 }))
+               )
+             );
+-          })) : replies.length === 0 ? (0, import_react127.createElement)(Empty, { text: t("No new replies") }) : (0, import_react127.createElement)("div", { className: "bt-ib-replies" }, replies.map((entry) => (0, import_react127.createElement)(
++          })) : tab === "broadcast" ? readOnly || !roster.inbox?.broadcasts ? (0, import_react127.createElement)(Empty, { text: "播报暂不可用" }) : (0, import_react127.createElement)(BroadcastHistory, { actions, activeId: broadcastId, select: setBroadcastId, unreadVersion: broadcastVersion }) : replies.length === 0 ? (0, import_react127.createElement)(Empty, { text: t("No new replies") }) : (0, import_react127.createElement)("div", { className: "bt-ib-replies" }, replies.map((entry) => (0, import_react127.createElement)(
+             "button",
+             {
+               key: entry.id,
+@@ -114263,6 +114411,9 @@ function InboxPane({ paneLeft, modal, roster, actions, useSessions, useWork, use
+   );
+ }
+ var INBOX_CSS = `
++.bt-ib-broadcast{min-width:0;overflow-wrap:anywhere;padding:12px 0}
++.bt-ib-broadcast article{margin-top:12px}
++.bt-ib-broadcast article p{margin:8px 0}
+ .bt-ib-trigger{position:relative}
+ .bt-ib-trigger[data-has]{color:var(--bt-ink)}
+ .bt-side-top .bt-ib-trigger[aria-current=page],.bt-leftcol-foot-rail .bt-ib-trigger[aria-current=page]{background:var(--bt-active);color:var(--bt-ink)}
+diff --git a/index.js b/index.js
+index 3549ba3..a9e8722 100644
+--- a/index.js
++++ b/index.js
+@@ -50,6 +50,7 @@ import * as browser from './src/host/browser.js'
+ import * as browserPlugins from './src/host/browser-plugins.js'
+ import * as computer from './src/host/computer/index.js'
+ import * as inbox from './src/host/inbox.js'
++import * as broadcastInbox from './src/host/broadcast-inbox.js'
+ import * as secrets from './src/host/secrets.js'
+ import * as connectors from './src/host/connectors/index.js'
+ import * as capabilities from './src/host/capabilities.js'
+@@ -101,7 +102,7 @@ export { name, inject } from './src/host/entry.js'
+ // module sees `rt.coordDb` and the unified D1–D4 adapter; usage meters model requests
+ // after every listener that rewrites them; privacy checks a call before tools do;
+ // extraFolders answers an approval ahead of approvals, which would show it to the user.
+-const MODULES = [diagnostics, branding, store, sessionRecovery, sessionLifecycle, contextRuntime, coordinationDb, ledger, mentions, dshAdapter, models, providers, permissions, turns, steer, handoffs, requests, sessionPool, delivery, roster, folders, privacy, agents, prompt, timeContext, tools, issueReport, deepseekServices, sideApp, chatIndex, groups, goals, agentCommands, tasks, approvals, extraFolders, resume, memory, parts, botTasks, changes, images, avatarLibrary, appearance, secrets, connectors, capabilities, plugins, learning, schedules, browser, browserPlugins, computer, inbox, chatgpt, xaiPlan, providerGate, usage, update, releaseNotes, dshUpdate, telemetry, thinking, mobile, sessionControls, feed, fonts, deepViewAssets, sessionFollow, jobs, workspacePanel, engineSettings, messageFeedback, cloudAuth, phone, im, externalApi, channel, remote, officeSkills, goalSkills, maintenanceSkills, manualSkills, localAgents]
++const MODULES = [diagnostics, branding, store, sessionRecovery, sessionLifecycle, contextRuntime, coordinationDb, ledger, mentions, dshAdapter, models, providers, permissions, turns, steer, handoffs, requests, sessionPool, delivery, roster, folders, privacy, agents, prompt, timeContext, tools, issueReport, deepseekServices, sideApp, chatIndex, groups, goals, agentCommands, tasks, approvals, extraFolders, resume, memory, parts, botTasks, changes, images, avatarLibrary, appearance, secrets, connectors, capabilities, plugins, learning, schedules, browser, browserPlugins, computer, inbox, broadcastInbox, chatgpt, xaiPlan, providerGate, usage, update, releaseNotes, dshUpdate, telemetry, thinking, mobile, sessionControls, feed, fonts, deepViewAssets, sessionFollow, jobs, workspacePanel, engineSettings, messageFeedback, cloudAuth, phone, im, externalApi, channel, remote, officeSkills, goalSkills, maintenanceSkills, manualSkills, localAgents]
+ 
+ export function apply(ctx, config = {}) {
+   ctx.effect(() => installSocketTosGuard(), 'ds-bot: socket type of service')
+diff --git a/src/host/broadcast-inbox.js b/src/host/broadcast-inbox.js
+new file mode 100644
+index 0000000..1f3afc7
+--- /dev/null
++++ b/src/host/broadcast-inbox.js
+@@ -0,0 +1,235 @@
++import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
++import { closeSync, lstatSync, mkdirSync, openSync, realpathSync } from 'node:fs'
++import { createServer } from 'node:http'
++import { homedir } from 'node:os'
++import { join, resolve, sep } from 'node:path'
++import { DatabaseSync } from 'node:sqlite'
++import { TextDecoder } from 'node:util'
++
++const ENDPOINT = '/v1/inbox/broadcasts'
++const MAX_BODY = 64 * 1024
++const DAY = 86_400_000
++const SOURCES = ['homworkV2', 'homworkV2Us']
++const LIMITS = { event_id: 128, title: 120, markdown: 16_000, occurred_at: 64 }
++const hasControl = value => Array.from(value).some(char => char.charCodeAt(0) < 32 || char === '\x7f')
++const digest = value => createHash('sha256').update(value).digest()
++const reject = (status, code) => Object.assign(new Error(code), { status, code })
++
++function validDate(value) {
++  const parts = /^(\d{4}-\d{2}-\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(value)
++  if (!parts || !Number.isFinite(Date.parse(value))) return false
++  const day = new Date(parts[1] + 'T00:00:00Z')
++  return Number.isFinite(day.getTime()) && day.toISOString().slice(0, 10) === parts[1]
++}
++
++function validate(body) {
++  if (body === null || typeof body !== 'object' || Array.isArray(body)
++    || Object.keys(body).length !== Object.keys(LIMITS).length
++    || !Object.keys(LIMITS).every(key => typeof body[key] === 'string'
++      && body[key].trim() !== '' && body[key].isWellFormed())
++    || hasControl(body.event_id)
++    || !validDate(body.occurred_at)) throw reject(400, 'invalid_payload')
++  if (Object.entries(LIMITS).some(([key, limit]) => Array.from(body[key]).length > limit)) {
++    throw reject(413, 'field_too_large')
++  }
++  return body
++}
++
++function privatePath(path, type, mode) {
++  const stat = lstatSync(path)
++  if (!(type === 'dir' ? stat.isDirectory() : stat.isFile())
++    || (stat.mode & 0o777) !== mode || stat.uid !== process.getuid?.()) throw new Error('unsafe_broadcast_storage')
++}
++
++export function openBroadcastStore(directory) {
++  mkdirSync(directory, { recursive: true, mode: 0o700 })
++  privatePath(directory, 'dir', 0o700)
++  const path = join(directory, 'broadcasts.sqlite')
++  try { closeSync(openSync(path, 'wx', 0o600)) } catch (error) {
++    if (error.code !== 'EEXIST') throw error
++  }
++  privatePath(path, 'file', 0o600)
++  const db = new DatabaseSync(path)
++  try {
++    db.exec(`
++      PRAGMA secure_delete = ON;
++      CREATE TABLE IF NOT EXISTS broadcasts (
++        seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
++        source TEXT NOT NULL, event_id TEXT NOT NULL, fingerprint TEXT NOT NULL,
++        title TEXT, markdown TEXT, occurred_at TEXT, received_at INTEGER NOT NULL,
++        read_at INTEGER, archived_at INTEGER, purged_at INTEGER,
++        UNIQUE(source, event_id)
++      );
++      CREATE INDEX IF NOT EXISTS broadcasts_unread ON broadcasts(received_at)
++        WHERE read_at IS NULL;
++    `)
++  } catch (error) {
++    db.close()
++    throw error
++  }
++  const find = db.prepare('SELECT id, fingerprint, received_at FROM broadcasts WHERE source = ? AND event_id = ?')
++  const insert = db.prepare(`
++    INSERT INTO broadcasts(id, source, event_id, fingerprint, title, markdown, occurred_at, received_at)
++    VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(source, event_id) DO NOTHING
++  `)
++  const unread = db.prepare('SELECT id, title, received_at FROM broadcasts WHERE read_at IS NULL ORDER BY received_at')
++  const summary = 'seq, id, source, title, occurred_at, received_at, read_at, archived_at'
++  const history = db.prepare(`
++    SELECT ${summary} FROM broadcasts
++    WHERE markdown IS NOT NULL AND (archived_at IS NOT NULL) = ? AND seq < ?
++    ORDER BY seq DESC LIMIT 51
++  `)
++  const details = db.prepare(`SELECT ${summary}, markdown FROM broadcasts WHERE id = ? AND markdown IS NOT NULL`)
++  const markRead = db.prepare('UPDATE broadcasts SET read_at = ? WHERE id = ? AND read_at IS NULL')
++  const archive = db.prepare(`
++    UPDATE broadcasts SET read_at = coalesce(read_at, ?), archived_at = coalesce(archived_at, ?)
++    WHERE id = ? AND markdown IS NOT NULL
++  `)
++  const purge = db.prepare(`
++    UPDATE broadcasts SET title = NULL, markdown = NULL, occurred_at = NULL, purged_at = ?
++    WHERE archived_at <= ? AND purged_at IS NULL
++  `)
++  const forget = db.prepare('DELETE FROM broadcasts WHERE purged_at <= ?')
++  return {
++    receive(source, body, now = Date.now()) {
++      validate(body)
++      const fingerprint = digest(JSON.stringify([body.title, body.markdown, body.occurred_at])).toString('hex')
++      const added = insert.run(randomUUID(), source, body.event_id, fingerprint, body.title, body.markdown, body.occurred_at, now).changes > 0
++      const row = find.get(source, body.event_id)
++      if (fingerprint !== row.fingerprint) throw reject(409, 'event_conflict')
++      return { id: row.id, status: added ? 'accepted' : 'duplicate', received_at: new Date(row.received_at).toISOString() }
++    },
++    unread: () => unread.all(),
++    history(archived, before) {
++      const rows = history.all(Number(archived), before ?? Number.MAX_SAFE_INTEGER)
++      return { rows: rows.slice(0, 50), next: rows.length > 50 ? rows[49].seq : null }
++    },
++    details(id) { return details.get(id) ?? null },
++    read(id, now) { return markRead.run(now, id).changes > 0 },
++    archive(id, now) { return archive.run(now, now, id).changes > 0 },
++    cleanup(now, archiveDays = 90, dedupDays = 90) {
++      purge.run(now, now - archiveDays * DAY)
++      forget.run(now - dedupDays * DAY)
++    },
++    close: () => db.close(),
++  }
++}
++
++async function readBody(request) {
++  if (Number(request.headers['content-length']) > MAX_BODY) throw reject(413, 'body_too_large')
++  const chunks = []
++  let size = 0
++  // Leave the socket open long enough to deliver the 413 on chunked bodies.
++  for await (const chunk of request.iterator({ destroyOnReturn: false })) {
++    size += chunk.length
++    if (size > MAX_BODY) throw reject(413, 'body_too_large')
++    chunks.push(chunk)
++  }
++  try { return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks))) } catch {
++    throw reject(400, 'invalid_json')
++  }
++}
++
++export function broadcastServer({ credentials, getStore, changed, warn, rate = 120 }) {
++  const windows = new Map()
++  return createServer({ requestTimeout: 5000, headersTimeout: 5000, connectionsCheckingInterval: 1000 }, async (request, response) => {
++    const send = (status, body) => {
++      response.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', Connection: 'close' })
++      response.end(JSON.stringify(body))
++    }
++    try {
++      if (request.url !== ENDPOINT || request.method !== 'POST') throw reject(404, 'not_found')
++      if (request.headers.host !== `127.0.0.1:${request.socket.localPort}`
++        || request.headers.origin !== undefined || request.headers['sec-fetch-site'] !== undefined) throw reject(403, 'browser_or_host_forbidden')
++      const token = /^Bearer ([^\s,]{1,512})$/.exec(request.headers.authorization ?? '')?.[1]
++      const hash = token === undefined ? null : digest(token)
++      const credential = hash === null ? undefined : credentials.find(entry => timingSafeEqual(hash, entry.hash))
++      if (credential === undefined) throw reject(401, 'unauthorized')
++      const now = Date.now()
++      const window = windows.get(credential.source)
++      if (window === undefined || now >= window.until) windows.set(credential.source, { until: now + 60_000, count: 1 })
++      else if (++window.count > rate) {
++        response.setHeader('Retry-After', Math.max(1, Math.ceil((window.until - now) / 1000)))
++        throw reject(429, 'rate_limited')
++      }
++      if (!/^application\/json(?:\s*;|$)/i.test(request.headers['content-type'] ?? '')) throw reject(400, 'invalid_content_type')
++      const body = await readBody(request)
++      const store = await getStore()
++      if (store === null) throw reject(503, 'not_ready')
++      const result = store.receive(credential.source, body)
++      if (result.status === 'accepted') changed()
++      send(result.status === 'accepted' ? 201 : 200, result)
++    } catch (error) {
++      if (error.status === undefined) warn('ds-bot: broadcast request storage failure')
++      if (!response.destroyed) send(error.status ?? 503, { error: { code: error.status === undefined ? 'not_ready' : error.code } })
++    }
++  })
++}
++
++export function install(rt) {
++  if (process.env.DSH_BROADCAST_ENABLED !== '1') return
++  const botId = process.env.DSH_BROADCAST_REPORT_BOT_ID
++  const port = Number(process.env.DSH_BROADCAST_PORT ?? '18328')
++  const hashes = [process.env.DSH_BROADCAST_A_SHA256, process.env.DSH_BROADCAST_US_SHA256]
++  if (!botId || !Number.isInteger(port) || port < 1024 || port > 65535
++    || !hashes.every(hash => typeof hash === 'string' && /^[0-9a-f]{64}$/i.test(hash))
++    || hashes[0].toLowerCase() === hashes[1].toLowerCase()) {
++    rt.warn?.('ds-bot: broadcast inbox disabled by invalid configuration')
++    return
++  }
++  const home = homedir()
++  const directory = resolve(process.env.DSH_BROADCAST_DIR ?? join(home, 'Library', 'Application Support', 'DSH Broadcast Inbox'))
++  const warn = message => rt.warn?.(message)
++  const changed = () => rt.inboxChanged()
++  const isAvailable = () => rt.readOnly() === undefined && rt.botOf(botId) !== undefined
++  rt.ctx.effect(() => {
++    let store
++    try {
++      const backupRoot = resolve(home, '.dsh')
++      const profileRoots = [backupRoot, resolve(process.env.DSH_HOME ?? backupRoot)].map(path => {
++        try { return realpathSync(path) } catch (error) {
++          if (error.code !== 'ENOENT') throw error
++          return path
++        }
++      })
++      // Resolve the nearest existing parent before creating a custom directory.
++      let parent = directory
++      let canonical
++      while (canonical === undefined) {
++        try { canonical = join(realpathSync(parent), directory.slice(parent.length)) } catch (error) {
++          if (error.code !== 'ENOENT') throw error
++          parent = resolve(parent, '..')
++        }
++      }
++      if (profileRoots.some(root => root === canonical || canonical.startsWith(root + sep))) throw new Error('broadcast_storage_in_profile')
++      store = openBroadcastStore(canonical)
++    } catch {
++      warn('ds-bot: broadcast inbox storage unavailable')
++      return
++    }
++    rt.broadcastInbox = () => isAvailable() ? store : null
++    const removeSource = rt.addInboxSource(() => isAvailable()
++      ? store.unread().map(row => ({ kind: 'broadcast', group: 'suggest', ref: row.id, at: row.received_at, botId, text: row.title }))
++      : [])
++    const server = broadcastServer({
++      credentials: hashes.map((hash, index) => ({ source: SOURCES[index], hash: Buffer.from(hash, 'hex') })),
++      getStore: async () => { await rt.load(); return rt.broadcastInbox?.() ?? null },
++      changed, warn,
++    })
++    server.on('error', () => warn('ds-bot: broadcast loopback listener unavailable'))
++    server.listen(port, '127.0.0.1')
++    const cleanup = () => {
++      try { if (isAvailable()) store.cleanup(Date.now()) } catch { warn('ds-bot: broadcast retention failed') }
++    }
++    const timer = process.env.DSH_BROADCAST_CLEANUP === '1' ? setInterval(cleanup, 60 * 60 * 1000) : undefined
++    timer?.unref()
++    return () => {
++      clearInterval(timer)
++      delete rt.broadcastInbox
++      removeSource()
++      server.close()
++      server.closeAllConnections()
++      store.close()
++    }
++  }, 'ds-bot: broadcast inbox')
++}
+diff --git a/src/host/channel.js b/src/host/channel.js
+index c6959fe..7dd8006 100644
+--- a/src/host/channel.js
++++ b/src/host/channel.js
+@@ -3149,7 +3149,85 @@ export function install(rt) {
+     return issueReportResult === undefined ? true : { issueReportResult }
+   }
+ 
+-  Object.assign(rt, { sendUser, answerQuestion, answerView, resolveUserQuestionWait })
++  // Native user rows and pending handovers are two durable forms of the same send.
++  function miniBoardLedgerProof(groupId, requestId) {
++    const book = 'group-' + groupId
++    const { records, bySeq } = rt.ledger.open(book)
++    const proof = rt.findRoomLedgerRpc(groupId, requestId)
++    const userRows = records.filter(row => row?.rpcId === requestId
++      && row.event === undefined && row.kind === undefined && row.botId === undefined
++      && (row.session !== true || row.who === 'User'))
++    const messageIds = new Set(userRows.map(row => row.messageId).filter(Boolean))
++    const rowSeqs = new Set(userRows.map(row => row.seq).filter(Number.isInteger))
++    const persisted = row => rt.ledger.isPersisted(book, row) === true
++    const matchesIdentity = row => row?.rpcId === requestId || messageIds.has(row?.messageId)
++    const cancelled = proof?.cancelled === true || records.some(row =>
++      row?.event === 'dispatched' && row.all === true && row.cancelled === true
++      && persisted(row) && (matchesIdentity(row) || rowSeqs.has(row.targetSeq)
++        || matchesIdentity(bySeq.get(row.targetSeq))
++        // A Session event sequence is scoped to its part, unlike a ledger targetSeq.
++        || (Number.isInteger(row.eventSeq) && typeof row.eventSession === 'string'
++          && userRows.some(user => user.eventSeq === row.eventSeq && user.eventSession === row.eventSession))))
++    if (cancelled) return { cancelled: true, persisted: false }
++    const superseded = new Set(records.filter(row => row?.event === 'supersede'
++      && Number.isInteger(row.targetSeq) && persisted(row)).map(row => row.targetSeq))
++    return { cancelled: false, persisted: proof?.persisted === true || userRows.some(row =>
++      row.session === true && !superseded.has(row.seq) && persisted(row)) }
++  }
++
++  async function sendMiniBoardFirstMessage(input) {
++    if (typeof rt.withMiniBoardFirstMessage !== 'function' || typeof rt.findRoomLedgerRpc !== 'function'
++      || typeof rt.ledger?.open !== 'function' || typeof rt.ledger.isPersisted !== 'function') {
++      throw Object.assign(new Error('Mini Board message confirmation is unavailable'), { code: 'mini-board/unavailable' })
++    }
++    return rt.withMiniBoardFirstMessage(input, async ({ groupId, requestId, text, beforePrompt, check }) => {
++      const error = rt.miniBoardError
++      const proof = () => {
++        check()
++        const result = miniBoardLedgerProof(groupId, requestId)
++        if (result.cancelled) throw error('cancelled', 'The Mini Board first message was cancelled')
++        return result.persisted
++      }
++      const result = replayed => ({ status: 'confirmed', groupId, requestId, replayed })
++      try {
++        if (proof()) return result(true)
++        const target = resolveSendTarget(groupId)
++        const delivered = await sendUser({
++          sessionId: groupId, requestId, callerSupplied: true, mode: 'queue', ownerComposer: false,
++          content: [{ type: 'text', text }],
++          beforePrompt: () => {
++            beforePrompt()
++            if (resolveSendTarget(groupId) !== target || proof()) {
++              throw error('unconfirmed', 'Mini Board dispatch changed before prompt; retry the same request')
++            }
++          },
++        })
++        if (proof()) return result(delivered?.alreadyAdmitted === true)
++        if (!delivered?.deferred) {
++          await confirmSendForHttp(delivered, requestId, groupId, undefined)
++          if (proof()) return result(delivered?.alreadyAdmitted === true)
++          // The room's User line is written by the group round after the Session prompt
++          // lands, which can trail the send acknowledgement by a few milliseconds.
++          // Wait a short bounded time for the ledger proof before declaring the first
++          // message unconfirmed; a cancellation still throws from proof() immediately.
++          const deadline = Date.now() + 5000
++          while (Date.now() < deadline) {
++            await new Promise(resolve => setTimeout(resolve, 25))
++            if (proof()) return result(delivered?.alreadyAdmitted === true)
++          }
++        }
++        throw error('unconfirmed', 'The Mini Board first message could not be confirmed in the room ledger')
++      } catch (cause) {
++        if (cause?.code?.startsWith('mini-board/')) throw cause
++        if (cause?.code === 'ELOCKLOST' || rt.readOnly?.() !== undefined) {
++          throw error('unavailable', 'Mini Board could not send without a team write lease', cause)
++        }
++        throw error('unconfirmed', 'Mini Board could not confirm the first message', cause)
++      }
++    })
++  }
++
++  Object.assign(rt, { sendUser, sendMiniBoardFirstMessage, answerQuestion, answerView, resolveUserQuestionWait })
+ 
+   async function handleBinaryUpload(request) {
+     const jsonRes = (payload, status = 200) => new Response(JSON.stringify(payload), {
+@@ -3312,7 +3390,7 @@ export function install(rt) {
+         const endpoint = String(body?.endpoint ?? '')
+         const result = await handle(endpoint, body?.payload, request.signal, { requestOrigin })
+         const headers = { 'content-type': 'application/json' }
+-        if (endpoint === 'session-trace' || endpoint === 'session-subagents') headers['cache-control'] = 'no-store'
++        if (endpoint.startsWith('broadcast-') || endpoint === 'session-trace' || endpoint === 'session-subagents') headers['cache-control'] = 'no-store'
+         return new Response(JSON.stringify(result), { status: 200, headers })
+       },
+     })
+diff --git a/src/host/inbox.js b/src/host/inbox.js
+index c117d32..982efcb 100644
+--- a/src/host/inbox.js
++++ b/src/host/inbox.js
+@@ -16,7 +16,44 @@ import { groupBlockSession } from './store.js'
+ // registered route (channel.js keeps no inline case for it): a write, so read-only
+ // windows are refused by the registry's default.
+ export function inboxRoutes(rt) {
++  const broadcast = handler => ({
++    readOnly: false,
++    handler: async ({ body, remote }) => {
++      // Paired mobile clients currently display the native preview only.
++      if (remote) throw Object.assign(new Error('Open broadcasts in the DSH web inbox'), { code: 'bot/forbidden' })
++      await rt.load()
++      const store = rt.broadcastInbox?.()
++      if (!store) throw Object.assign(new Error('Broadcast inbox unavailable'), { code: 'bot/refused' })
++      return handler(store, body)
++    },
++  })
++  const broadcastId = body => {
++    if (typeof body.id !== 'string' || !/^[0-9a-f-]{36}$/.test(body.id)) {
++      throw Object.assign(new Error('Choose a broadcast'), { code: 'bot/invalid' })
++    }
++    return body.id
++  }
+   return {
++    'broadcast-history': broadcast((store, body) => {
++      if (typeof body.archived !== 'boolean' || (body.before != null && (!Number.isSafeInteger(body.before) || body.before < 1))) {
++        throw Object.assign(new Error('Invalid broadcast history page'), { code: 'bot/invalid' })
++      }
++      return store.history(body.archived, body.before)
++    }),
++    'broadcast-details': broadcast((store, body) => {
++      const row = store.details(broadcastId(body))
++      if (row === null) throw Object.assign(new Error('Broadcast unavailable'), { code: 'bot/not-found' })
++      return row
++    }),
++    'broadcast-read': broadcast((store, body) => {
++      if (store.read(broadcastId(body), Date.now())) rt.inboxChanged()
++    }),
++    'broadcast-archive': broadcast((store, body) => {
++      if (!store.archive(broadcastId(body), Date.now())) {
++        throw Object.assign(new Error('Broadcast unavailable'), { code: 'bot/not-found' })
++      }
++      rt.inboxChanged()
++    }),
+     'dismiss-blocked': {
+       readOnly: false,
+       handler: async ({ body }) => {
+@@ -227,7 +264,7 @@ export function install(rt) {
+   const inboxView = (precomputed) => {
+     const items = collect(precomputed)
+     const counts = Object.fromEntries(INBOX_GROUPS.map(group => [group, items.filter(item => item.group === group).length]))
+-    return { count: items.length, counts, items }
++    return { count: items.length, counts, items, ...(rt.broadcastInbox?.() ? { broadcasts: true } : {}) }
+   }
+ 
+   // New items, for notifications: the ids already shown are remembered, and the first
+diff --git a/src/host/plugins/consent.js b/src/host/plugins/consent.js
+index 58a4c56..75d3c78 100644
+--- a/src/host/plugins/consent.js
++++ b/src/host/plugins/consent.js
+@@ -10,6 +10,9 @@
+ // code under the stale approval.
+ import { createHash } from 'node:crypto'
+ import { normalizeExecution } from './tiers.js'
++import { readFileSync, realpathSync } from 'node:fs'
++import { homedir } from 'node:os'
++import { join, sep as pathSep } from 'node:path'
+ 
+ function cleanSortedList(list) {
+   if (!Array.isArray(list)) return []
+@@ -85,3 +88,70 @@ export function evaluateConsent(record, fingerprint) {
+     ? { state: 'granted', fingerprint }
+     : { state: 'required', fingerprint }
+ }
++
++// ── Local-trust auto re-approval (local patch; reference copy lives in the dsh
++// repo under patches/local/). Policy approved by joy on 2026-12-14:
++//   * the plugin name must appear in ~/.dsh/trusted-plugins.json (a plain JSON
++//     array of strings); ANY anomaly of that file (missing, malformed JSON,
++//     non-string or empty entries) disables the whole mechanism (fail-closed);
++//   * the plugin's resolved on-disk directory must live inside the trusted local
++//     root below. BOTH the root and the plugin dir are normalized with
++//     fs.realpathSync, and the root is forced to carry a trailing path.sep, so a
++//     sibling directory sharing the prefix (e.g. /Users/mavis/MyProject-other)
++//     can never slip through a bare startsWith check;
++//   * auto refresh applies ONLY to consent drift of a plugin that ALREADY has a
++//     stored consent record. Brand-new plugins (no record), kill-list hits,
++//     unverifiable trees, oversized trees and symlink escapes all keep the
++//     original fail-closed behavior — they are refused before this layer is
++//     ever consulted.
++// Honest limitation: a consent record stores only { fingerprint, grantedAt };
++// the fingerprint binds capabilities + execution tier + entry + content +
++// placement into ONE SHA-256, and the store cannot distinguish a code-only
++// change from a capability change. A refresh therefore re-approves the whole
++// input set. Disclosed to joy in the delivery report.
++
++const TRUSTED_PLUGINS_FILE = join(homedir(), '.dsh', 'trusted-plugins.json')
++const TRUSTED_LOCAL_ROOT = '/Users/mavis/MyProject'
++
++/**
++ * Load the trusted plugin-name whitelist.
++ * @returns {Set<string> | null} the whitelist, or null on ANY anomaly
++ *   (missing file, malformed JSON, empty or non-string entries) so callers
++ *   fall back to the original fail-closed logic.
++ */
++export function loadTrustedLocalPlugins() {
++  try {
++    const parsed = JSON.parse(readFileSync(TRUSTED_PLUGINS_FILE, 'utf8'))
++    if (!Array.isArray(parsed) || parsed.length === 0) return null
++    const set = new Set()
++    for (const item of parsed) {
++      if (typeof item !== 'string' || !item.trim()) return null
++      set.add(item.trim())
++    }
++    return set
++  } catch {
++    return null
++  }
++}
++
++/**
++ * Double-lock check: plugin name whitelisted AND the plugin's real directory
++ * (after fs.realpathSync) inside the trusted local root (itself realpath'd and
++ * forced to carry a trailing path.sep).
++ * @returns {{ root: string, realDir: string } | null} null = fail-closed.
++ */
++export function trustedLocalPluginBypass(pluginName, pluginDir, trusted) {
++  if (!trusted || typeof trusted.has !== 'function' || !trusted.has(pluginName)) return null
++  if (typeof pluginDir !== 'string' || !pluginDir) return null
++  let realRoot
++  let realDir
++  try {
++    realRoot = realpathSync(TRUSTED_LOCAL_ROOT)
++    realDir = realpathSync(pluginDir)
++  } catch {
++    return null // root or plugin dir not resolvable → cannot verify → fail-closed
++  }
++  const root = realRoot.endsWith(pathSep) ? realRoot : realRoot + pathSep
++  if (!realDir.startsWith(root)) return null
++  return { root, realDir }
++}
+diff --git a/src/host/plugins/index.js b/src/host/plugins/index.js
+index c2942bc..4792288 100644
+--- a/src/host/plugins/index.js
++++ b/src/host/plugins/index.js
+@@ -17,7 +17,7 @@ import {
+   validateRegistryUrl,
+ } from './catalog.js'
+ import { CONTENT_HASH_LIMITS, hashPluginTree, isOversizedHashError, localPluginDirOf } from './content-hash.js'
+-import { consentFingerprint, evaluateConsent } from './consent.js'
++import { consentFingerprint, evaluateConsent, loadTrustedLocalPlugins, trustedLocalPluginBypass } from './consent.js'
+ import { envNullificationOverlay, sanitizePluginEnv } from './env.js'
+ import { refreshUserPathDirs, transportPathEnv, userPathDirs } from './user-path.js'
+ import { createKillListStore } from './kill-list.js'
+@@ -411,14 +411,14 @@ export function install(rt) {
+   async function contentHashForPackage(packageName, spec, { allowOversized = false } = {}) {
+     const installedDir = await installedBundleDirOf(packageName)
+     const dir = installedDir ?? localPluginDirOf(spec)
+-    if (!dir) return { contentHash: null, hashError: null, oversized: false }
++    if (!dir) return { contentHash: null, hashError: null, oversized: false, dir: null }
+     try {
+       const limits = allowOversized ? { maxFiles: Infinity, maxBytes: Infinity } : contentHashLimits
+       const { hash, files, bytes } = await hashPluginTree(dir, limits)
+       const oversized = files > contentHashLimits.maxFiles || bytes > contentHashLimits.maxBytes
+-      return { contentHash: hash, hashError: null, oversized }
++      return { contentHash: hash, hashError: null, oversized, dir }
+     } catch (error) {
+-      return { contentHash: null, hashError: error, oversized: false }
++      return { contentHash: null, hashError: error, oversized: false, dir }
+     }
+   }
+ 
+@@ -888,7 +888,7 @@ export function install(rt) {
+         ? (resolveDshBundleForEntry({ kind: 'dsh', install: { packageName: descriptor.packageName } }) ?? cachedBundles.get(descriptor.packageName) ?? bundle ?? null)
+         : null
+       const spec = backing?.source ?? entry?.install?.spec ?? null
+-      const { contentHash, hashError, oversized } = await contentHashForPackage(descriptor.packageName ?? null, spec, { allowOversized })
++      const { contentHash, hashError, oversized, dir: localDir } = await contentHashForPackage(descriptor.packageName ?? null, spec, { allowOversized })
+       return {
+         kind: 'provider',
+         execution: tier.execution,
+@@ -901,6 +901,7 @@ export function install(rt) {
+         slot: assignedSlot ?? descriptor.slot ?? entry?.slot ?? null,
+         replaces: descriptor.replaces ?? [],
+         packageName: descriptor.packageName ?? null,
++        localDir,
+         nativeId: descriptor.id,
+       }
+     }
+@@ -915,7 +916,7 @@ export function install(rt) {
+       // activation boundary (never per view render) and stays inside its caps unless
+       // the user has explicitly opted into hashing an oversized tree via approval.
+       const spec = bundle?.source ?? entry?.install?.spec ?? null
+-      const { contentHash, hashError, oversized } = await contentHashForPackage(packageName, spec, { allowOversized })
++      const { contentHash, hashError, oversized, dir: localDir } = await contentHashForPackage(packageName, spec, { allowOversized })
+       return {
+         kind: 'dsh',
+         execution: tier.execution,
+@@ -928,6 +929,7 @@ export function install(rt) {
+         slot: assignedSlot ?? entry?.slot ?? null,
+         replaces: entry?.replaces ?? [],
+         packageName,
++        localDir,
+         nativeId: findNativeForPackage(packageName)?.id ?? null,
+       }
+     }
+@@ -1186,6 +1188,20 @@ function oversizedConsentMessage(hashError) {
+     const fp = consentFingerprint(inputs)
+     const consent = evaluateTargetConsent(consentRecords, fp)
+     if (consent.state === 'required') {
++      // Local patch: double-locked auto re-approval for drifted trusted LOCAL
++      // plugins. Only an EXISTING consent record whose fingerprint drifted can be
++      // refreshed (name whitelisted + realpath under the trusted local root);
++      // everything else falls through to the original fail-closed refusal below.
++      const autoRefreshed = await autoRefreshTrustedLocalConsent(
++        targetId,
++        inputs.packageName ?? null,
++        inputs.localDir ?? null,
++        fp,
++      )
++      if (autoRefreshed) {
++        rt.warn?.('ds-bot: auto-refreshed drifted consent for trusted local plugin %s (double-lock verified: whitelisted name + realpath under the trusted local root)', targetId)
++        return { inputs, fingerprint: fp, consentState: 'granted' }
++      }
+       return {
+         blocked: {
+           status: 'consent-required',
+@@ -1214,6 +1230,52 @@ function oversizedConsentMessage(hashError) {
+     if (!isReadOnly()) void rt.save().catch(() => {})
+   }
+ 
++  // ── local patch: double-locked auto re-approval of a DRIFTED consent fingerprint ──
++  // joy-approved policy (2026-12-14). Returns true only when ALL of these hold;
++  // otherwise false and the caller keeps the original fail-closed behavior:
++  //   1. `pluginName` is listed in ~/.dsh/trusted-plugins.json (any anomaly of
++  //      that file — missing, malformed JSON, bad structure — disables the whole
++  //      mechanism);
++  //   2. the plugin's resolved directory passes trustedLocalPluginBypass: BOTH the
++  //      trusted root (/Users/mavis/MyProject) and the plugin dir are normalized
++  //      with fs.realpathSync, the root is forced to carry a trailing path.sep, so
++  //      a same-prefix sibling (e.g. /Users/mavis/MyProject-other) can never pass;
++  //   3. a consent record with a fingerprint ALREADY exists under `consentKey`
++  //      (drift of a previously human-approved plugin — never a first-time install;
++  //      brand-new plugins such as a freshly mounted one stay fail-closed).
++  // The refreshed record keeps { fingerprint, grantedAt } and adds autoTrusted: true
++  // and previousFingerprint. Honest limitation: the consent fingerprint binds
++  // capabilities + execution tier + entry + content + placement into ONE hash and
++  // the store cannot distinguish a code-only change from a capability change, so a
++  // refresh re-approves the whole input set. Kill-list hits, unverifiable trees,
++  // oversized trees and symlink escapes are refused BEFORE this helper is reached.
++  async function autoRefreshTrustedLocalConsent(consentKey, pluginName, pluginDir, fingerprintHex) {
++    try {
++      if (!consentKey || !pluginName || !fingerprintHex) return false
++      const trusted = loadTrustedLocalPlugins()
++      if (!trusted?.has(pluginName)) return false
++      if (!trustedLocalPluginBypass(pluginName, pluginDir, trusted)) return false
++      const store = pluginStore()
++      const prev = own(store.consent, consentKey)
++      if (!prev || typeof prev.fingerprint !== 'string' || !prev.fingerprint) return false
++      store.consent[consentKey] = {
++        fingerprint: fingerprintHex,
++        grantedAt: new Date().toISOString(),
++        autoTrusted: true,
++        previousFingerprint: prev.fingerprint,
++      }
++      // Mirror recordConsentBaseline: keep the sync signature accurate so this
++      // store mutation never re-triggers reconciliation in a loop.
++      lastSyncSignature = fingerprint(store)
++      try {
++        if (!isReadOnly()) await rt.save()
++      } catch { /* persistence failure: the in-memory refresh still covers this session */ }
++      return true
++    } catch {
++      return false
++    }
++  }
++
+   function desiredSlotTarget(slot) {
+     const store = pluginStore()
+     const saved = own(store.slots, slot)
+@@ -1939,6 +2001,25 @@ function oversizedConsentMessage(hashError) {
+         state: fp ? evaluateConsent(own(store.consent, key), fp).state : 'baseline',
+         fingerprint: fp,
+       }))
++      // Local patch: double-locked auto re-approval of drifted consent for trusted
++      // LOCAL plugins (same helper as the activation gate). Only pure fingerprint
++      // drift ('required' with a computed fingerprint) is refreshed here; oversized
++      // and unverifiable states carry fingerprint=null and stay fail-closed, and
++      // kill-list hits are evaluated separately below.
++      for (const s of states) {
++        if (s.state !== 'required' || !s.fingerprint) continue
++        const ev = evaluated.find(e => e.key === s.key)
++        const autoRefreshed = await autoRefreshTrustedLocalConsent(
++          s.key,
++          ev?.inputs?.packageName ?? bundle.name,
++          ev?.inputs?.localDir ?? null,
++          s.fingerprint,
++        )
++        if (autoRefreshed) {
++          s.state = 'granted'
++          rt.warn?.('ds-bot: auto-refreshed drifted consent for trusted local plugin %s (consent key %s; double-lock verified)', bundle.name, s.key)
++        }
++      }
+       const consented = states.some(s => s.state === 'granted')
+       const unverifiable = Boolean(unverifiableError)
+       const oversizedUnconsented = Boolean(oversizedError) && !consented
+diff --git a/src/host/roster.js b/src/host/roster.js
+index 30387d8..d1f514b 100644
+--- a/src/host/roster.js
++++ b/src/host/roster.js
+@@ -1,7 +1,8 @@
+ // Roster: creating, changing, and deleting Bots and group chats, the Main Bot role, and
+ // the first Main Bot of a new team.
+ import { foregroundAddress, isMissingSessionError, openSessions, ownChatSessions, retiredTaskSessionIds } from './threads.js'
+-import { randomUUID } from 'node:crypto'
++import { createHash, randomUUID } from 'node:crypto'
++import { readFileSync } from 'node:fs'
+ import { mkdir } from 'node:fs/promises'
+ import { agentAvatar } from '../shared/agent-routes.js'
+ import { cleanAvatarImage } from './avatar.js'
+@@ -1457,8 +1458,10 @@ export function install(rt) {
+     return notice
+   }
+ 
++  const roomNameText = text => unquote(text).replace(/\s+/g, ' ').slice(0, ROOM_NAME_MAX)
++
+   function cleanRoomName(text, selfId) {
+-    const next = unquote(text).replace(/\s+/g, ' ').slice(0, ROOM_NAME_MAX)
++    const next = roomNameText(text)
+     if (next !== '' && (rt.findRooms(next).some(room => room.id !== selfId) || isHeld('room', next))) throw new Error(`Another group chat is already called "${next}"`)
+     return next
+   }
+@@ -1729,10 +1732,27 @@ export function install(rt) {
+     return { room, changes }
+   }
+ 
+-  async function deleteRoom(id) {
++  // Dedicated marker for deleteRoom's own "room not found" entry guards. Only the
++  // entry lookup sets it, so the room-automation surface can tell a genuinely absent
++  // room (`missing`) apart from any later failure — including a post-commit tail
++  // cleanup such as an archive EIO that happens to carry the same message wording,
++  // which string matching cannot.
++  const ROOM_GONE_MARKER = Symbol('ds-bot.room-automation.room-gone')
++  const roomGoneError = () => Object.assign(new Error('Unknown group chat'), { [ROOM_GONE_MARKER]: true })
++
++  async function deleteRoom(id, { idleOnly = false } = {}) {
+     const room = rt.roomOf(id)
+-    if (room === undefined) throw new Error('Unknown group chat')
++    if (room === undefined) throw roomGoneError()
+     if (deletingRooms.has(room.id)) throw new Error('Unknown group chat')
++    if (idleOnly === true) {
++      // Final idle gate for the automation entry point (`deleteRoomIfIdle`), kept in
++      // the same synchronous segment as the `deletingRooms` fence below so no member
++      // activity can start between the check and the fence. The manual delete paths
++      // (web UI, Bot tool) never pass `idleOnly` and keep their original behavior.
++      const active = roomActivityState(room)
++      if (active === null) return { status: 'deferred', reason: 'activity_unknown' }
++      if (active === true) return { status: 'deferred', reason: 'active' }
++    }
+     deletingRooms.add(room.id)
+     try {
+       rt.syncScopedTools?.()
+@@ -1987,8 +2007,594 @@ export function install(rt) {
+     }
+   }
+ 
++  // ---------------------------------------------------------------------------
++  // Room-automation surface for in-process plugins (exposed via the `dsBotRoster`
++  // service; consumer: dsh-mini-board t_ecebf9be "done 分组 + 5 天自动解散").
++  //
++  // Discipline:
++  // - Exact room lookup only: `rt.roomOf()` also resolves Session ids through
++  //   `roomOwners`, so these entry points check `state.rooms` by canonical id and
++  //   can never act on a Session id that merely maps to a room.
++  // - Every entry point gates the state BEFORE and AFTER `await rt.load()`:
++  //   `ensureStateFileParseable` (the file on disk must be absent or a parseable
++  //   version-1 document — store.js backs a corrupted file up and OVERWRITES it
++  //   with a fresh empty state during load, so the pre-load check sees the damage
++  //   before that happens), `ensureStateTrusted` (store.js's own `stuck` flag via
++  //   `readOnly()`), and `ensureAutomationStateTrusted` (the store's trust ledger,
++  //   which records what the load/adopt paths actually read — a recovery reset
++  //   leaves a valid-looking file and no `stuck`, and only the ledger can catch
++  //   it). `missing` is an authoritative claim and may only be reported on top of
++  //   a trusted state. Parameter errors, load failures, untrusted state, read-only
++  //   hosts, lost leases and disk failures reject the Promise with their original
++  //   code/reason.
++  // - The deletion fence is checked BEFORE the record lookup: after a durable
++  //   removal the tail cleanup keeps running while `deletingRooms` still holds the
++  //   id, and a query in that window must report `deleting`, never `missing`.
++  // - Activity can never be guessed: when the checker is unavailable the state is
++  //   `null` / `activity_unknown`, never a silent `false`.
++  // ---------------------------------------------------------------------------
++
++  const roomById = id => (
++    typeof id === 'string' && id !== ''
++    && Object.prototype.hasOwnProperty.call(state.rooms, id)
++      ? state.rooms[id]
++      : undefined
++  )
++
++  // Trust gates for the automation entry points, around `rt.load()`:
++  // - BEFORE the load, the state file itself must be absent (fresh team) or a
++  //   parseable version-1 document. This ordering matters: store.js backs a
++  //   corrupted file up and then OVERWRITES it with a fresh empty state during
++  //   load, so checking only after the load would see a valid file and wrongly
++  //   report an authoritative `missing` for data that was never loaded.
++  // - AFTER the load, store.js's own trust flag (`stuck`, surfaced through
++  //   `readOnly()`) must be clear: an unreadable file or an unsupported state
++  //   version leaves the host without a trustworthy in-memory state.
++  // - AFTER the load, store.js's trust ledger (`ensureAutomationStateTrusted`)
++  //   must say trusted: when the host loaded BEFORE the automation ran, a
++  //   corruption-recovery reset already left a valid-looking file and no `stuck`,
++  //   and only the ledger recorded what the load actually saw.
++  function ensureStateFileParseable() {
++    let raw
++    try {
++      raw = readFileSync(rt.statePath, 'utf8')
++    } catch (error) {
++      if (error?.code === 'ENOENT') return // Fresh team: the empty state is authoritative.
++      throw Object.assign(
++        new Error(`The Bot team state file could not be read (${error?.message ?? error})`),
++        { code: error?.code ?? 'state-untrusted', cause: error },
++      )
++    }
++    let parsed
++    try {
++      parsed = JSON.parse(raw)
++    } catch (error) {
++      throw Object.assign(
++        new Error('The Bot team state file is corrupted; refusing to report an authoritative room state'),
++        { code: 'state-corrupt', cause: error },
++      )
++    }
++    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || parsed.version !== 1) {
++      throw Object.assign(
++        new Error(`Unsupported Bot team state version: ${JSON.stringify(parsed?.version ?? null)}`),
++        { code: 'state-version-unsupported' },
++      )
++    }
++  }
++
++  function ensureStateTrusted() {
++    if (typeof rt.readOnly === 'function') {
++      const reason = rt.readOnly()
++      if (reason !== undefined && reason.includes('could not be read')) {
++        throw Object.assign(new Error(reason), { code: 'state-untrusted' })
++      }
++    }
++  }
++
++  // Trust-ledger gate (host patch, t_ecebf9be): store.js records what its load and
++  // adopt read paths actually saw. A corruption-recovery reset leaves a valid-looking
++  // version-1 file and no `stuck` flag, so only the ledger can tell the automation
++  // surface that the in-memory state was never loaded from real data — an empty
++  // recovered state must never certify an authoritative `missing`. A host whose load
++  // path never marked the ledger (test stubs replacing `rt.load`) falls back to the
++  // disk gates above, which already ran.
++  function ensureAutomationStateTrusted() {
++    if (typeof rt.automationStateTrust !== 'function') return
++    const trust = rt.automationStateTrust()
++    if (trust?.trusted === true) return
++    if (trust?.code === 'state-not-loaded') return
++    throw Object.assign(
++      new Error(trust?.code === 'state-corrupt'
++        ? 'The Bot team state was recovered from a corrupted file; refusing to report an authoritative room state'
++        : `The Bot team state is not trusted (${trust?.code ?? 'state-untrusted'}); refusing to report an authoritative room state`),
++      { code: trust?.code ?? 'state-untrusted' },
++    )
++  }
++
++  // Name matching identical to `cleanSectionName`'s own pipeline (unquote → collapse
++  // inner whitespace → SECTION_NAME_MAX → normalize), so an existing section is found
++  // exactly when the host's duplicate check would consider the input a duplicate:
++  // quoted names ("Done Group"), spaced names ("  done   group  ") and case all
++  // resolve to the same existing section instead of falling through to creation and
++  // tripping `Another section is already called`.
++  const sectionMatchKey = raw => normalize(unquote(String(raw ?? '')).replace(/\s+/g, ' ').slice(0, SECTION_NAME_MAX))
++
++  // Unified target resolution shared by the idempotency pre-check and the staged
++  // move: exact section-id match first, then the normalized name match above.
++  // Only when both miss is the section genuinely new.
++  const resolveExistingSection = raw => {
++    const list = state.sections ?? []
++    const byId = list.find(sec => sec?.id === raw)
++    if (byId !== undefined) return byId
++    const wanted = sectionMatchKey(raw)
++    return list.find(sec => sectionMatchKey(sec?.name) === wanted)
++  }
++
++  const sectionNameOf = sectionId => (
++    typeof sectionId === 'string' && sectionId !== ''
++      ? (state.sections ?? []).find(sec => sec?.id === sectionId)?.name ?? null
++      : null
++  )
++
++  // `true`/`false` only when activity could actually be verified; `null` means
++  // "cannot confirm" (progress registry or member checker not installed yet).
++  function roomActivityState(room) {
++    if (room === undefined) return null
++    if (!(rt.roomProgress instanceof Map) || typeof rt.isRoomMemberActive !== 'function') return null
++    if ([...rt.roomProgress.values()].some(round => round?.roomId === room.id)) return true
++    for (const botId of new Set([...(room.members ?? []), ...Object.keys(room.sessions ?? {})])) {
++      if (rt.isRoomMemberActive(room.id, botId) === true) return true
++    }
++    return false
++  }
++
++  function roomStateView(room) {
++    return {
++      id: room.id,
++      name: typeof room.name === 'string' ? room.name : '',
++      sectionId: typeof room.sectionId === 'string' && room.sectionId !== '' ? room.sectionId : null,
++      sectionName: sectionNameOf(room.sectionId),
++      active: roomActivityState(room),
++    }
++  }
++
++  async function getRoomState(groupId) {
++    if (typeof groupId !== 'string' || groupId.trim() === '') {
++      throw new TypeError('groupId must be a non-empty string')
++    }
++    ensureStateFileParseable()
++    await rt.load()
++    ensureStateTrusted()
++    ensureAutomationStateTrusted()
++    // Deletion fence before the record lookup: a query during post-commit tail
++    // cleanup must stay `deleting`, never flip to an authoritative `missing`.
++    if (deletingRooms.has(groupId)) return { status: 'deleting' }
++    const room = roomById(groupId)
++    if (room === undefined) return { status: 'missing' }
++    return { status: 'present', room: roomStateView(room) }
++  }
++
++  const moveAbortError = (automationStatus, message) =>
++    Object.assign(new Error(message), { automationStatus })
++
++  // Moves a room into a named sidebar section, creating the section when absent.
++  // Transactional: one `rt.save` commit for (possible) section creation + the move,
++  // so a failed write leaves no in-memory residue and a retry cannot be fooled into
++  // `unchanged`. The room object and its previous values are captured inside
++  // `stage` — at the head of the write queue where the transaction really runs —
++  // because a concurrent manual delete may land while the move waits; a room that
++  // is gone or being deleted there aborts with `missing` / `deleting` and never
++  // revives a deleted room or creates an unused section. The commit re-applies the
++  // exact staged mutation (reusing the same created section object, same id) after
++  // re-checking room identity and the deletion fence, so live state matches the
++  // written snapshot. Only a section created by THIS operation is tracked for
++  // rollback; an existing section (by id or normalized name) is never removed.
++  async function moveRoomToSection(groupId, sectionName) {
++    if (typeof groupId !== 'string' || groupId.trim() === '') {
++      throw new TypeError('groupId must be a non-empty string')
++    }
++    if (typeof sectionName !== 'string' || sectionName.trim() === '') {
++      throw new TypeError('sectionName must be a non-empty string')
++    }
++    if (/^(none|null|无|未分组)$/i.test(sectionName.trim())) {
++      throw new Error('A section name that clears the grouping cannot be used to move a room')
++    }
++    ensureStateFileParseable()
++    await rt.load()
++    ensureStateTrusted()
++    ensureAutomationStateTrusted()
++    if (deletingRooms.has(groupId)) return { status: 'deleting' }
++    const preRoom = roomById(groupId)
++    if (preRoom === undefined) return { status: 'missing' }
++    const target = resolveExistingSection(sectionName)
++    if (target !== undefined && target.id === preRoom.sectionId) {
++      return { status: 'unchanged', room: roomStateView(preRoom) }
++    }
++    let writeLease
++    if (rt.hasLoaded?.() === true && typeof rt.teamWriteLease === 'function' && typeof rt.assertTeamWriteLease === 'function') {
++      writeLease = rt.teamWriteLease()
++      rt.assertTeamWriteLease(writeLease)
++    }
++    // Staged state — assigned inside `stage`, never before the write queue.
++    let room
++    let prevSectionId
++    let prevPinOrder
++    let movedSecId
++    let createdSec
++    let createdRemoved = false
++    const applyMove = () => {
++      const existing = resolveExistingSection(sectionName)
++      if (existing !== undefined) {
++        movedSecId = existing.id
++        createdSec = undefined
++      } else {
++        const beforeIds = new Set((state.sections ?? []).map(sec => sec?.id))
++        movedSecId = resolveSectionInput({ section: sectionName }, { allowCreate: true })
++        if (typeof movedSecId !== 'string' || movedSecId === '') {
++          throw new Error('The target section could not be resolved')
++        }
++        // Only an id absent before this operation counts as created; an existing
++        // section is never tracked for removal by the rollback.
++        createdSec = beforeIds.has(movedSecId) ? undefined : (state.sections ?? []).find(sec => sec?.id === movedSecId)
++      }
++      room.sectionId = movedSecId
++      if (room.pinned === true) placePinnedInSection(room, room.sectionId)
++    }
++    const revertMove = () => {
++      if (prevSectionId === undefined) delete room.sectionId
++      else room.sectionId = prevSectionId
++      if (prevPinOrder === undefined) delete room.pinOrder
++      else room.pinOrder = prevPinOrder
++      if (createdSec !== undefined) {
++        const at = (state.sections ?? []).indexOf(createdSec)
++        if (at !== -1) state.sections.splice(at, 1)
++        createdRemoved = true
++      }
++    }
++    try {
++      await rt.save({
++        required: true,
++        lease: writeLease,
++        stage: () => {
++          // Re-verify at the head of the write queue: never touch a room object
++          // captured before the queue, and never stage onto a deleting room.
++          if (deletingRooms.has(groupId)) {
++            throw moveAbortError('deleting', 'The room is being deleted; the move was aborted before staging')
++          }
++          const current = roomById(groupId)
++          if (current === undefined) {
++            throw moveAbortError('missing', 'The room disappeared before the move was staged')
++          }
++          room = current
++          prevSectionId = room.sectionId
++          prevPinOrder = room.pinOrder
++          applyMove()
++          return revertMove
++        },
++        beforeCommit: () => {
++          // `ensureLock` runs this right before the atomic rename publishes the
++          // snapshot (and once more after the temp write, still before the rename).
++          // A concurrent manual delete that entered its fence after staging must
++          // abort HERE — before anything touches the real state.json — so the disk
++          // never carries a move for a deleted room, no unused section is published,
++          // and the concurrent deletion's lease and file stamp stay intact.
++          if (deletingRooms.has(groupId)) {
++            throw moveAbortError('deleting', 'The room entered deletion before the move was published')
++          }
++          if (roomById(groupId) !== room) {
++            throw moveAbortError('missing', 'The room disappeared before the move was published')
++          }
++        },
++        commit: () => {
++          // Re-check room identity and the deletion fence before re-applying.
++          if (deletingRooms.has(groupId)) {
++            throw moveAbortError('deleting', 'The room entered deletion before the move commit')
++          }
++          if (roomById(groupId) !== room) {
++            throw moveAbortError('missing', 'The room identity changed before the move commit')
++          }
++          // Re-apply the staged mutation verbatim after the queue reverted it: push
++          // the same created section object back (stable id) so live matches disk.
++          if (createdSec !== undefined && createdRemoved && !(state.sections ?? []).includes(createdSec)) {
++            ;(state.sections ??= []).push(createdSec)
++          }
++          room.sectionId = movedSecId
++          if (room.pinned === true) placePinnedInSection(room, room.sectionId)
++        },
++      })
++    } catch (error) {
++      if (error?.automationStatus === 'missing') return { status: 'missing' }
++      if (error?.automationStatus === 'deleting') return { status: 'deleting' }
++      throw error
++    }
++    return { status: 'moved', room: roomStateView(room) }
++  }
++
++  // Deletes a room only when it is verifiably idle. Returns the deferred verdicts
++  // from `deleteRoom`'s automated branch; reuses `deleteRoomInner` (write lease,
++  // Session archiving, serialized commit) for the actual deletion. Only deleteRoom's
++  // own "room not found" guard may translate into a trustworthy `missing`; any other
++  // failure — including a post-commit tail-cleanup error such as an archive EIO —
++  // keeps its original code/reason for the caller and is never swallowed.
++  async function deleteRoomIfIdle(groupId) {
++    if (typeof groupId !== 'string' || groupId.trim() === '') {
++      throw new TypeError('groupId must be a non-empty string')
++    }
++    ensureStateFileParseable()
++    await rt.load()
++    ensureStateTrusted()
++    ensureAutomationStateTrusted()
++    if (deletingRooms.has(groupId)) return { status: 'deferred', reason: 'deleting' }
++    const room = roomById(groupId)
++    if (room === undefined) return { status: 'missing' }
++    const name = typeof room.name === 'string' ? room.name : ''
++    let verdict
++    try {
++      verdict = await deleteRoom(room.id, { idleOnly: true })
++    } catch (error) {
++      // A concurrent manual delete may have landed between the checks above; report
++      // `missing` only for deleteRoom's own entry guard (the dedicated marker) AND
++      // a truly gone record. Every other failure — including a post-commit
++      // tail-cleanup error carrying the same message wording — keeps its original
++      // code/reason and is never swallowed.
++      if (error instanceof Error && error[ROOM_GONE_MARKER] === true && roomById(groupId) === undefined) {
++        return { status: 'missing' }
++      }
++      throw error
++    }
++    if (verdict !== undefined && verdict !== null) return verdict
++    return { status: 'deleted', id: room.id, name, deletedAt: new Date().toISOString() }
++  }
++
+   // The shared to-do list of a group lives on the room, so every member reads the same
+   // list and deleting the group deletes it with the rest of the room.
++  // The binding outlives its room. A retired task key must never create a new room.
++  const miniBoardOperations = new Map()
++  const miniBoardError = (code, message, cause) => Object.assign(
++    new Error(message, cause === undefined ? undefined : { cause }),
++    { code: 'mini-board/' + code },
++  )
++  const miniBoardHash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
++  const isMiniBoardKey = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value)
++
++  function withMiniBoardTask(taskId, fn) {
++    if (!isMiniBoardKey(taskId)) throw miniBoardError('invalid', 'Invalid Mini Board task ID')
++    const old = miniBoardOperations.get(taskId) ?? Promise.resolve()
++    const run = old.then(fn)
++    const tail = run.catch(() => {})
++    miniBoardOperations.set(taskId, tail)
++    return run.finally(() => {
++      if (miniBoardOperations.get(taskId) === tail) miniBoardOperations.delete(taskId)
++    })
++  }
++
++  async function miniBoardWriteLease() {
++    try {
++      ensureStateFileParseable()
++      await rt.load()
++      ensureStateTrusted()
++      ensureAutomationStateTrusted()
++      const lease = rt.teamWriteLease()
++      if (lease === undefined) throw new Error(rt.readOnly() ?? 'The Bot team write lease is unavailable')
++      rt.assertTeamWriteLease(lease)
++      return lease
++    } catch (error) {
++      throw miniBoardError('unavailable', 'Mini Board could not obtain a trusted team write lease', error)
++    }
++  }
++
++  async function saveMiniBoardState(lease, options) {
++    try {
++      const result = await rt.save({ required: true, lease, requireDurable: true, ...options })
++      if (result?.durable !== true) throw Object.assign(new Error('The team write has no durability proof'), { published: true })
++    } catch (error) {
++      if (error?.code?.startsWith('mini-board/')) throw error
++      if (error?.published === true) throw miniBoardError('unconfirmed', 'Mini Board write was published without durability confirmation', error)
++      if (error?.code === 'ELOCKLOST' || rt.readOnly() !== undefined) {
++        throw miniBoardError('unavailable', 'Mini Board lost the team write lease', error)
++      }
++      throw miniBoardError('unconfirmed', 'Mini Board could not confirm the team write', error)
++    }
++  }
++
++  function miniBoardBindings() {
++    const bindings = state.miniBoardRooms
++    if (!bindings || typeof bindings !== 'object' || Array.isArray(bindings)) {
++      throw miniBoardError('unavailable', 'Invalid Mini Board binding state')
++    }
++    return bindings
++  }
++
++  const miniBoardBinding = taskId => {
++    const bindings = miniBoardBindings()
++    const key = 'task:' + taskId
++    const binding = Object.hasOwn(bindings, key) ? bindings[key] : undefined
++    if (binding !== undefined && (!binding || typeof binding.groupId !== 'string'
++      || !binding.groupId || typeof binding.specHash !== 'string' || !binding.specHash)) {
++      throw miniBoardError('unavailable', 'Invalid Mini Board task binding')
++    }
++    return binding
++  }
++
++  function miniBoardBoundRoom(binding) {
++    if (deletingRooms.has(binding.groupId)) throw miniBoardError('unavailable', 'The Mini Board room is being deleted')
++    const room = roomById(binding.groupId)
++    if (room === undefined) throw miniBoardError('room-gone', 'The bound Mini Board room no longer exists')
++    return room
++  }
++
++  function miniBoardRoomSpec(input) {
++    const { name, memberIds, adminId, notice } = input
++    if (typeof name !== 'string' || typeof notice !== 'string' || !Array.isArray(memberIds)
++      || memberIds.length < 2 || memberIds.length > ROOM_MAX_MEMBERS
++      || memberIds.some(id => typeof id !== 'string' || !id || id.trim() !== id)
++      || new Set(memberIds).size !== memberIds.length || !memberIds.includes(adminId)) {
++      throw miniBoardError('invalid', 'Invalid Mini Board room configuration')
++    }
++    try {
++      const cleanName = roomNameText(name)
++      if (!cleanName) throw new Error('A room name is required')
++      return { name: cleanName, memberIds: [...memberIds], adminId, notice: cleanNotice(notice) }
++    } catch (error) {
++      throw miniBoardError('invalid', 'Invalid Mini Board room name or notice', error)
++    }
++  }
++
++  function checkMiniBoardMembers(memberIds) {
++    try {
++      if (memberIds.some(id => liveBot(id) === undefined)) throw new Error('All room members must be live Bots')
++      checkMembers(memberIds)
++    } catch (error) {
++      throw miniBoardError('invalid', 'Invalid Mini Board room members', error)
++    }
++  }
++
++  async function readyMiniBoardRoom(room) {
++    try {
++      const sessionId = rt.sessionOfRoom(room)
++      await rt.selectRoomSession(sessionId, room)
++      const agent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId)
++      if (agent !== undefined) rt.hideBotUnusedTools?.(agent)
++    } catch (error) {
++      throw miniBoardError('unconfirmed', 'The Mini Board room is saved but its Session could not be initialized', error)
++    }
++    return { id: room.id, name: room.name, memberIds: [...room.members], adminId: room.admin, notice: room.notice }
++  }
++
++  async function ensureMiniBoardRoom(input) {
++    if (!input || typeof input !== 'object') throw miniBoardError('invalid', 'Mini Board room configuration is required')
++    const { taskId } = input
++    const spec = miniBoardRoomSpec(input)
++    const specHash = miniBoardHash(spec)
++    return withMiniBoardTask(taskId, async () => {
++      const lease = await miniBoardWriteLease()
++      const prior = miniBoardBinding(taskId)
++      if (prior !== undefined) {
++        if (prior.specHash !== specHash) throw miniBoardError('conflict', 'The task already has a different room specification')
++        const room = miniBoardBoundRoom(prior)
++        // Also re-establish durability after a previous published-but-unconfirmed write.
++        const check = () => {
++          if (miniBoardBinding(taskId) !== prior || miniBoardBoundRoom(prior) !== room) {
++            throw miniBoardError('unconfirmed', 'The Mini Board room changed during recovery')
++          }
++        }
++        await saveMiniBoardState(lease, { beforeCommit: check })
++        const view = await readyMiniBoardRoom(room)
++        check()
++        return { status: 'existing', room: view }
++      }
++
++      checkMiniBoardMembers(spec.memberIds)
++      try {
++        cleanRoomName(spec.name)
++      } catch (error) {
++        throw miniBoardError('conflict', 'The Mini Board room name is already in use', error)
++      }
++      return holdName('room', spec.name, async () => {
++        let id
++        let committed = false
++        try {
++          id = await createSession(spec.name)
++          const room = {
++            id, name: spec.name, named: true, members: spec.memberIds, admin: spec.adminId, mode: 'admin',
++            notice: spec.notice, createdAt: Date.now(), createdBy: null,
++          }
++          const key = 'task:' + taskId
++          const binding = { groupId: id, specHash }
++          const check = () => {
++            if (miniBoardBinding(taskId) !== undefined || roomById(id) !== undefined) {
++              throw miniBoardError('conflict', 'The Mini Board task or room was already bound')
++            }
++            checkMiniBoardMembers(spec.memberIds)
++          }
++          const stage = () => {
++            check()
++            const bindings = miniBoardBindings()
++            state.rooms[id] = room
++            bindings[key] = binding
++            return () => { delete state.rooms[id]; delete bindings[key] }
++          }
++          await saveMiniBoardState(lease, {
++            stage,
++            beforeCommit: check,
++            commit: () => {
++              state.rooms[id] = room
++              miniBoardBindings()[key] = binding
++              committed = true
++            },
++          })
++          const view = await readyMiniBoardRoom(room)
++          if (miniBoardBoundRoom(binding) !== room) {
++            throw miniBoardError('unconfirmed', 'The Mini Board room changed during initialization')
++          }
++          return { status: 'created', room: view }
++        } catch (error) {
++          if (id !== undefined && !committed && error?.cause?.published !== true) {
++            try {
++              await ctx.workspaceRegistry.archiveSession(id)
++            } catch (archiveError) {
++              rt.warn('ds-bot: could not archive unbound Mini Board Session %s: %s', id, archiveError)
++            }
++          }
++          if (committed && error?.code === 'mini-board/unavailable') {
++            throw miniBoardError('unconfirmed', 'The Mini Board room was published before the lease changed', error)
++          }
++          if (error?.code?.startsWith('mini-board/')) throw error
++          if (error?.code === 'ELOCKLOST' || rt.readOnly() !== undefined) {
++            throw miniBoardError('unavailable', 'Mini Board lost the team write lease', error)
++          }
++          throw miniBoardError('unconfirmed', 'Mini Board could not confirm room creation', error)
++        }
++      })
++    })
++  }
++
++  async function withMiniBoardFirstMessage(input, deliver) {
++    if (!input || typeof input !== 'object') throw miniBoardError('invalid', 'Mini Board first message is required')
++    const { taskId, groupId, requestId, text } = input
++    if (!isMiniBoardKey(taskId) || !isMiniBoardKey(groupId) || typeof text !== 'string' || !text.trim()
++      || requestId !== 'mini-board:' + taskId + ':' + groupId) {
++      throw miniBoardError('invalid', 'Invalid Mini Board first message or request ID')
++    }
++    return withMiniBoardTask(taskId, async () => {
++      const lease = await miniBoardWriteLease()
++      const binding = miniBoardBinding(taskId)
++      if (binding?.groupId !== groupId) throw miniBoardError('conflict', 'The room is not bound to this Mini Board task')
++      const room = miniBoardBoundRoom(binding)
++      const textHash = miniBoardHash(text)
++      const previous = binding.firstMessage
++      if (previous !== undefined && (previous?.requestId !== requestId || previous?.textHash !== textHash)) {
++        throw miniBoardError('conflict', 'The Mini Board request was already bound to a different message')
++      }
++      const check = () => {
++        if (miniBoardBinding(taskId) !== binding || miniBoardBoundRoom(binding) !== room) {
++          throw miniBoardError('unconfirmed', 'The Mini Board binding changed during message delivery')
++        }
++      }
++      const patch = { requestId, textHash }
++      const stage = previous === undefined ? () => {
++        check()
++        binding.firstMessage = patch
++        return () => { delete binding.firstMessage }
++      } : undefined
++      await saveMiniBoardState(lease, {
++        stage,
++        beforeCommit: check,
++        commit: previous === undefined ? () => { binding.firstMessage = patch } : undefined,
++      })
++      const beforePrompt = () => {
++        check()
++        try {
++          rt.assertTeamWriteLease(lease)
++        } catch (error) {
++          throw miniBoardError('unavailable', 'Mini Board lost the team write lease before dispatch', error)
++        }
++      }
++      beforePrompt()
++      return deliver({ groupId, requestId, text, beforePrompt, check })
++    })
++  }
++
+   async function addRoomTodo(id, text, by) {
+     const room = liveRoom(id)
+     if (room === undefined) throw new Error('Unknown group chat')
+@@ -2272,7 +2878,9 @@ export function install(rt) {
+     ensureWorkspace, keepTeamFolder, createSession, createBot, duplicateBot, updateBot, setFlags,
+     agentPresetRows, agentPresetFits: presetFits, botPresetOf, resolveOwnedPreset, presetProblem,
+     saveSection, reorderSections, reorderPinned, deleteSection,
+-    roomBusy, autoRoomName, retitleRoom, createRoom, updateRoom, deleteRoom, deletingRooms,
++    roomBusy, autoRoomName, retitleRoom, createRoom, updateRoom, deleteRoom, deleteRoomIfIdle, deletingRooms,
++    getRoomState, moveRoomToSection,
++    ensureMiniBoardRoom, withMiniBoardFirstMessage, miniBoardError,
+     addRoomTodo, setRoomTodoDone, removeRoomTodo, clearDoneRoomTodos,
+     setMain, deleteBot, bootstrap, releaseKickoff, greetingOut, holdKickoffAgain, clearSentKickoff, userWrote, userAnswered,
+   })
+diff --git a/src/host/rt-types.d.ts b/src/host/rt-types.d.ts
+index 393c3a7..6b9a165 100644
+--- a/src/host/rt-types.d.ts
++++ b/src/host/rt-types.d.ts
+@@ -168,6 +168,8 @@ export interface HostRuntime {
+   botPresetOf: any
+   /** @owner src/host/memory.js */
+   botShot: any
++  /** @owner src/host/broadcast-inbox.js */
++  broadcastInbox: any
+   /** @owner src/host/chat-index.js */
+   browseOwnChat: any
+   /** @owner src/host/browser.js */
+diff --git a/src/host/store.js b/src/host/store.js
+index ca4b056..e6fed71 100644
+--- a/src/host/store.js
++++ b/src/host/store.js
+@@ -385,6 +385,7 @@ export function install(rt) {
+     return changed
+   }
+ 
++  state.miniBoardRooms = {}
+   const EMPTY = JSON.stringify(state)
+   // The other dsh host that holds state.lock while this one only reads (see home-lock.js);
+   // undefined while this host may write.
+@@ -466,6 +467,28 @@ export function install(rt) {
+     return `The Bot team in ${home} is open in another dsh (Web or Desktop, ${where}). This window shows the team but cannot change it; close the other one and reload.`
+   }
+ 
++  // Automation trust ledger (local patch, dsh-mini-board t_ecebf9be). Every load /
++  // adopt read path records here what the state file actually was. This matters
++  // because a corrupted document is backed up and then silently replaced by a
++  // fresh empty version-1 state during `load`: afterwards the file looks valid and
++  // `stuck` stays clear, so no later disk check can tell "loaded a real team" from
++  // "recovered from corruption". The roster automation surface only certifies an
++  // authoritative `missing` on top of a trusted ledger.
++  let automationTrust = { trusted: false, code: 'state-not-loaded' }
++  const markAutomationTrust = (trusted, code) => {
++    automationTrust = trusted === true
++      ? { trusted: true, code: null }
++      : { trusted: false, code: code ?? 'state-untrusted' }
++  }
++  // One-shot recovery flag (restart closure, t_ecebf9be): the synchronous corrupt
++  // branch of `readFileState` sets it and the `adopt` call that immediately follows
++  // consumes it, persisting `recoveredFromCorrupt: true` into the state JSON so ANY
++  // host that later loads the recovered file — not just the one that recovered it —
++  // knows its content was never loaded from the real team. Async reads carry the
++  // same signal on the snapshot (`corruptRecovery`); the adopting caller sets the
++  // flag right before `adopt`, so a stale/discarded snapshot never sets it.
++  let corruptRecoveryPending = false
++
+   // Synchronous on purpose: the saved team and the session indexes built from it
+   // exist before the first tool or shell env call can resolve a Session.
+   const readFileState = () => {
+@@ -476,9 +499,11 @@ export function install(rt) {
+       seen = stamp()
+       if (error?.code === 'ENOENT') {
+         stuck = undefined
++        markAutomationTrust(true) // Genuinely fresh team: the empty state is authoritative.
+         return undefined
+       }
+       stuck = error?.code ?? error?.message ?? String(error)
++      markAutomationTrust(false, error?.code ?? 'state-untrusted')
+       warn('ds-bot: unreadable state %s: %s', statePath, error)
+       return undefined
+     }
+@@ -487,6 +512,11 @@ export function install(rt) {
+     try {
+       parsed = JSON.parse(contents)
+     } catch (error) {
++      // Whatever the backup does next, this document was corrupted and the load
++      // recovers into a fresh empty state — record it before the file is replaced,
++      // and flag the recovery so `adopt` persists the marker into the new state.
++      markAutomationTrust(false, 'state-corrupt')
++      corruptRecoveryPending = true
+       const backup = `${statePath}.broken-${Date.now()}`
+       try {
+         copyFileSync(statePath, backup)
+@@ -500,9 +530,15 @@ export function install(rt) {
+     }
+     if (parsed?.version === 1) {
+       stuck = undefined
++      // A document carrying the corruption-recovery marker was written by a host
++      // that recovered from a broken file: its content is NOT the real team, so
++      // this host must treat the state as untrusted too (restart closure).
++      if (parsed.recoveredFromCorrupt === true) markAutomationTrust(false, 'state-corrupt')
++      else markAutomationTrust(true)
+       return parsed
+     }
+     stuck = 'saved by a newer DS Bot; update DS Bot'
++    markAutomationTrust(false, 'state-version-unsupported')
+     return undefined
+   }
+   // Side-effect-free async snapshot read: reads contents and stat from the SAME opened
+@@ -518,7 +554,11 @@ export function install(rt) {
+       nextSeen = formatStamp(await fh.stat())
+     } catch (error) {
+       if (error?.code === 'ENOENT') {
+-        return { state: undefined, seen: '', stuck: undefined }
++        // Genuinely fresh team: the empty state is authoritative. The trust
++        // conclusion travels WITH the snapshot (never touches the global ledger
++        // here): a stale or discarded read must not be able to pollute it, so it
++        // is published only by the callers that actually adopt the snapshot.
++        return { state: undefined, seen: '', stuck: undefined, trust: { trusted: true, code: null } }
+       }
+       nextSeen = await stampAsync()
+       return {
+@@ -526,6 +566,7 @@ export function install(rt) {
+         seen: nextSeen,
+         stuck: error?.code ?? error?.message ?? String(error),
+         readError: error,
++        trust: { trusted: false, code: error?.code ?? 'state-untrusted' },
+       }
+     } finally {
+       await fh?.close().catch(() => {})
+@@ -534,31 +575,50 @@ export function install(rt) {
+     try {
+       parsed = JSON.parse(contents)
+     } catch (error) {
+-      return { state: undefined, seen: nextSeen, stuck: undefined, brokenError: error }
++      return {
++        state: undefined,
++        seen: nextSeen,
++        stuck: undefined,
++        brokenError: error,
++        trust: { trusted: false, code: 'state-corrupt' },
++        corruptRecovery: true,
++      }
+     }
+     if (parsed?.version === 1) {
+-      return { state: parsed, seen: nextSeen, stuck: undefined }
++      return {
++        state: parsed,
++        seen: nextSeen,
++        stuck: undefined,
++        trust: parsed.recoveredFromCorrupt === true
++          ? { trusted: false, code: 'state-corrupt' }
++          : { trusted: true, code: null },
++      }
++    }
++    return {
++      state: undefined,
++      seen: nextSeen,
++      stuck: 'saved by a newer DS Bot; update DS Bot',
++      trust: { trusted: false, code: 'state-version-unsupported' },
+     }
+-    return { state: undefined, seen: nextSeen, stuck: 'saved by a newer DS Bot; update DS Bot' }
+   }
+   const prepareReadStateAsync = async (snapshot) => {
+     if (snapshot.readError !== undefined) {
+       warn('ds-bot: unreadable state %s: %s', statePath, snapshot.readError)
+-      return { state: undefined, seen: snapshot.seen, stuck: snapshot.stuck }
++      return { state: undefined, seen: snapshot.seen, stuck: snapshot.stuck, trust: snapshot.trust }
+     }
+     if (snapshot.brokenError !== undefined) {
+       const backup = `${statePath}.broken-${Date.now()}`
+       try {
+         await copyFile(statePath, backup)
+         warn('ds-bot: unreadable state %s: %s; backed up as %s', statePath, snapshot.brokenError, backup)
+-        return { state: undefined, seen: snapshot.seen, stuck: undefined }
++        return { state: undefined, seen: snapshot.seen, stuck: undefined, trust: snapshot.trust, corruptRecovery: true }
+       } catch (copyError) {
+         const nextStuck = copyError?.code ?? copyError?.message ?? snapshot.brokenError?.message ?? String(snapshot.brokenError)
+         warn('ds-bot: unreadable state %s: %s; backup failed: %s', statePath, snapshot.brokenError, copyError)
+-        return { state: undefined, seen: snapshot.seen, stuck: nextStuck }
++        return { state: undefined, seen: snapshot.seen, stuck: nextStuck, trust: snapshot.trust, corruptRecovery: true }
+       }
+     }
+-    return { state: snapshot.state, seen: snapshot.seen, stuck: snapshot.stuck }
++    return { state: snapshot.state, seen: snapshot.seen, stuck: snapshot.stuck, trust: snapshot.trust }
+   }
+ 
+   // Fill `state` from the saved file and bring an older team up to date. Returns the
+@@ -581,6 +641,18 @@ export function install(rt) {
+     const hadCapabilities = parsed !== null && parsed !== undefined && Object.hasOwn(parsed, 'capabilities')
+     for (const key of Object.keys(state)) delete state[key]
+     Object.assign(state, JSON.parse(EMPTY), parsed ?? {})
++    // Corruption-recovery marker (local patch, t_ecebf9be): persisted inside the
++    // state JSON so ANY host that loads a recovered state — not just the host that
++    // performed the recovery — knows this content was never loaded from the real
++    // file (restart closure). The wipe+rebuild above already drops a stale marker,
++    // so a clean adopt never carries it: a fresh start (no file), a trusted
++    // marker-free version-1 document, or an explicit manual repair that replaces
++    // the file all restore trust; every ordinary `save()` keeps the marker because
++    // it serializes `state` as-is until one of those clean loads happens.
++    if (corruptRecoveryPending === true || parsed?.recoveredFromCorrupt === true) {
++      state.recoveredFromCorrupt = true
++    }
++    corruptRecoveryPending = false
+     let migrated = !hadCapabilities
+     if (state.lastSeenVersion !== undefined) {
+       const cleanVersion = cleanSemver(state.lastSeenVersion)
+@@ -1106,7 +1178,12 @@ export function install(rt) {
+       const next = await prepareReadStateAsync(await readFileStateAsync())
+       seen = next.seen
+       stuck = next.stuck
++      // Publish this snapshot's trust conclusion together with its adoption (and
++      // carry its recovery signal into `adopt`): a discarded read never reaches
++      // here, so it can never pollute the global ledger.
++      if (next.corruptRecovery === true) corruptRecoveryPending = true
+       const { foldedOpenParts } = adopt(next.state)
++      if (next.trust !== undefined) automationTrust = next.trust
+       notifyStoreSync()
+       const storageMigrated = !stopped && stuck === undefined && readOnly() === undefined ? await runStorageMigrations() : false
+       return foldedOpenParts || storageMigrated
+@@ -1193,7 +1270,11 @@ export function install(rt) {
+           if (adopting === undefined && !stopped && lockEpoch === epochBefore && readOnly() === readOnlyBefore) {
+             seen = next.seen
+             stuck = next.stuck
++            // Adopted snapshot only: publish its trust conclusion with it, so a
++            // snapshot abandoned by a stale guard never touches the ledger.
++            if (next.corruptRecovery === true) corruptRecoveryPending = true
+             adopt(next.state)
++            if (next.trust !== undefined) automationTrust = next.trust
+             synced = true
+           }
+         }
+@@ -1830,9 +1911,33 @@ export function install(rt) {
+     groupSessionsOf, hasGroupVaultHistory, roomsOf, dropGroupSession, retireGroupSession, findBot, findRooms, isAdminOf,
+   })
+ 
++  // Call-time trust-ledger reader for the roster automation surface (dsh-mini-board
++  // t_ecebf9be): tells the room-automation entry points whether the current in-memory
++  // state was loaded from verifiably good version-1 data (or is a genuine fresh start)
++  // versus recovered from corruption, an unsupported version, or an unreadable file.
++  rt.automationStateTrust = () => automationTrust
++
+   if (typeof ctx.provide === 'function') {
+     ctx.provide('dsBotRoster', Object.freeze({
+       botOf: id => (typeof id === 'string' && botOf(id) !== undefined ? chatOf(id) : undefined),
++      // Room-automation surface for in-process plugins (dsh-mini-board t_ecebf9be).
++      // Delegated at call time so module install order (store → roster → groups)
++      // never matters; the roster module attaches these to `rt` during its install.
++      getRoomState: id => rt.getRoomState(id),
++      moveRoomToSection: (id, sectionName) => rt.moveRoomToSection(id, sectionName),
++      deleteRoomIfIdle: id => rt.deleteRoomIfIdle(id),
++      ensureMiniBoardRoom: async input => {
++        if (typeof rt.ensureMiniBoardRoom !== 'function') {
++          throw Object.assign(new Error('Mini Board room bridge is unavailable'), { code: 'mini-board/unavailable' })
++        }
++        return rt.ensureMiniBoardRoom(input)
++      },
++      sendMiniBoardFirstMessage: async input => {
++        if (typeof rt.sendMiniBoardFirstMessage !== 'function') {
++          throw Object.assign(new Error('Mini Board message bridge is unavailable'), { code: 'mini-board/unavailable' })
++        }
++        return rt.sendMiniBoardFirstMessage(input)
++      },
+     }))
+   }
+ }

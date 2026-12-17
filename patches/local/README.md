@@ -1,5 +1,20 @@
 # patches/local — 本地补丁参考副本（未提交，等 joy 验收后下达提交指令）
 
+## ds-bot@0.4.13.patch — 0.4.13 重基（2026-12-17，47 hunk / 10 文件全量干净应用）
+
+从线上 `~/.dsh/profiles/web/patches/ds-bot@0.4.12.patch`（含 t_ecebf9be 双锁续批、
+t_50332908 宿主桥接、t_7885130c 发送按钮 CSS 三条线成果）对 npm 原包 0.4.13 做
+`git apply` 重基：**47 个 hunk 全部干净落地，仅 1 处 offset 2 行，零冲突、零 fuzz 丢弃**。
+上游 0.4.13 只动了 `client.js` 与 `src/host/broadcast-inbox.js`，且未触及补丁锚点区域，
+说明双锁续批/宿主桥接/发送按钮修复均未被官方内置，补丁仍然必要。
+
+已落盘：profile `package.json` ds-bot → 0.4.13，`pnpm-workspace.yaml`
+`patchedDependencies` 键改为 `ds-bot@0.4.13: patches/ds-bot@0.4.13.patch`，
+`pnpm install` exit 0，安装树 `ds-bot@0.4.13_patch_hash=1bc3705f…`。
+校验：安装态与重基产物 `diff -rq` 零差异；`opacity:.4;cursor:default` 11 处、
+旧 `display:none!important` 0 处；host 5 文件齐全。
+
+
 ## ds-bot@0.4.12.patch — 双锁白名单自动续批（2026-12-14，joy 方案确认通过）
 
 ### 背景
