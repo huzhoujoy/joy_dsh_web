@@ -34,7 +34,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { TaskStore, VALID_STATUSES, GROUP_DISSOLVE_AFTER_MS, hasRealGroup, normalizeRoles, applyDefaultRoles, ROLE_KEYS, ROLE_LABELS } from './store.mjs';
+import { TaskStore, VALID_STATUSES, hasRealGroup, normalizeRoles, applyDefaultRoles, ROLE_KEYS, ROLE_LABELS } from './store.mjs';
 import { renderBoardHtml, buildTaskGoal, buildTaskNotice } from './ui.mjs';
 import { hostStatePath, readHostBotsFile, readHostRoomsFile, resolveDshHome } from './host-state.mjs';
 import { canonicalizeBotNames, extractBotNames } from './bot-roster.mjs';
@@ -44,7 +44,7 @@ import { createHumanStatusWatcher, DEFAULT_HUMAN_STATUS_FILE } from './human-sta
 import { createCrazyDispatcher } from './crazy-dispatcher.mjs';
 import { createLastAssigneeStore } from './last-assignee-store.mjs';
 // t_e1f64b57：看板设置（doing 并发 / 解散窗口 / 清理窗口，三项可配置、重启保留）。
-import { createBoardSettings } from './board-settings.mjs';
+import { createBoardSettings, settingsDaysToMs } from './board-settings.mjs';
 
 // schemastery 守卫式动态加载（2026-12-14 实测修复，参照 dsh-human-status commit
 // a8d4dd1e41）：link: 挂载的插件按仓库真实路径解析裸包名，而仓库 node_modules
@@ -885,11 +885,18 @@ export function apply(ctx, userConfig = {}) {
       } catch (err) {
         note('warn', '待移群重试阶段失败：' + (err instanceof Error ? err.message : String(err)));
       }
-      // ③ 超 3 天关联群自动解散（逐组错误隔离，锁内串行）。
+      // ③ 超期关联群自动解散（窗口可配置，默认 3 天；逐组错误隔离，锁内串行）。
+      // t_e1f64b57：设置损坏 → 本轮显式告警并跳过（绝不用默认值兜底掩盖损坏）；
+      // 窗口值巡检开始时读取，锁内重验再现取最新（等锁期间用户可能改窗口）。
+      const sweepSettingsOk = boardSettings.state().ok;
+      if (!sweepSettingsOk) {
+        note('warn', '看板设置损坏：本轮跳过关联群自动解散与 done 任务到期清理（在看板设置中重新保存以恢复）');
+      }
       try {
         const roster = rosterService;
-        if (roster) {
-          const { candidates, warnings } = store.dissolveCandidates();
+        if (roster && sweepSettingsOk) {
+          const dissolveAfterMs = settingsDaysToMs(boardSettings.get().groupDissolveAfterDays);
+          const { candidates, warnings } = store.dissolveCandidates(Date.now(), dissolveAfterMs);
           for (const warning of warnings) {
             if (warning.code === 'under-dissolve-window') continue;
             note('warn', '群解散扫描告警（' + warning.code + '）：' + warning.message);
@@ -899,8 +906,15 @@ export function apply(ctx, userConfig = {}) {
               await withGroupLock(candidate.groupId, async () => {
                 // 阻断 2 修复（2026-12-15，第 1 轮返修）：候选只是进锁前的快照。
                 // 锁内必须重新读取最新状态并重验全部解散资格（全部引用 done、
-                // doneAt 合法且非未来、最晚 doneAt 严格 > 3 天），任一不满足即放弃。
-                const recheck = store.dissolveCandidates(Date.now(), GROUP_DISSOLVE_AFTER_MS);
+                // doneAt 合法且非未来、最晚 doneAt 严格 > 解散窗口），任一不满足即放弃。
+                // t_e1f64b57：锁内现取最新配置（等锁期间窗口可能被修改）；设置若
+                // 在锁内变为损坏则显式跳过本次解散（绝不用巡检开始时的旧快照值）。
+                const latestSettings = boardSettings.get();
+                if (!latestSettings) {
+                  note('warn', '群 ' + candidate.groupId + ' 锁内重验时看板设置已损坏，跳过本次解散（在看板设置中重新保存，下轮巡检处理）');
+                  return;
+                }
+                const recheck = store.dissolveCandidates(Date.now(), settingsDaysToMs(latestSettings.groupDissolveAfterDays));
                 const alive = recheck.candidates.find((c) => c.groupId === candidate.groupId);
                 if (!alive) {
                   note('info', '群 ' + candidate.groupId + ' 锁内重验不再满足解散资格（等待锁期间状态已变化），跳过本次解散');
@@ -958,7 +972,8 @@ export function apply(ctx, userConfig = {}) {
                     note('warn', '归档确认回写失败（任务 ' + task.id + '，群 ' + candidate.groupId + '）：' + (err instanceof Error ? err.message : String(err)));
                   }
                 }
-                note('info', '已解散超过 3 天的关联群：' + candidate.groupId + (result.status === 'deleted' ? '（' + String(result.name ?? '') + '）' : '（宿主已无此群）'));
+                // t_e1f64b57：日志天数按锁内现取配置动态格式化（默认 3 天时与黄金断言文案兼容）。
+                note('info', '已解散超过 ' + latestSettings.groupDissolveAfterDays + ' 天的关联群：' + candidate.groupId + (result.status === 'deleted' ? '（' + String(result.name ?? '') + '）' : '（宿主已无此群）'));
               });
             } catch (err) {
               note('warn', '解散群 ' + candidate.groupId + ' 异常：' + (err instanceof Error ? err.message : String(err)) + '，下轮巡检重试');
@@ -968,13 +983,17 @@ export function apply(ctx, userConfig = {}) {
       } catch (err) {
         note('warn', '自动解散阶段失败：' + (err instanceof Error ? err.message : String(err)));
       }
-      // ④ 7 天清理（带独立保护）。
+      // ④ done 任务到期清理（窗口可配置，默认 7 天；带独立保护）。
+      // t_e1f64b57：设置损坏 → 跳过（本轮开头已显式告警，此处不重复）。
       try {
-        const swept = await withBoardGate(() => store.sweepExpiredDone());
-        if (swept.skippedInvalid.length > 0) {
-          note('warn', '以下 done 任务缺少可解析时间戳，已跳过清理：' + swept.skippedInvalid.join(', '));
+        if (sweepSettingsOk) {
+          const retentionDays = boardSettings.get().doneTaskRetentionDays;
+          const swept = await withBoardGate(() => store.sweepExpiredDone(settingsDaysToMs(retentionDays)));
+          if (swept.skippedInvalid.length > 0) {
+            note('warn', '以下 done 任务缺少可解析时间戳，已跳过清理：' + swept.skippedInvalid.join(', '));
+          }
+          if (swept.removed.length > 0) note('info', '已清理超过 ' + retentionDays + ' 天的 done 任务：' + swept.removed.join(', '));
         }
-        if (swept.removed.length > 0) note('info', '已清理超过 7 天的 done 任务：' + swept.removed.join(', '));
       } catch (err) {
         note('warn', 'done 任务清理失败：' + (err instanceof Error ? err.message : String(err)));
       }

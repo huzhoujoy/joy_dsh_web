@@ -277,14 +277,15 @@ function mockReq(method, url, body) {
   return req;
 }
 
-function makeCtx() {
+function makeCtx(over = {}) {
   const effectDisposers = [];
   const notes = [];
   const ctx = {
     inject: (_deps, cb) => {
       cb({
         webServer: { register: () => () => {} },
-        dsBotRoster: null,
+        // t_e1f64b57：C 节巡检测试注入假 roster（解散路径需要）；缺省 null 与 A 节一致。
+        dsBotRoster: over.roster || null,
         tools: { register: () => () => {} },
       });
     },
@@ -302,9 +303,9 @@ function makeCtx() {
   return { ctx, effectDisposers, notes };
 }
 
-async function makeBoardApi(userConfig = {}) {
+async function makeBoardApi(userConfig = {}, over = {}) {
   const dataFile = userConfig.dataFile || tmpDataFile();
-  const { ctx, effectDisposers, notes } = makeCtx();
+  const { ctx, effectDisposers, notes } = makeCtx(over);
   const api = apply(ctx, Object.assign({ dataFile }, userConfig));
   await new Promise((resolve) => setImmediate(resolve));
   const dispose = () => {
@@ -631,5 +632,170 @@ test('B4 apply 集成：设置文件损坏 → 调度器自动准入被闸门拦
     assert.equal(api.boardSettings.state().ok, true, '成功保存后损坏态清除');
     const auto2 = await api.crazyDispatcher.acquireSlot(makeBTask({ id: 't-b4', roles: B_ROLES }), { spec: { taskId: 't-b4' } });
     assert.equal(auto2.ok, true, '修复后自动准入恢复');
+  } finally { dispose(); }
+}));
+
+// ---------- C：解散/清理窗口可配置（t_e1f64b57） ----------
+
+const DAY = 24 * 60 * 60 * 1000;
+
+// 记录调用的假 dsBotRoster（沿用 group-done-lifecycle 惯例；解散路径需要三方法齐全）。
+function makeCRoster(overrides = {}) {
+  const calls = { getRoomState: [], moveRoomToSection: [], deleteRoomIfIdle: [] };
+  const roster = {
+    async getRoomState(groupId) {
+      calls.getRoomState.push(groupId);
+      return { status: 'present', room: { id: groupId, name: '群 ' + groupId, sectionId: null, sectionName: null, active: true } };
+    },
+    async moveRoomToSection(groupId, sectionName) {
+      calls.moveRoomToSection.push([groupId, sectionName]);
+      return { status: 'moved', room: { id: groupId, name: '群 ' + groupId, sectionId: 'sec_done', sectionName: 'done', active: true } };
+    },
+    async deleteRoomIfIdle(groupId) {
+      calls.deleteRoomIfIdle.push(groupId);
+      return { status: 'deleted', id: groupId, name: '群 ' + groupId, deletedAt: new Date().toISOString() };
+    },
+    ...overrides,
+  };
+  return { roster, calls };
+}
+
+// done 任务 + 真实群（直接落盘构造，沿用 group-done-lifecycle 惯例）。
+function makeCDoneTask(overrides = {}) {
+  const now = new Date().toISOString();
+  return Object.assign({
+    id: 't_c1', title: '窗口配置任务', description: '', status: 'done',
+    assignee: 'Chief', roles: { owner: ['Chief'], rd: [], qa: [] },
+    group: { id: 'grp_c1', name: '任务群 C', status: 'created', url: '', members: ['Chief'], goalSent: true },
+    groupId: 'grp_c1', source: 'ui', result: '已完成', dispatchStatus: 'idle',
+    doneAt: now, groupSeenAt: now, groupArchived: false, createdAt: now, updatedAt: now,
+  }, overrides);
+}
+
+// 预置设置文件（apply 前写入 → 构造期即加载生效值）。
+function writeCSettings(dataFile, values) {
+  fs.writeFileSync(path.join(path.dirname(dataFile), 'board-settings.json'),
+    JSON.stringify(Object.assign({ version: BOARD_SETTINGS_VERSION }, values), null, 2), 'utf8');
+}
+
+test('C1 解散窗口可配置：默认 3 天 done 2 天前不解散；配置 1 天后解散且日志按配置天数', async () => withHostHome(async () => {
+  // 第一幕：缺省设置（无文件）→ done 2 天前未满 3 天窗口 → 不解散。
+  {
+    const dataFile = tmpDataFile();
+    fs.writeFileSync(dataFile, JSON.stringify([
+      makeCDoneTask({ id: 't_c1a', groupId: 'grp_c_a', group: { id: 'grp_c_a', name: '群 A', status: 'created' }, doneAt: new Date(Date.now() - 2 * DAY).toISOString() }),
+    ], null, 2), 'utf8');
+    const { roster, calls } = makeCRoster();
+    const { api, dispose } = await makeBoardApi({ dataFile }, { roster });
+    try {
+      await settleInitialSweep(api);
+      assert.deepEqual(calls.deleteRoomIfIdle, [], '默认 3 天窗口：done 2 天前不解散');
+      assert.ok(api.store.get('t_c1a'), '任务保留');
+    } finally { dispose(); }
+  }
+  // 第二幕：配置 1 天 → 同样数据成为候选并解散，日志按配置天数动态。
+  {
+    const dataFile = tmpDataFile();
+    fs.writeFileSync(dataFile, JSON.stringify([
+      makeCDoneTask({ id: 't_c1b', groupId: 'grp_c_b', group: { id: 'grp_c_b', name: '群 B', status: 'created' }, doneAt: new Date(Date.now() - 2 * DAY).toISOString() }),
+    ], null, 2), 'utf8');
+    writeCSettings(dataFile, { crazyMaxConcurrent: 3, groupDissolveAfterDays: 1, doneTaskRetentionDays: 7 });
+    const { roster, calls } = makeCRoster();
+    const { api, notes, dispose } = await makeBoardApi({ dataFile }, { roster });
+    try {
+      await settleInitialSweep(api);
+      assert.deepEqual(calls.deleteRoomIfIdle, ['grp_c_b'], '1 天窗口：done 2 天前严格超过窗口 → 解散');
+      assert.equal(api.store.get('t_c1b').groupArchived, true, '解散成功后权威归档');
+      assert.ok(notes.some(([level, m]) => level === 'info' && m.includes('已解散超过 1 天')), '日志按配置天数动态格式化');
+    } finally { dispose(); }
+  }
+}));
+
+test('C2 清理窗口可配置：默认 7 天 done 5 天前保留；配置 3 天后清理且日志按配置天数', async () => withHostHome(async () => {
+  const dataFile = tmpDataFile();
+  const oldDone = new Date(Date.now() - 5 * DAY).toISOString();
+  fs.writeFileSync(dataFile, JSON.stringify([
+    // 无真实群：不走解散路径，纯验清理窗口。
+    makeCDoneTask({ id: 't_c2', groupId: '', group: null, doneAt: oldDone, updatedAt: oldDone, createdAt: oldDone }),
+  ], null, 2), 'utf8');
+  const { roster, calls } = makeCRoster();
+  const { api, notes, dispose } = await makeBoardApi({ dataFile }, { roster });
+  try {
+    await settleInitialSweep(api);
+    assert.ok(api.store.get('t_c2'), '默认 7 天窗口：done 5 天前保留');
+    const putRes = mockRes();
+    await api.handlePluginRequest(mockReq('PUT', '/api/settings',
+      { crazyMaxConcurrent: 3, groupDissolveAfterDays: 3, doneTaskRetentionDays: 3 }), putRes);
+    assert.equal(putRes.statusCode, 200);
+    await api.runMaintenanceSweep();
+    assert.equal(api.store.get('t_c2'), null, '3 天窗口：done 5 天前 >= 窗口 → 清理（store.get 未命中返回 null）');
+    assert.deepEqual(calls.deleteRoomIfIdle, [], '无群任务绝不走解散路径');
+    assert.ok(notes.some(([level, m]) => level === 'info' && m.includes('已清理超过 3 天')), '清理日志按配置天数动态格式化');
+  } finally { dispose(); }
+}));
+
+test('C3 设置损坏 → 巡检跳过解散与清理并显式告警；PUT 恢复后照常执行', async () => withHostHome(async () => {
+  const dataFile = tmpDataFile();
+  fs.writeFileSync(dataFile, JSON.stringify([
+    makeCDoneTask({ id: 't_c3', groupId: 'grp_c3', group: { id: 'grp_c3', name: '群 C', status: 'created' }, doneAt: new Date(Date.now() - 6 * DAY).toISOString() }),
+  ], null, 2), 'utf8');
+  // 损坏文件先于 apply 写入 → 构造期 ok=false。
+  fs.writeFileSync(path.join(path.dirname(dataFile), 'board-settings.json'), '{ 损坏', 'utf8');
+  const { roster, calls } = makeCRoster();
+  const { api, notes, dispose } = await makeBoardApi({ dataFile }, { roster });
+  try {
+    await settleInitialSweep(api);
+    // 损坏：done 6 天前在默认 3 天窗口下本是候选，但必须跳过（绝不用默认值兜底执行）。
+    assert.deepEqual(calls.deleteRoomIfIdle, [], '设置损坏：跳过自动解散');
+    assert.ok(api.store.get('t_c3'), '设置损坏：任务保留');
+    assert.ok(notes.some(([level, m]) => level === 'warn' && m.includes('看板设置损坏')), '显式告警，绝不静默跳过');
+    // PUT 恢复 → 下轮巡检照常解散（6 天 > 默认 3 天窗口）。
+    const putRes = mockRes();
+    await api.handlePluginRequest(mockReq('PUT', '/api/settings',
+      { crazyMaxConcurrent: 3, groupDissolveAfterDays: 3, doneTaskRetentionDays: 7 }), putRes);
+    assert.equal(putRes.statusCode, 200);
+    await api.runMaintenanceSweep();
+    assert.deepEqual(calls.deleteRoomIfIdle, ['grp_c3'], '设置恢复后解散恢复');
+    assert.equal(api.store.get('t_c3').groupArchived, true);
+  } finally { dispose(); }
+}));
+
+test('C4 锁内重验现取最新配置：等锁期间调高窗口 → 本轮跳过；下轮仍按新值', async () => withHostHome(async () => {
+  const dataFile = tmpDataFile();
+  fs.writeFileSync(dataFile, JSON.stringify([
+    makeCDoneTask({ id: 't_c4', groupId: 'grp_c4', group: { id: 'grp_c4', name: '群 D', status: 'created' }, doneAt: new Date(Date.now() - 2 * DAY).toISOString() }),
+  ], null, 2), 'utf8');
+  // 初始窗口 99 天：启动轮候选扫描无候选（done 2 天前远未到期），任务保留。
+  writeCSettings(dataFile, { crazyMaxConcurrent: 3, groupDissolveAfterDays: 99, doneTaskRetentionDays: 7 });
+  const { roster, calls } = makeCRoster();
+  const { api, notes, dispose } = await makeBoardApi({ dataFile }, { roster });
+  try {
+    await settleInitialSweep(api);
+    assert.deepEqual(calls.deleteRoomIfIdle, []);
+    // 降窗到 1 天 → done 2 天前成为候选。
+    const putRes = mockRes();
+    await api.handlePluginRequest(mockReq('PUT', '/api/settings',
+      { crazyMaxConcurrent: 3, groupDissolveAfterDays: 1, doneTaskRetentionDays: 7 }), putRes);
+    assert.equal(putRes.statusCode, 200);
+    // 包装候选扫描：首次（外层）扫描返回后立即把窗口调高到 99 天。
+    // 锁回调经 prev.then 排队，FIFO 必然晚于 set() 的发布微任务 → 锁内必取到 99 天。
+    const realDissolve = api.store.dissolveCandidates.bind(api.store);
+    let fired = false;
+    api.store.dissolveCandidates = (...args) => {
+      const result = realDissolve(...args);
+      if (!fired) {
+        fired = true;
+        void api.boardSettings.set({ crazyMaxConcurrent: 3, groupDissolveAfterDays: 99, doneTaskRetentionDays: 7 });
+      }
+      return result;
+    };
+    await api.runMaintenanceSweep();
+    assert.deepEqual(calls.deleteRoomIfIdle, [], '锁内窗口调高 → 重验不再满足资格，跳过解散');
+    assert.ok(api.store.get('t_c4'), '任务保留');
+    assert.notEqual(api.store.get('t_c4').groupArchived, true, '未归档');
+    assert.ok(notes.some(([level, m]) => level === 'info' && m.includes('锁内重验不再满足解散资格')), '跳过有显式日志');
+    // 下轮：窗口保持 99 天 → 外层扫描即无候选（包装器不再变更）。
+    await api.runMaintenanceSweep();
+    assert.deepEqual(calls.deleteRoomIfIdle, [], '下轮按新值：99 天窗口绝不解散');
   } finally { dispose(); }
 }));

@@ -596,7 +596,10 @@ export class TaskStore {
       // 阻断 1 修复（2026-12-15，第 1 轮返修）：共享群解散按「最晚 doneAt」判定——
       // 全部引用都严格超过窗口才解散；任一引用未满窗口则整组顺延。
       if (nowMs - latestDoneMs <= afterMs) {
-        warnings.push({ id: doneRefs[0].id, code: 'under-dissolve-window', message: '群 ' + groupId + ' 关联任务 done 未满 3 天，顺延解散' });
+        // t_e1f64b57：窗口可配置（afterMs 由调用方传入）——告警文案按窗口动态换算，
+        // 默认 3 天（GROUP_DISSOLVE_AFTER_MS）时输出与改动前逐字相同。
+        const afterDays = Math.round(afterMs / (24 * 60 * 60 * 1000));
+        warnings.push({ id: doneRefs[0].id, code: 'under-dissolve-window', message: '群 ' + groupId + ' 关联任务 done 未满 ' + afterDays + ' 天，顺延解散' });
         continue;
       }
       candidates.push({
