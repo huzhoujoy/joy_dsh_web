@@ -1,7 +1,7 @@
 /** Behavior of the /api browser-trust fence (rebinding + cross-site defense). */
 
 import { describe, expect, it } from 'vitest'
-import { assertTrustedAuthority, isTrustedApiRequest } from '../src/api-request-trust.ts'
+import { assertTrustedAuthority, hasRequestCredential, isLoopbackAuthorityRequest, isTrustedApiRequest } from '../src/api-request-trust.ts'
 
 function request(headers: Record<string, string | undefined>): { headers: Record<string, string | undefined> } {
   return { headers }
@@ -157,5 +157,28 @@ describe('isTrustedApiRequest', () => {
     expect(isTrustedApiRequest(request({ ...markers, host: 'bad host' }), [])).toBe(false)
     expect(isTrustedApiRequest(request({ ...markers, host: '127.0.0.999' }), [])).toBe(false)
     expect(isTrustedApiRequest(request({ ...markers, host: '128.0.0.1' }), [])).toBe(false)
+  })
+
+  it('isLoopbackAuthorityRequest matches loopback spellings only, ignoring the Origin fence', () => {
+    for (const host of ['localhost', 'localhost:3080', '127.0.0.1', '127.8.9.10:80', '[::1]', '[::1]:3080', 'LOCALHOST:3080']) {
+      expect(isLoopbackAuthorityRequest(request({ host })), host).toBe(true)
+    }
+    for (const host of ['harness.example', '10.1.2.3', '128.0.0.1', '127.0.0.999', 'evil.example:3080']) {
+      expect(isLoopbackAuthorityRequest(request({ host })), host).toBe(false)
+    }
+    expect(isLoopbackAuthorityRequest(request({}))).toBe(false)
+    // Origin or cross-site markers do not move this classification; the fence
+    // that still rejects them is checked separately before the short-circuit.
+    expect(isLoopbackAuthorityRequest(request({ host: '127.0.0.1:3080', origin: 'http://evil.example' }))).toBe(true)
+    expect(isLoopbackAuthorityRequest({ headers: new Headers({ host: 'localhost' }) })).toBe(true)
+  })
+
+  it('hasRequestCredential reports only a present, non-empty Cookie or Authorization header', () => {
+    expect(hasRequestCredential(request({ host: 'localhost' }))).toBe(false)
+    expect(hasRequestCredential(request({ host: 'localhost', cookie: '' }))).toBe(false)
+    expect(hasRequestCredential(request({ host: 'localhost', cookie: '   ' }))).toBe(false)
+    expect(hasRequestCredential(request({ host: 'localhost', cookie: 'dsh-auth=abc' }))).toBe(true)
+    expect(hasRequestCredential(request({ host: 'localhost', authorization: 'Bearer token' }))).toBe(true)
+    expect(hasRequestCredential({ headers: new Headers({ cookie: 'dsh-auth=abc' }) })).toBe(true)
   })
 })

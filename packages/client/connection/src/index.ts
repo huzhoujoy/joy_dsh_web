@@ -90,6 +90,7 @@ function assertImageBodyCapacity(ctx: Context, maxRequestBodyBytes: number): voi
 export const inject: string[] = []
 
 export type { ConnectionConfig } from './types.ts'
+export type { ConnectionRecoveryConfig } from './recovery-config.ts'
 
 /** Host request limits and trusted authorities; `recovery` is synced to the browser. */
 export const Config: z<Omit<ConnectionConfig, 'recovery'> & { recovery?: ConnectionRecoveryConfig }, ConnectionConfig> = z.object({

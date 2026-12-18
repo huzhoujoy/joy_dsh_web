@@ -161,16 +161,19 @@ it('withdraws a dependent Connection before its authentication service leaves', 
   roots.push(ctx)
   const service = ctx.plugin(ConnectionAuthentication)
   await service.await()
+  // A non-loopback trusted host keeps the request on the provider path:
+  // loopback authorities are admitted without a browser credential.
   const consumer = ctx.plugin({
     inject: ['connection.authentication'],
-    apply(owner: Context) { new HostConnectionService(owner, []) },
+    apply(owner: Context) { new HostConnectionService(owner, ['harness.example']) },
   })
   await consumer.await()
   const connection = ctx.connection
   const peer = new Peer(ctx, { principal: { kind: 'owner' } })
   ctx['connection.authentication'].register({ authenticate: () => peer })
-  expect(connection.admit(request)).toEqual({ peer })
+  const trustedRequest = { headers: { host: 'harness.example' } }
+  expect(connection.admit(trustedRequest)).toEqual({ peer })
   await service.dispose()
   expect(ctx.get('connection')).toBeUndefined()
-  expect(connection.admit(request)).toEqual({ rejection: 401 })
+  expect(connection.admit(trustedRequest)).toEqual({ rejection: 401 })
 })
