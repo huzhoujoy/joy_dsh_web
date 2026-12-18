@@ -1,28 +1,18 @@
 /**
- * @deepseek-ai/dsh-host-frontend-static — SPA dist server over the webserver
- * fallback seat: a webserver resource serving the built frontend directory
- * with explicit index entry points. A readable index renders at the dist root
- * and configured index path; missing paths return 404, traversal outside the
- * dist root is 403, unknown extensions ship as octet-stream, and non-GET/HEAD
- * is 405. An HTTP index request first passes Connection's browser
- * authentication and renders for its admitted Peer; an in-process read renders
- * for the Peer its caller admitted. Both renders go through the webserver's
- * index render (structured injection rows, then raw taps). Non-index assets
- * stay public; every file other than the index carries a weak ETag with
- * `cache-control: no-cache` and answers a matching `If-None-Match` with 304,
- * while the index carries no cache headers. The dist location is workspace
- * knowledge of the composing application, so `distIndex` is typically
- * supplied through a `!!js` expression, never hardcoded by a deployment.
+ * Serves public assets with conditional caching. Render the index for the admitted Peer without caching
+ * it. HTTP requests require browser authentication and in-process callers supply the Peer.
+ * @see [What the server enforces](../README.md#what-the-server-enforces)
  * @module @deepseek-ai/dsh-host-frontend-static
  */
 
 import { createHash } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
+import { readFile, stat } from 'node:fs/promises'
 import { dirname, extname, join, normalize, resolve, sep } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type { PeerScope } from '@deepseek-ai/dsh-client-connection'
 import type {} from '@deepseek-ai/dsh-host-webserver'
+import { AssetCache, cacheControlFor } from './asset-cache.ts'
 
 /** Stable Cordis plugin name. */
 export const name = 'frontend-static'
@@ -41,6 +31,9 @@ export const Config: z<Config> = z.object({
 })
 
 const HTML_MIME = 'text/html; charset=utf-8'
+
+/** Dist files retained for repeat loads; roughly four packed client bundles fit below it. */
+const assetCache = new AssetCache(64 * 1024 * 1024)
 
 const MIME: Record<string, string> = {
   '.html': HTML_MIME,
@@ -106,11 +99,29 @@ async function serveStatic(
       body = renderIndex(html)
       headers = { 'content-type': HTML_MIME }
     } else {
-      body = await readFile(target)
+      const info = await stat(target)
+      const cacheControl = cacheControlFor(target)
+      const identity = { size: info.size, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs }
+      const hit = assetCache.get(target, identity)
+      if (hit !== undefined) {
+        const cached = {
+          'content-type': MIME[extname(target)] ?? 'application/octet-stream',
+          'cache-control': cacheControl,
+          etag: hit.etag,
+        }
+        if (request.headers.get('if-none-match') === hit.etag) return new Response(null, { status: 304, headers: cached })
+        return request.method === 'HEAD'
+          ? new Response(null, { status: 200, headers: cached })
+          : new Response(bytesBody(hit.bytes), { status: 200, headers: cached })
+      }
+      const bytes = await readFile(target)
       // Weak: gzip changes the transferred bytes.
-      const cache = { 'cache-control': 'no-cache', etag: `W/"${createHash('sha1').update(body).digest('base64url')}"` }
+      const etag = `W/"${createHash('sha1').update(bytes).digest('base64url')}"`
+      assetCache.retain(target, { bytes, etag, ...identity })
+      const cache = { 'cache-control': cacheControl, etag }
       if (request.headers.get('if-none-match') === cache.etag) return new Response(null, { status: 304, headers: cache })
       headers = { 'content-type': MIME[extname(target)] ?? 'application/octet-stream', ...cache }
+      body = bytes
     }
   } catch (error) {
     // Only absent or non-file targets are 404; other filesystem failures reach

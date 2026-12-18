@@ -25,12 +25,14 @@ const heldIndex = vi.hoisted(() => ({
   path: undefined as string | undefined,
   entered: undefined as (() => void) | undefined,
   release: undefined as Promise<undefined> | undefined,
+  reads: new Map<string, number>(),
 }))
 vi.mock('node:fs/promises', async (importOriginal) => {
   const original = await importOriginal<typeof import('node:fs/promises')>()
   return {
     ...original,
     readFile: async (...args: Parameters<typeof original.readFile>) => {
+      if (typeof args[0] === 'string') heldIndex.reads.set(args[0], (heldIndex.reads.get(args[0]) ?? 0) + 1)
       if (args[0] === heldIndex.path) {
         heldIndex.entered?.()
         await heldIndex.release
@@ -47,6 +49,7 @@ afterEach(async () => {
   heldIndex.path = undefined
   heldIndex.entered = undefined
   heldIndex.release = undefined
+  heldIndex.reads.clear()
   await context?.fiber.dispose()
   context = undefined
   if (root !== undefined) await rm(root, { recursive: true, force: true })
@@ -61,6 +64,8 @@ async function loadComposition(): Promise<Context> {
   const distIndex = join(dist, 'index.html')
   await writeFile(distIndex, '<head></head><body>shell</body>')
   await writeFile(join(dist, 'app.js'), 'export {}')
+  await mkdir(join(dist, 'assets'))
+  await writeFile(join(dist, 'assets', 'index-DhwETCdw.js'), 'console.log("bundled")')
   await writeFile(join(dist, 'preview.html'), '<body>preview</body>')
   await writeFile(join(dist, 'blob.bin'), 'BLOB')
   await writeFile(join(dist, 'manifest.webmanifest'), '{}')
@@ -171,6 +176,30 @@ describe('real Loader composition', () => {
     })
     await writeFile(join(root!, 'dist', 'app.js'), 'export const rebuilt = true')
     expect(await request(port, '/app.js')).toMatchObject({ status: 200, body: 'export const rebuilt = true' })
+
+    // A build-hashed bundle is immutable across reloads, so the browser stops
+    // revalidating it; an unhashed entry keeps revalidating.
+    const bundlePath = join(root!, 'dist', 'assets', 'index-DhwETCdw.js')
+    const bundleUrl = `http://127.0.0.1:${String(port)}/assets/index-DhwETCdw.js`
+    const firstRead = await fetch(bundleUrl)
+    expect(firstRead.status).toBe(200)
+    expect(firstRead.headers.get('cache-control')).toBe('public, max-age=31536000, immutable')
+    expect(await firstRead.text()).toBe('console.log("bundled")')
+    const bundleEtag = firstRead.headers.get('etag')
+    if (bundleEtag === null) throw new Error('frontend-static test: the bundle carried no ETag')
+    expect((await fetch(`http://127.0.0.1:${String(port)}/app.js`)).headers.get('cache-control')).toBe('no-cache')
+    // The retained copy serves the conditional request without re-reading.
+    expect((await fetch(bundleUrl, { headers: { 'if-none-match': bundleEtag } })).status).toBe(304)
+    // A repeat load answers from memory: one read and one hash for the bundle,
+    // not one per request.
+    expect(heldIndex.reads.get(bundlePath)).toBe(1)
+    expect((await fetch(bundleUrl)).status).toBe(200)
+    expect(heldIndex.reads.get(bundlePath)).toBe(1)
+    // A rewrite invalidates the retained copy even when the size does not move.
+    await writeFile(bundlePath, 'console.log("rebuilt")')
+    const rebuiltRead = await fetch(bundleUrl)
+    expect(await rebuiltRead.text()).toBe('console.log("rebuilt")')
+    expect(rebuiltRead.headers.get('etag')).not.toBe(bundleEtag)
 
     // Unknown extension ships as octet-stream.
     expect(await request(port, '/blob.bin')).toMatchObject({ status: 200, type: 'application/octet-stream', body: 'BLOB' })
