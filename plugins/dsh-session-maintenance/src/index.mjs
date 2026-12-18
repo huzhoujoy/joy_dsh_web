@@ -8,8 +8,26 @@ function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
+/** Add the newest `keepRecent` Segments of one chat scope, so recent switching stays warm. */
+function protectRecentSegments(segments, keepRecent, ids) {
+  if (!Array.isArray(segments)) return
+  const ordered = segments.filter(entry => isRecord(entry) && typeof entry.sessionId === 'string')
+  ordered.sort((left, right) => (left.endedAt ?? 0) - (right.endedAt ?? 0))
+  for (const entry of ordered.slice(-keepRecent)) ids.add(entry.sessionId)
+}
+
+/** Add the newest Segments of every Room view and every single-chat Bot. */
+function protectRecentScopes(state, keepRecent, ids) {
+  if (!Number.isSafeInteger(keepRecent) || keepRecent <= 0) return
+  for (const room of Object.values(state.rooms)) {
+    if (!isRecord(room.segments)) continue
+    for (const segments of Object.values(room.segments)) protectRecentSegments(segments, keepRecent, ids)
+  }
+  for (const bot of Object.values(state.bots)) protectRecentSegments(bot.segments, keepRecent, ids)
+}
+
 /** Collect current team identities and outstanding work from the saved roster. */
-export function protectedSessionIds(state) {
+export function protectedSessionIds(state, keepRecentPerScope = 0) {
   if (!isRecord(state) || !['bots', 'rooms', 'agents'].every(key => isRecord(state[key]))) {
     throw new Error('Invalid DS Bot roster; cannot determine protected Sessions')
   }
@@ -33,6 +51,9 @@ export function protectedSessionIds(state) {
     'views', 'roomReports', 'roomBatches', 'pairLoops', 'secretRequests', 'connectorRequests']) {
     collect(state[key])
   }
+  // Retired parts stay archivable; only the newest Segments of each chat scope a reader
+  // switches among keep their Agent and history warm.
+  protectRecentScopes(state, keepRecentPerScope, ids)
   return ids
 }
 
@@ -43,11 +64,16 @@ function validate(config) {
   for (const key of ['archiveAfterDays', 'intervalMs']) {
     if (!Number.isSafeInteger(config[key]) || config[key] <= 0) throw new Error(`Invalid ${key}`)
   }
+  if (config.keepRecentPerScope !== undefined
+    && (!Number.isSafeInteger(config.keepRecentPerScope) || config.keepRecentPerScope < 0)) {
+    throw new Error('Invalid keepRecentPerScope')
+  }
 }
 
 /** Archive only old, unowned, materialized Bot Sessions using the native registry. */
 export async function archiveIdleSessions(ctx, config, signal, now = Date.now()) {
-  const readProtected = async () => protectedSessionIds(JSON.parse(await readFile(config.botStatePath, 'utf8')))
+  const readProtected = async () => protectedSessionIds(
+    JSON.parse(await readFile(config.botStatePath, 'utf8')), config.keepRecentPerScope ?? 0)
   const protectedIds = await readProtected()
   const cutoff = now - config.archiveAfterDays * 86_400_000
   const snapshots = await ctx.sessionPersistence.list({ signal })
