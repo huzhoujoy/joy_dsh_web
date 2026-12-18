@@ -80,6 +80,8 @@ describe('SessionController facade', () => {
     const signal = new AbortController().signal
 
     await expect(controller.events({ address }, signal)).resolves.toMatchObject({ records: [], hasMore: false })
+    // The pre-split name stays callable for plugins such as ds-bot that still read `page`.
+    await expect(controller.page({ address }, signal)).resolves.toMatchObject({ records: [], hasMore: false })
     const historyFrames = controller.observeEvent({ address }, signal)[Symbol.asyncIterator]()
     await expect(historyFrames.next()).resolves.toMatchObject({ value: { type: 'ready' } })
     await historyFrames.return?.(undefined)
