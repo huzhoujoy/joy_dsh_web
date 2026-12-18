@@ -6,7 +6,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import type { ImageAttachmentLimits } from '@deepseek-ai/dsh-attachment'
 import type { Session, SessionHeader, SessionId, SessionOrigin } from '@deepseek-ai/dsh-session'
-import type { ProjectionSnapshot } from '@deepseek-ai/dsh-session-projection'
+import type { ProjectionKeySelection, ProjectionSnapshot } from '@deepseek-ai/dsh-session-projection'
 import { SessionQueryError, type SessionRecord, type SessionSearchCursor } from '@deepseek-ai/dsh-session-query'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import { z } from 'zod'
@@ -22,6 +22,10 @@ import type {
 const SEARCH_PROVIDER_CALL_LIMIT = 100
 const SESSION_SEARCH_QUERY_MAX_CHARS = 500
 const MESSAGE_TYPES = new Set(['user/message', 'assistant/message'])
+const ARCHIVED_NAVIGATION_KEYS = new Set([
+  'title', 'sessionListMetadata', 'workingDirectory', 'agentPreset', 'agentPresetSelectable',
+  'subagent', 'subagentCatalog',
+])
 
 const imageLimitsSchema = z.object({
   maxImageBytes: z.number().int().positive(),
@@ -54,8 +58,13 @@ export class ApiSessionList {
   /**
    * @param ctx - Host context carrying Session, query, persistence, and projection services.
    * @param workSliceMs - Resolved positive integral list-work budget in milliseconds.
+   * @param compactArchivedSummaries - Whether archived cold rows carry only navigation projections.
    */
-  constructor(private readonly ctx: Context, private readonly workSliceMs: number) {}
+  constructor(
+    private readonly ctx: Context,
+    private readonly workSliceMs: number,
+    private readonly compactArchivedSummaries = false,
+  ) {}
 
   /**
    * Acquire projection readers before exposing dependent operations.
@@ -111,6 +120,10 @@ export class ApiSessionList {
     signal?.throwIfAborted()
     const records = await this.ctx.sessionQuery.listSessions(signal)
     signal?.throwIfAborted()
+    const archived = this.compactArchivedSummaries
+      ? new Set(this.ctx.workspaceRegistry.archivedSessionIds) : undefined
+    const summaryKeys = this.ctx.sessionProjections.summaryKeys()
+    const archivedKeys = [...summaryKeys].filter(key => ARCHIVED_NAVIGATION_KEYS.has(key))
     const items: SessionSummary[] = []
     const cold: SessionRecord[] = []
     let yieldDeadline = performance.now() + this.workSliceMs
@@ -130,7 +143,7 @@ export class ApiSessionList {
     }
     for (const record of cold) {
       signal?.throwIfAborted()
-      items.push(this.summarizeCold(record))
+      items.push(this.summarizeCold(record, archived?.has(record.header.id) === true ? archivedKeys : summaryKeys))
       if (performance.now() >= yieldDeadline) {
         await scheduler.yield()
         signal?.throwIfAborted()
@@ -142,8 +155,8 @@ export class ApiSessionList {
     return items
   }
 
-  private summarizeCold({ header, formatStatus }: SessionRecord): SessionSummary {
-    const projections = this.projectionsFor(header, undefined)
+  private summarizeCold({ header, formatStatus }: SessionRecord, keys: ProjectionKeySelection): SessionSummary {
+    const projections = this.projectionsFor(header, undefined, keys)
     const metadata = projections?.values.sessionListMetadata
     return {
       sessionId: header.id,
@@ -270,13 +283,13 @@ export class ApiSessionList {
   private projectionsFor(
     header: SessionHeader,
     session: Session | undefined,
+    keys: ProjectionKeySelection = this.ctx.sessionProjections.summaryKeys(),
   ): SessionProjectionHints | undefined {
     try {
       // The registry derives the summary key set from its registrations and
       // hands back one stable set until the key table changes; both faces below
       // serve only those keys, so a list row cannot carry a unit that declares
       // itself summary-excluded.
-      const keys = this.ctx.sessionProjections.summaryKeys()
       if (session !== undefined) {
         // The live registry computes the block for this Session: its watermark
         // shares the sequence space of the Session's baselines and frames.

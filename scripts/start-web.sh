@@ -21,6 +21,23 @@ if [ -n "$HOST_ENV" ] && [ -f "$HOST_ENV" ]; then
   set +a
 fi
 
+# A profile with account authentication installed must retain its approved
+# bundle. Refuse startup if plugin management has disabled it after a change.
+node --input-type=module -e '
+  import { existsSync, readFileSync } from "node:fs"
+  import { homedir } from "node:os"
+  import { join } from "node:path"
+  const profile = join(process.env.DSH_HOME?.trim() || join(homedir(), ".dsh"), "profiles", "web", "package.json")
+  if (existsSync(profile)) {
+    const manifest = JSON.parse(readFileSync(profile, "utf8"))
+    const auth = "dsh-webui-auth"
+    if (manifest.dependencies?.[auth] && !manifest.dsh?.profile?.bundles?.includes(auth)) {
+      console.error("Web account authentication is disabled. Approve and enable dsh-webui-auth before restarting.")
+      process.exitCode = 1
+    }
+  }
+'
+
 exec node \
   --heapsnapshot-near-heap-limit=1 \
   --report-on-fatalerror \

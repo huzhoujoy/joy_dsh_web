@@ -1,0 +1,3 @@
+# Session maintenance
+
+Mount this local Host plugin in the Web profile to archive idle JSONL Sessions using the native Workspace registry. Configure `botStatePath`, `botWorkspace`, `archiveAfterDays` (5 for this deployment), and `intervalMs` (86400000 for daily checks). It also checks once after Host readiness. A missing or malformed Bot roster stops the scan. Current team references, pinned Sessions, and open Sessions are retained; the Workspace registry refuses any other active Session. DS Bot archives retired parts and dissolved groups itself. Logical archival keeps the complete history at its original persistence location, accessible by ID and in the archived Session view.

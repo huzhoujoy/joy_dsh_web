@@ -277,6 +277,8 @@ export interface Config {
   readonly nativeOpen?: never
   /** Positive integral milliseconds of list work before yielding between complete rows. */
   readonly listWorkSliceMs?: number
+  /** Limit cold archived rows to navigation metadata; opening the Session loads its detailed projections. */
+  readonly compactArchivedSummaries?: boolean
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-api-session-controller -->

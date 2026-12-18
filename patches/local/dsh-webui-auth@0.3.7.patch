@@ -1,0 +1,716 @@
+diff --git a/index.js b/index.js
+index 13b1717..02d292a 100644
+--- a/index.js
++++ b/index.js
+@@ -170,7 +170,7 @@
+  * other session.
+  */
+ 
+-import { randomBytes, scrypt as scryptCb, timingSafeEqual, createHmac } from "node:crypto";
++import { randomBytes, randomUUID, scrypt as scryptCb, timingSafeEqual, createHmac } from "node:crypto";
+ import { readFileSync, writeFileSync, appendFileSync, accessSync, mkdirSync, unlinkSync, constants as fsConstants } from "node:fs";
+ import { fileURLToPath } from "node:url";
+ import { resolve as resolvePath } from "node:path";
+@@ -181,7 +181,7 @@ import { desktopAdapter } from './lib/desktop-adapter.js';
+ 
+ export const name = 'dsh-webui-auth'
+ 
+-export const inject = ['webServer', 'fs']
++export const inject = ['webServer', 'fs', 'connection', 'connection.authentication']
+ 
+ // ---------------- 密码哈希：scrypt（与上游相同的参数与存储格式） ----------------
+ 
+@@ -540,7 +540,7 @@ async function readJsonBody(req, res) {
+ }
+ 
+ function cookieOf(req, name) {
+-  const raw = req.headers.cookie
++  const raw = typeof req.headers.get === 'function' ? req.headers.get('cookie') : req.headers.cookie
+   if (!raw) return null
+   for (const part of raw.split(';')) {
+     const eq = part.indexOf('=')
+@@ -582,8 +582,9 @@ function clearSessionCookie() {
+  * - 文件损坏（个别行解析失败）跳过该行，不影响其余会话。
+  */
+ class PersistentSessions {
+-  constructor() {
++  constructor(onDelete) {
+     this.live = new Map()
++    this.onDelete = onDelete
+     this.ok = true // 持久化通道健康标志（写失败置 false，不影响认证本身）
+   }
+ 
+@@ -637,6 +638,7 @@ class PersistentSessions {
+   has(token) { return this.live.has(token) }
+   delete(token) {
+     this.live.delete(token)
++    this.onDelete(token)
+     this.append({ op: 'remove', token })
+   }
+   set(token, sess) {
+@@ -649,13 +651,16 @@ class PersistentSessions {
+     for (const k of [...this.live.keys()]) {
+       if (k !== keepToken) {
+         this.live.delete(k)
++        this.onDelete(k)
+         removed.push(k)
+       }
+     }
+     if (removed.length > 0) this.append({ op: 'remove-many', tokens: removed })
+   }
+   clear() {
++    const tokens = [...this.live.keys()]
+     this.live.clear()
++    for (const token of tokens) this.onDelete(token)
+     this.append({ op: 'clear', token: '*' })
+   }
+ }
+@@ -909,9 +914,12 @@ function coreAdmitsHost(ctx, req) {
+ function coreLaunchToken(ctx) {
+   try {
+     const connection = ctx.get('connection')
+-    if (!connection || typeof connection.authenticatedUrl !== 'function') return null
+     // baseUrl 只用于承载 query：取回后只读它的 searchParams。
+-    const url = new URL(connection.authenticatedUrl('http://127.0.0.1/'))
++    const base = new URL('http://127.0.0.1/')
++    const url = connection && typeof connection.authenticatedUrl === 'function'
++      ? new URL(connection.authenticatedUrl(base.href))
++      : coreEntryUrl(ctx, base)
++    if (!url) return null
+     const entries = [...url.searchParams.entries()]
+     if (entries.length === 1) return { name: entries[0][0], value: entries[0][1] }
+     const value = url.searchParams.get('token')
+@@ -1043,6 +1051,13 @@ function installRouteGate(ctx, admit, log) {
+   let undone = false
+ 
+   const wrapHttp = (route, opts) => {
++    if (typeof route.resource === 'function') {
++      const original = route.resource
++      route.resource = (req, peer) => admit(req)
++        ? original(req, peer)
++        : new Response('unauthorized', { status: 401, headers: { 'cache-control': 'no-store' } })
++      return () => { route.resource = original }
++    }
+     const original = route.handler
+     const loopbackDeputy = !!(opts && opts.loopbackDeputy)
+     // alpha.2 起核心自带 Connection 浏览器认证（BrowserAuth + trusted-host fence）：
+@@ -1054,8 +1069,8 @@ function installRouteGate(ctx, admit, log) {
+       const connection = ctx.get('connection')
+       coreHasRequestGate = !!(connection && typeof connection.requestRejection === 'function')
+     } catch (e) { coreHasRequestGate = false }
+-    const useDeputy = loopbackDeputy && !coreHasRequestGate
+-    const wrapped = async (req, res) => {
++    const useDeputy = loopbackDeputy && !coreHasRequestGate && typeof ws.readResource !== 'function'
++    const wrapped = async (req, res, peer) => {
+       if (!admit(req)) {
+         res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8' })
+         res.end('unauthorized')
+@@ -1078,15 +1093,15 @@ function installRouteGate(ctx, admit, log) {
+         delete req.headers['sec-fetch-mode']
+         delete req.headers['sec-fetch-dest']
+       }
+-      return original(req, res)
++      return original(req, res, peer)
+     }
+     route.handler = wrapped
+     return () => { route.handler = original }
+   }
+   const wrapUpgrade = (route) => {
+     const original = route.handler
+-    const wrapped = (req, socket, head) => {
+-      if (admit(req)) return original(req, socket, head)
++    const wrapped = (req, socket, head, peer) => {
++      if (admit(req)) return original(req, socket, head, peer)
+       rejectUpgrade401(socket)
+     }
+     route.handler = wrapped
+@@ -1298,16 +1313,32 @@ function resolveRedirectScheme(ctx, req, host) {
+   return 'http'
+ }
+ 
++// dsh 0.2.3 contributes the core browser login URL through the webserver event.
++function coreEntryUrl(ctx, base) {
++  const entries = []
++  ctx.emit(ctx.webServer, 'webserver/entry-url', base.href, entries)
++  for (const entry of entries) {
++    const url = new URL(entry.url, base)
++    const tokens = url.searchParams.getAll('token')
++    if (url.origin === base.origin && url.pathname === '/' && tokens.length === 1 && tokens[0]) return url
++  }
++  return null
++}
++
+ function postLoginRedirect(ctx, req) {
++  if (ctx.get('connection.authentication')) return '/'
+   try {
+     const conn = ctx.get('connection')
+-    if (!conn || typeof conn.authenticatedUrl !== 'function') return '/'
+     const headerHost = (req && req.headers && typeof req.headers.host === 'string' && req.headers.host.trim())
+       ? req.headers.host.trim()
+       : ''
+     const host = headerHost || ('127.0.0.1:' + String((ctx.get('webServer') && ctx.get('webServer').port) || ''))
+     const scheme = headerHost ? resolveRedirectScheme(ctx, req, host) : 'http'
+-    return conn.authenticatedUrl(scheme + '://' + host)
++    const base = new URL(scheme + '://' + host + '/')
++    if (conn && typeof conn.authenticatedUrl === 'function') return conn.authenticatedUrl(base.href)
++
++    const url = coreEntryUrl(ctx, base)
++    return url ? url.pathname + url.search : '/'
+   } catch (e) {
+     return '/'
+   }
+@@ -1325,7 +1356,25 @@ export async function apply(ctx) {
+   await refreshEnabled()
+ 
+   // H3: 持久化会话（启动重放 + 压缩）
+-  const sessions = new PersistentSessions()
++  // Each valid password-login cookie owns a core Peer. Revoking its session also
++  // disposes the Peer, which closes its Remote streams and cancels in-flight calls.
++  const loginPeers = new Map()
++  const closingPeers = new Set()
++  function releasePeer(token) {
++    const login = loginPeers.get(token)
++    if (!login) return
++    loginPeers.delete(token)
++    const closing = login.peer.dispose().catch(error => {
++      ctx.logger.warn('[dsh-webui-auth] failed to dispose login Peer', error)
++    })
++    closingPeers.add(closing)
++    void closing.finally(() => closingPeers.delete(closing))
++  }
++  const sessions = new PersistentSessions(releasePeer)
++  ctx.effect(() => async () => {
++    for (const token of loginPeers.keys()) releasePeer(token)
++    await Promise.all(closingPeers)
++  }, 'dsh-webui-auth: login Peers')
+   sessions.load()
+   sessions.compact()
+ 
+@@ -1353,7 +1402,7 @@ export async function apply(ctx) {
+   }
+ 
+   function checkRequest(req) {
+-    if (!enabledFlag) return true
++    if (!enabledFlag) return false
+     const token = cookieOf(req, COOKIE_NAME)
+     if (!token) return false
+     const s = sessions.get(token)
+@@ -1366,6 +1415,35 @@ export async function apply(ctx) {
+     return true
+   }
+ 
++  ctx.connection.authentication.register({
++    authenticate(request) {
++      if (!checkRequest(request)) return undefined
++      const token = cookieOf(request, COOKIE_NAME)
++      let login = loginPeers.get(token)
++      if (!login || login.peer.signal.aborted) {
++        const peer = ctx.connection.createPeer({ principal: { kind: 'owner' } })
++        login = {
++          peer,
++          device: { id: randomUUID(), kind: 'browser', secure: ctx.webServer.protocol === 'https:', loginAt: Date.now() },
++        }
++        loginPeers.set(token, login)
++        try {
++          ctx.get('deviceHub')?.bindLogin(peer, login.device)
++        } catch (error) {
++          releasePeer(token)
++          throw error
++        }
++      }
++      return login.peer
++    },
++  })
++  ctx.inject(['deviceHub'], scope => {
++    for (const login of loginPeers.values()) scope.deviceHub.bindLogin(login.peer, login.device)
++  })
++  ctx.on('webserver/entry-url', (baseUrl, entries) => {
++    entries.push({ label: 'dsh web', url: new URL('/', baseUrl).href, open: true })
++  })
++
+   function createSession(username, ttl) {
+     const token = randomBytes(24).toString('hex')
+     const ttlMs = ttl > 0 ? ttl * 3600 * 1000 : SESSION_BROWSER_TTL_MS
+@@ -1457,6 +1535,7 @@ export async function apply(ctx) {
+   ctx.effect(() => ctx.webServer.register({
+     kind: 'exact',
+     path: '/dsh-webui-auth/login',
++    auth: 'anonymous',
+     handler: async (req, res) => {
+       try {
+         if (req.method === 'GET' || req.method === 'HEAD') {
+@@ -1533,6 +1612,7 @@ export async function apply(ctx) {
+   ctx.effect(() => ctx.webServer.register({
+     kind: 'exact',
+     path: '/dsh-webui-auth/setup',
++    auth: 'anonymous',
+     handler: async (req, res) => {
+       try {
+         if (req.method !== 'POST') {
+@@ -1591,6 +1671,7 @@ export async function apply(ctx) {
+   ctx.effect(() => ctx.webServer.register({
+     kind: 'exact',
+     path: '/dsh-webui-auth/logout',
++    auth: 'anonymous',
+     handler: async (req, res) => {
+       try {
+         if (req.method !== 'POST') {
+@@ -1628,6 +1709,7 @@ export async function apply(ctx) {
+   ctx.effect(() => ctx.webServer.register({
+     kind: 'exact',
+     path: '/dsh-webui-auth/desktop-session',
++    auth: 'anonymous',
+     handler: async (req, res) => {
+       try {
+         if (req.method !== 'POST') {
+@@ -1660,6 +1742,7 @@ export async function apply(ctx) {
+   ctx.effect(() => ctx.webServer.register({
+     kind: 'exact',
+     path: '/dsh-webui-auth/status',
++    auth: 'anonymous',
+     handler: async (req, res) => {
+       try {
+         if (req.method !== 'GET' && req.method !== 'HEAD') {
+@@ -1697,6 +1780,7 @@ export async function apply(ctx) {
+   ctx.effect(() => ctx.webServer.register({
+     kind: 'exact',
+     path: '/dsh-webui-auth/audit',
++    auth: 'anonymous',
+     handler: async (req, res) => {
+       try {
+         if (req.method !== 'GET' && req.method !== 'HEAD') {
+@@ -1723,6 +1807,7 @@ export async function apply(ctx) {
+   ctx.effect(() => ctx.webServer.register({
+     kind: 'exact',
+     path: '/dsh-webui-auth/configure',
++    auth: 'anonymous',
+     handler: async (req, res) => {
+       try {
+         if (req.method !== 'POST') {
+@@ -1810,6 +1895,7 @@ export async function apply(ctx) {
+   ctx.effect(() => ctx.webServer.register({
+     kind: 'exact',
+     path: '/dsh-webui-auth/disable',
++    auth: 'anonymous',
+     handler: async (req, res) => {
+       try {
+         if (req.method !== 'POST') {
+@@ -1847,12 +1933,160 @@ export async function apply(ctx) {
+     },
+   }), 'dsh-webui-auth: disable')
+ 
++  // ---------------- 鉴权守卫（t_720a764d：会话过期后把已打开页面送回登录页） ----------------
++  // 三件套：
++  // 1) 匿名静态路由 GET /dsh-webui-auth/auth-guard.js —— 守卫脚本本体（no-store、零敏感信息）；
++  // 2) 匿名探测端点 GET /dsh-webui-auth/auth-check —— HTTP 会话状态检查端点，同时核对
++  //    「核心会话」与「插件会话」，判定顺序与核心一致（核心先行）：先重放
++  //    webserver.authorize 的 'required' 判定（与核心 handle() 同参数形态：真实 socket、
++  //    绑定响应 close/finish 生命周期的 signal，零核心源码改动），核心拒绝时 401/403/503
++  //    原样透传、绝不被插件判定覆盖；核心放行后再查插件 admitted()。DSH 重启后插件会话
++  //    （sessions.jsonl 重放）可能仍有效而核心浏览器 cookie 已失效，核心会拒绝 /api 与
++  //    WS upgrade——只查插件会漏判。语义严格分流：仅明确鉴权失效 401 可触发跳转，
++  //    403（信任栅栏）/503（认证服务不可用）/网络错误原样透传，守卫脚本绝不据此跳转；
++  // 3) 注入点走核心 webserver/index-inject 结构化注入事件 —— 只渲染进已认证 peer 的
++  //    index.html（index 无缓存头，天然没有 ETag/304 陈旧问题；HTML 由核心渲染，无需
++  //    自行处理 Content-Length/上游压缩）；登录页自身、非 HTML 静态资源、API JSON 均
++  //    不受影响；鉴权未启用时不注入（避免误跳后落在 setup 页）。
++
++  let guardScript = null;
++  try {
++    guardScript = readFileSync(new URL('./lib/auth-guard.js', import.meta.url), 'utf8');
++  } catch (e) {
++    ctx.logger.error('[dsh-webui-auth] auth-guard.js 不可读: ' + (e && e.message ? e.message : String(e))
++      + ' —— 守卫脚本与探测端点未注册，行为退回旧版本');
++  }
++
++  /**
++   * 重放核心 webserver.authorize 对 'required' 路由（/api、WS /api/remote.mux）的判定。
++   * 参数形态与核心 handle()（packages/host/webserver/src/index.ts:127-144）逐条对齐：
++   * 真实 socket、transport 'http'、signal 绑定响应 close/finish 生命周期（响应未正常
++   * 结束即 close → abort；正常结束由 finish 清理，finally 兜底移除监听防泄漏）。
++   * 本端点定位为 HTTP 会话状态检查：不创建 Peer、不注册持久监听（内置浏览器 provider
++   * 以请求头验签并复用现有 Peer），bail 同步返回后即清理全部监听。
++   * 与核心 authorize() 细则逐条镜像：
++   *   bail 无订阅者 → 503；allow 但无 peer → 503；peer.signal.aborted → 401；其余透传。
++   * 任何异常按 503（服务不可用）处理——绝不 fabricate 401。
++   */
++  function coreAdmissionFor(req, res) {
++    try {
++      if (typeof ctx.bail !== 'function') return { kind: 'deny', status: 503 };
++      const url = new URL(req.url || '/', 'http://dsh.invalid');
++      const abort = new AbortController();
++      const cleanup = () => { res.off('close', onClose); res.off('finish', cleanup); };
++      const onClose = () => { if (!res.writableEnded) abort.abort(); cleanup(); };
++      res.once('close', onClose);
++      res.once('finish', cleanup);
++      try {
++        const admission = ctx.bail(ctx.webServer, 'webserver/authorize', {
++          headers: req.headers,
++          method: req.method,
++          url,
++          transport: 'http',
++          signal: abort.signal,
++          socket: req.socket,
++        }, 'required') ?? { kind: 'deny', status: 503 };
++        // 镜像核心：连接已中止/销毁时不写响应（核心 handle() 同点位 return）。
++        if (abort.signal.aborted || (req.socket && req.socket.destroyed)) return { kind: 'aborted' };
++        if (admission.kind === 'allow') {
++          if (admission.peer === undefined) return { kind: 'deny', status: 503 };
++          if (admission.peer.signal && admission.peer.signal.aborted) return { kind: 'deny', status: 401 };
++        }
++        return admission;
++      } finally {
++        cleanup(); // bail 同步返回：无论结果如何都移除 close/finish 监听，防泄漏
++      }
++    } catch (e) {
++      return { kind: 'deny', status: 503 };
++    }
++  }
++
++  ctx.on('webserver/index-inject', (table) => {
++    if (enabledFlag && guardScript !== null) {
++      table.push({ kind: 'script-src', placement: 'head', src: '/dsh-webui-auth/auth-guard.js' });
++    }
++  });
++
++  if (guardScript !== null) {
++    ctx.effect(() => ctx.webServer.register({
++      kind: 'exact',
++      path: '/dsh-webui-auth/auth-guard.js',
++      auth: 'anonymous',
++      handler: async (req, res) => {
++        if (req.method !== 'GET' && req.method !== 'HEAD') {
++          sendJson(res, 405, { error: '仅支持 GET/HEAD' });
++          return;
++        }
++        res.writeHead(200, {
++          'content-type': 'text/javascript; charset=utf-8',
++          'cache-control': 'no-store',
++          'x-content-type-options': 'nosniff',
++        });
++        res.end(req.method === 'HEAD' ? undefined : guardScript);
++      },
++    }), 'dsh-webui-auth: auth guard script');
++
++    ctx.effect(() => ctx.webServer.register({
++      kind: 'exact',
++      path: '/dsh-webui-auth/auth-check',
++      auth: 'anonymous',
++      handler: async (req, res) => {
++        if (req.method !== 'GET' && req.method !== 'HEAD') {
++          sendJson(res, 405, { error: '仅支持 GET/HEAD' });
++          return;
++        }
++        // 鉴权未启用：全站开放语义不变，不查核心（避免误跳 setup 页）。
++        if (!enabledFlag) {
++          res.writeHead(204, { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
++          res.end();
++          return;
++        }
++        // 核心先行（codex 第 2 轮 REJECT）：重放核心 'required' 判定，401/403/503 原样
++        // 透传——插件判定不得覆盖核心拒绝语义（如核心 503 被插件 401 顶掉）。
++        const core = coreAdmissionFor(req, res);
++        if (core.kind === 'aborted') return; // 连接已关闭：不写响应（镜像核心 handle()）
++        if (core.kind === 'deny') {
++          res.writeHead(core.status, { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
++          res.end();
++          return;
++        }
++        // 核心放行 ≠ 插件放行：再查插件会话（与 /api、WS upgrade 同一 admitted() 判定）。
++        if (!admitted(req)) {
++          res.writeHead(401, { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
++          res.end();
++          return;
++        }
++        res.writeHead(204, { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
++        res.end();
++      },
++    }), 'dsh-webui-auth: auth check probe');
++  }
++
+   // ---------------- 传输层拦截 ----------------
+ 
++  if (typeof ctx.webServer.readResource === 'function' && typeof ctx.webServer.match === 'function') {
++    // The core reads index.html as a resource after admitting the browser at /.
++    // Guard HTTP requests in middleware so a handler route cannot mask that resource.
++    ctx.on('webserver/request', async (req, res, next) => {
++      const url = new URL(req.url || '/', 'http://dsh.invalid')
++      const root = url.pathname === '/'
++      if (!root && ctx.webServer.match(url.pathname)) return next()
++      desktopAdapter.remember(req, res)
++      if (checkRequest(req)) {
++        if (desktopAdapter.restore(req, res)) return
++        return next()
++      }
++      res.writeHead(302, { location: '/dsh-webui-auth/login', 'cache-control': 'no-store' })
++      res.end()
++    })
++    return
++  }
++
+   // 兜底拦截：所有未被 exact / 更长前缀认领的请求（index.html、/assets/*、SPA 路由等）
+   ctx.effect(() => ctx.webServer.register({
+     kind: 'prefix',
+     path: '',
++    auth: 'anonymous',
+     handler: async (req, res) => {
+       try {
+         // ─────── 宿主适配层（DSH Desktop）· 整体摘除时删掉本块 ───────
+diff --git a/lib/auth-guard.js b/lib/auth-guard.js
+new file mode 100644
+index 0000000..349e7c6
+--- /dev/null
++++ b/lib/auth-guard.js
+@@ -0,0 +1,240 @@
++/*!
++ * dsh-webui-auth auth guard — 会话过期后把已打开的 SPA 送回登录页。
++ * 任务 t_720a764d：DSH 重启 / 浏览器会话滑动过期（30min）后，已打开页面里的
++ * fetch/WebSocket 只会拿到 401 并无限重连，界面卡死在断连态、永不跳转登录页。
++ *
++ * 本脚本由服务端注入到已认证 index.html 的 <head>（经核心 webserver/index-inject
++ * 结构化注入点，仅在启用鉴权时注入；登录页自身不注入）。设计红线：
++ *   - 只在服务端明确返回 401 时跳转；网络错误 / 5xx / 403 / 503（DSH 重启瞬断、
++ *     信任栅栏、认证服务不可用）一律不跳；
++ *   - 单飞锁：整页生命周期至多一次跳转，并发 401 不重复导航；
++ *   - 探测有 5s 超时：悬挂请求超时即按传输错误处理（不跳转）并立刻释放锁，
++ *     过期晚到响应按代际计数丢弃；
++ *   - 探测节流 4s + trailing 合并：节流窗内的新触发合并为窗到期后一次补探，
++ *     定时器单飞不堆积；
++ *   - 已处于 /dsh-webui-auth/ 路径下时整段脚本不生效（防死循环双保险）。
++ * 兼容性：ES5 语法（老移动端 WebView 可用），仅依赖 Promise / URL / fetch；
++ * AbortController 缺失时降级为纯计时器 + 代际丢弃。
++ */
++(function () {
++  'use strict';
++
++  var LOGIN_URL = '/dsh-webui-auth/login';
++  var CHECK_URL = '/dsh-webui-auth/auth-check';
++  var PROBE_MIN_INTERVAL_MS = 4000;
++  var PROBE_TIMEOUT_MS = 5000;
++
++  // 已在鉴权自身页面（登录/设置）：什么都不做。服务端本就不在此类页面注入，双保险。
++  if (location.pathname.indexOf('/dsh-webui-auth/') === 0) return;
++
++  var redirecting = false;     // 单飞：整页至多跳转一次
++  var probeInFlight = false;   // 探测单飞锁
++  var lastProbeAt = 0;         // 上次探测发起时刻（节流基准）
++  var probeEpoch = 0;          // 探测代际：超时/新探测后丢弃过期晚到响应
++  var trailingTimer = null;    // 节流窗内合并出的 trailing 补探定时器（单飞）
++
++  function goToLogin() {
++    if (redirecting) return;
++    redirecting = true;
++    try {
++      location.replace(LOGIN_URL);
++    } catch (e) {
++      location.href = LOGIN_URL;
++    }
++  }
++
++  // 受保护面：与插件服务端闸门的前缀一致（/api RPC 面 + /plugins 插件面）。
++  function isGuardedPathname(pathname) {
++    return pathname.indexOf('/api/') === 0 || pathname.indexOf('/plugins/') === 0;
++  }
++
++  // 统一 URL 判定：兼容 string、原生 URL（.href）、Request / {url}（.url）；
++  // 相对地址按 document.baseURI（文档可能声明固定 <base>）回退 location.href 解析。
++  function isGuardedUrl(input) {
++    try {
++      var raw;
++      if (typeof input === 'string') {
++        raw = input;
++      } else if (input && typeof input.url === 'string') {
++        raw = input.url;
++      } else if (input && typeof input.href === 'string') {
++        raw = input.href;
++      } else {
++        return false;
++      }
++      var base = (typeof document !== 'undefined' && document.baseURI) || location.href;
++      var url = new URL(raw, base);
++      return url.origin === location.origin && isGuardedPathname(url.pathname);
++    } catch (e) {
++      return false;
++    }
++  }
++
++  // 探测用原生 fetch 引用：先于打补丁保存，避免递归；也被 fetch 拦截器复用。
++  var nativeFetch = typeof window.fetch === 'function' ? window.fetch : null;
++
++  // 实际发起一次探测：5s 超时释放锁、代际丢弃晚到响应、仅明确 401 跳转。
++  function runProbe() {
++    if (probeInFlight || redirecting || !nativeFetch) return;
++    lastProbeAt = Date.now();
++    probeInFlight = true;
++    var epoch = ++probeEpoch;
++    var settled = false;
++    var timedOut = false;
++    var timer = null;
++    var controller = typeof AbortController === 'function' ? new AbortController() : null;
++    var finish = function () {
++      if (settled) return;
++      settled = true;
++      if (timer !== null) { clearTimeout(timer); timer = null; }
++      probeInFlight = false; // 成功/失败/超时一律立刻释放，杜绝悬挂锁死
++    };
++    var p;
++    try {
++      p = nativeFetch.call(window, CHECK_URL, {
++        method: 'GET', cache: 'no-store', credentials: 'same-origin',
++        signal: controller ? controller.signal : undefined,
++      });
++    } catch (e) {
++      finish();
++      return;
++    }
++    var onTimeout = function () {
++      timedOut = true;
++      if (controller) { try { controller.abort(); } catch (e) { /* ignore */ } }
++      finish(); // 超时=传输错误：不跳转，立刻释放锁
++    };
++    timer = setTimeout(onTimeout, PROBE_TIMEOUT_MS);
++    Promise.resolve(p).then(function (res) {
++      if (settled) return; // 已超时释放：丢弃过期晚到响应
++      finish();
++      if (timedOut || epoch !== probeEpoch) return;
++      // 仅明确 401 跳转；204/200/403/503 等一律不动（可能是重启瞬断/栅栏/服务不可用）。
++      if (res && res.status === 401) goToLogin();
++    }, function () {
++      // 网络错误 / abort：不跳转。
++      if (!settled) finish();
++    });
++  }
++
++  // 节流窗内（或探测悬挂时）收到的触发：合并成 trailing 补探——窗到期后回到统一入口
++  // probeAuth() 重新检查节流/单飞（不直接发请求），定时器单飞不堆积。
++  function scheduleTrailing() {
++    if (trailingTimer !== null || redirecting) return;
++    var wait = PROBE_MIN_INTERVAL_MS - (Date.now() - lastProbeAt);
++    if (wait < 0) wait = 0;
++    trailingTimer = setTimeout(function () {
++      trailingTimer = null;
++      probeAuth();
++    }, wait + 50);
++  }
++
++  // 轻量鉴权探测入口 —— 唯一允许发起探测请求的路径：统一检查单飞锁与节流窗，
++  // 窗内/悬挂只合并进单个 trailing 补探；实际发起新探测前立刻取消仍排队的旧
++  // trailing 定时器，杜绝窗边界双发（codex 第 2 轮 REJECT：确定性时钟实测
++  // 0ms→4001ms→4050ms 三连探测，新事件与旧补探间隔仅 49ms）。
++  function probeAuth() {
++    if (redirecting || !nativeFetch) return;
++    if (probeInFlight) { scheduleTrailing(); return; }
++    if (Date.now() - lastProbeAt < PROBE_MIN_INTERVAL_MS) { scheduleTrailing(); return; }
++    if (trailingTimer !== null) { clearTimeout(trailingTimer); trailingTimer = null; }
++    runProbe();
++  }
++
++  // ── a) fetch 拦截 ─────────────────────────────────────────────────────
++  // 同源受保护面前缀返回 401 → 立即跳转。不消费响应体（只读 status）。
++  if (nativeFetch) {
++    window.fetch = function (input, init) {
++      var out = nativeFetch.call(window, input, init);
++      if (isGuardedUrl(input)) {
++        Promise.resolve(out).then(function (res) {
++          if (res && res.status === 401) goToLogin();
++        }, function () {
++          // TypeError（断网/DNS）：不跳转。
++        });
++      }
++      return out;
++    };
++  }
++
++  // ── b) WebSocket 拦截 ─────────────────────────────────────────────────
++  // 同源受保护面 WS 未曾 open 即 error/close（含断连后重连失败的新建尝试）
++  // → 节流探测 auth-check，仅 401 才跳转。WS 错误事件在浏览器里不可区分
++  // 401 拒签与网络故障，所以必须靠探测定性。
++  var NativeWebSocket = window.WebSocket;
++  if (typeof NativeWebSocket === 'function') {
++    var GuardedWebSocket = function (url, protocols) {
++      var ws = protocols === undefined
++        ? new NativeWebSocket(url)
++        : new NativeWebSocket(url, protocols);
++      try {
++        // 注意：ws:/wss: URL 的 .origin 在浏览器里是 'null'（不透明源），不能拿来
++        // 和 location.origin 比较；改用 protocol 映射（ws→http / wss→https）+ host。
++        var u = new URL(ws.url || String(url), location.href);
++        var expectedProto = u.protocol === 'wss:' ? 'https:' : (u.protocol === 'ws:' ? 'http:' : u.protocol);
++        if (expectedProto === location.protocol && u.host === location.host && isGuardedPathname(u.pathname)) {
++          var opened = false;
++          ws.addEventListener('open', function () { opened = true; });
++          var onDown = function () { if (!opened) probeAuth(); };
++          ws.addEventListener('error', onDown);
++          ws.addEventListener('close', onDown);
++        }
++      } catch (e) { /* URL 解析失败不影响连接本身 */ }
++      return ws;
++    };
++    GuardedWebSocket.prototype = NativeWebSocket.prototype;
++    GuardedWebSocket.CONNECTING = NativeWebSocket.CONNECTING;
++    GuardedWebSocket.OPEN = NativeWebSocket.OPEN;
++    GuardedWebSocket.CLOSING = NativeWebSocket.CLOSING;
++    GuardedWebSocket.CLOSED = NativeWebSocket.CLOSED;
++    window.WebSocket = GuardedWebSocket;
++  }
++
++  // ── c) 移动端唤醒路径 ─────────────────────────────────────────────────
++  // 后台切回前台 / iOS bfcache 恢复（pageshow 覆盖 e.persisted）/ 断网恢复
++  // → 节流探测。首屏 pageshow 也会探测一次：会话有效时只是一次 204，无害。
++  document.addEventListener('visibilitychange', function () {
++    if (document.visibilityState === 'visible') probeAuth();
++  });
++  window.addEventListener('pageshow', function () { probeAuth(); });
++  window.addEventListener('online', function () { probeAuth(); });
++
++  // ── d) XMLHttpRequest 拦截 ────────────────────────────────────────────
++  // 实证（2026-12-14 grep 全仓）：DSH 前端无 EventSource；主线程 XHR 仅少量场景使用
++  // （文件上传实际运行在 Web Worker 内，Worker 有独立 XHR，本包装覆盖不到——但上传
++  // 失败不跳转不影响主判定：同页任何 /api fetch 401 或 WS 探测 401 都会触发跳转）。
++  // 监听器挂在 open()：每次 open 先移除上一次的 load 监听，实例复用时不残留，
++  // 受保护 URL 的 401 监听不会 spills 到后续静态资源请求上造成误跳。
++  if (typeof window.XMLHttpRequest === 'function' && window.XMLHttpRequest.prototype) {
++    var origOpen = window.XMLHttpRequest.prototype.open;
++    window.XMLHttpRequest.prototype.open = function (method, url) {
++      // 先让原生 open() 成功返回，之后才替换监听与受保护标记：原生 open 抛错
++      // （非法 URL / SecurityError 等）时，本实例原请求的监听与标记保持不变，
++      // 原受保护请求随后收 401 仍会跳转（codex 第 2 轮 REJECT：第二次 open()
++      // 抛错前已移除原监听，原请求的 401 漏跳）。
++      var ret = origOpen.apply(this, arguments);
++      try {
++        if (this.__dshAuthGuardListener) {
++          this.removeEventListener('load', this.__dshAuthGuardListener);
++          this.__dshAuthGuardListener = null;
++        }
++      } catch (e) { /* ignore */ }
++      var guarded = false;
++      try { guarded = isGuardedUrl(url); } catch (e) { guarded = false; }
++      this.__dshAuthGuard = guarded;
++      if (guarded) {
++        var self = this;
++        var listener = function () {
++          if (self.__dshAuthGuard && self.status === 401) goToLogin();
++        };
++        try {
++          this.addEventListener('load', listener);
++          this.__dshAuthGuardListener = listener;
++        } catch (e) {
++          this.__dshAuthGuardListener = null; // 老 WebView 无 addEventListener：放弃覆盖
++        }
++      }
++      return ret;
++    };
++  }
++})();
+diff --git a/package.json b/package.json
+index bbde452..6c3b259 100644
+--- a/package.json
++++ b/package.json
+@@ -17,6 +17,7 @@
+     "index.js",
+     "lib/client.js",
+     "lib/desktop-adapter.js",
++    "lib/auth-guard.js",
+     "cordis.patch.yml",
+     "README.md",
+     "README.en.md"

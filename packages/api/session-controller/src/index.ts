@@ -74,10 +74,12 @@ export interface Config {
   readonly nativeOpen?: never
   /** Positive integral milliseconds of list work before yielding between complete rows. */
   readonly listWorkSliceMs?: number
+  /** Limit cold archived rows to navigation metadata; opening the Session loads its detailed projections. */
+  readonly compactArchivedSummaries?: boolean
 }
 
 /** Deployment policy after schema defaults have been applied. */
-type ResolvedConfig = Config & { readonly listWorkSliceMs: number }
+type ResolvedConfig = Config & Required<Pick<Config, 'listWorkSliceMs' | 'compactArchivedSummaries'>>
 
 /** Host service backing the generated `ctx.remote.session` namespace. */
 export class SessionController extends TypertRemoteService {
@@ -99,6 +101,7 @@ export class SessionController extends TypertRemoteService {
   static Config: z<Config, ResolvedConfig> = z.object({
     nativeOpen: z.never().description('Moved to the workspace-files plugin configuration.'),
     listWorkSliceMs: z.natural().min(1).default(16),
+    compactArchivedSummaries: z.boolean().default(false),
   })
 
   private historyController!: HistoryController
@@ -110,6 +113,7 @@ export class SessionController extends TypertRemoteService {
   private controlState!: SessionControlController
   private listState!: ApiSessionList
   private readonly listWorkSliceMs: number
+  private readonly compactArchivedSummaries: boolean
   private readonly promotions = new Set<Promise<void>>()
 
   /**
@@ -118,7 +122,9 @@ export class SessionController extends TypertRemoteService {
    */
   constructor(ctx: Context, config: Config) {
     super(ctx, 'sessionController', { namespace: 'session' })
-    this.listWorkSliceMs = SessionController.Config(config).listWorkSliceMs
+    const resolved = SessionController.Config(config)
+    this.listWorkSliceMs = resolved.listWorkSliceMs
+    this.compactArchivedSummaries = resolved.compactArchivedSummaries
   }
 
   protected async [Service.init](): Promise<void> {
@@ -143,7 +149,7 @@ export class SessionController extends TypertRemoteService {
     this.historyController = new HistoryController(ctx)
     this.stateController = new StateController(ctx, this.historyController)
     this.webController = new WebController(ctx, this.historyController, (observation) => { this.promote(observation) })
-    this.listState = new ApiSessionList(ctx, this.listWorkSliceMs)
+    this.listState = new ApiSessionList(ctx, this.listWorkSliceMs, this.compactArchivedSummaries)
     await this.commands.initialize()
     ctx.fiber.assertActive()
     await this.listState.initialize()
