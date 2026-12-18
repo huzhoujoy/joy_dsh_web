@@ -11,36 +11,24 @@
 #   sh scripts/archive-sessions.sh --older-than 5 --dry-run
 #   sh scripts/archive-sessions.sh --older-than 5 --apply
 #
-# Only the bot workspace is archived by default: those are machine-generated
-# rooms and subagent runs nobody reopens. Project directories you drive yourself
-# (a repo you chat from) hold sessions you do reopen, so they stay live unless
-# you name them explicitly with --project.
-#
 # Environment:
 #   DSH_SESSIONS_ROOT   live sessions root (default ~/.dsh/sessions)
 #   DSH_ARCHIVE_ROOT    archive destination (default ~/.dsh/session-archive)
 #   DSH_ARCHIVE_LOG     log file (default ~/.dsh/logs/archive-sessions.log)
-#   DSH_ARCHIVE_PROJECTS  comma-separated project directory names to consider
-#                         (default --Users-mavis-.dsh-bot-workspace--)
 set -eu
 
 DAYS=5
 MODE=dry-run
-PROJECTS=${DSH_ARCHIVE_PROJECTS:-}
 while [ $# -gt 0 ]; do
   case "$1" in
     --older-than) DAYS=$2; shift 2 ;;
     --older-than=*) DAYS=${1#*=}; shift ;;
     --apply) MODE=apply; shift ;;
     --dry-run) MODE=dry-run; shift ;;
-    --project) PROJECTS="${PROJECTS:+$PROJECTS,}$2"; shift 2 ;;
-    --project=*) PROJECTS="${PROJECTS:+$PROJECTS,}${1#*=}"; shift ;;
-    -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
     *) echo "archive-sessions: unknown argument $1" >&2; exit 2 ;;
   esac
 done
-# Default target: the bot workspace only (see Usage above).
-[ -n "$PROJECTS" ] || PROJECTS='--Users-mavis-.dsh-bot-workspace--'
 
 case "$DAYS" in
   ''|*[!0-9]*) echo "archive-sessions: --older-than needs a whole number of days" >&2; exit 2 ;;
@@ -90,11 +78,6 @@ for project in "$SESSIONS_ROOT"/*/; do
   [ -d "$project" ] || continue
   name=$(basename "$project")
   case "$name" in .*) continue ;; esac
-  # Allowlisted project directories only; your own chats never move uninvited.
-  case ",$PROJECTS," in
-    *",$name,"*) ;;
-    *) continue ;;
-  esac
   for dir in "$project"*/; do
     [ -d "$dir" ] || continue
     case "$(basename "$dir")" in session-*) ;; *) continue ;; esac
@@ -114,7 +97,7 @@ for project in "$SESSIONS_ROOT"/*/; do
     fi
     size=$(du -sk "$dir" 2>/dev/null | awk '{print $1}')
     size=${size:-0}
-    dest="$ARCHIVE_ROOT/$MONTH/$name"
+    dest="$ARCHIVE_ROOT/$MONTH-$name"
     if [ "$MODE" = apply ]; then
       mkdir -p "$dest"
       mv "$dir" "$dest/"
