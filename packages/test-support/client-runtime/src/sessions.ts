@@ -319,6 +319,11 @@ export class TestSessions implements ISessions {
     args: unknown[]
   }[] = []
 
+  /** Paged lists are production-only here: a bench catalog is already fully in memory. */
+  loadMore(): Promise<void> {
+    return Promise.resolve()
+  }
+
   /** The wire schema's `session.search` result bound (production parity). */
   readonly searchResultLimit = SESSION_SEARCH_RESULT_LIMIT
 
@@ -332,7 +337,7 @@ export class TestSessions implements ISessions {
    */
   constructor(private readonly stabilize: Stabilizer, private readonly rootCtx: Context) {
     this.list = createSnapshotStore<SessionListState>({
-      ids: [], byId: {}, phase: 'ready', projectionsBySession: {},
+      ids: [], byId: {}, phase: 'ready', projectionsBySession: {}, nextCursor: null, total: 0,
     })
     rootCtx.effect(() => async () => {
       this.closed = true

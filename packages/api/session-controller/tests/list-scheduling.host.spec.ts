@@ -364,4 +364,26 @@ describe('Session-list work slices', () => {
     expect(h.ctx.agents.get(brandString<SessionId>('queued'))).toBeDefined()
     expect(h.ctx.sessions.get(brandString<SessionId>('removed'))).toBeUndefined()
   })
+  it('pages the visible list and projects only the requested rows', async () => {
+    const rows: Row[] = Array.from({ length: 120 }, (_, index) => ({ id: `p${index}`, phase: 'cold' as Phase }))
+    const h = await harness(rows, 0, 0)
+
+    const first = await h.list.listPage(() => true, undefined)
+    expect(first.items).toHaveLength(50)
+    expect(first.total).toBe(120)
+    expect(first.nextCursor).toBe('50')
+    expect(h.trace).toHaveLength(50)
+
+    h.trace.length = 0
+    const last = await h.list.listPage(() => true, '100')
+    expect(last.items).toHaveLength(20)
+    expect(last.nextCursor).toBeUndefined()
+    expect(last.total).toBe(120)
+    expect(h.trace).toHaveLength(20)
+
+    // Authorization narrows the page and the reported total, never the rows after filtering.
+    const permitted = await h.list.listPage(id => id === 'p7' || id === 'p9', undefined)
+    expect(permitted.items.map(item => item.sessionId)).toEqual(['p7', 'p9'])
+    expect(permitted.total).toBe(2)
+  })
 })

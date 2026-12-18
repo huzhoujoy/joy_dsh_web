@@ -68,6 +68,13 @@ export interface SessionListState {
   phase: SessionListPhase
   /** Shared projection values and explicit-read state, including unopened Sessions. */
   projectionsBySession: Readonly<Record<SessionId, SessionProjectionSnapshot>>
+  /**
+   * Cursor for the next Host page; null/absent when the loaded pages reach the
+   * end. Absent also reads as "no further page" for fixtures built before paging.
+   */
+  nextCursor?: string | null
+  /** Visible row count across every page, so "show more" can state what remains. */
+  total?: number
 }
 
 /** Structured session-create failure. */
@@ -280,7 +287,7 @@ export class ClientSessions implements ISessions {
   ) {
     this.manager = new SessionManager(remote)
     this.list = createSnapshotStore<SessionListState>({
-      ids: [], byId: {}, phase: 'pending', projectionsBySession: {},
+      ids: [], byId: {}, phase: 'pending', projectionsBySession: {}, nextCursor: null, total: 0,
     })
     const disposeManagerProjection = this.manager.subscribe(() => { this.projectList() })
     rootCtx.effect(() => async () => {
@@ -301,6 +308,14 @@ export class ClientSessions implements ISessions {
       await managerDisposal
     }, 'session-controller.client.sessions')
     rootCtx.reflect.provide('sessions', this, undefined)
+  }
+
+  /**
+   * Append the next page of the Host catalog (single-flight).
+   * @returns resolution after the page lands.
+   */
+  loadMore(): Promise<void> {
+    return this.manager.loadMore()
   }
 
   retain(target: SessionTarget, options: SessionRetainOptions): SessionReference {
@@ -654,7 +669,7 @@ export class ClientSessions implements ISessions {
   private projectList(): void {
     const previousById = this.list.getSnapshot().byId
     const {
-      items, phase, projectionsBySession,
+      items, phase, projectionsBySession, nextCursor, total,
     } = this.manager.getListSnapshot()
     const ids: SessionId[] = []
     const byId: Record<SessionId, SessionSummary> = {}
@@ -723,7 +738,7 @@ export class ClientSessions implements ISessions {
         ...(title === undefined ? {} : { title, displayTitle: title }),
       }
     }
-    this.list.set({ ids, byId, phase, projectionsBySession })
+    this.list.set({ ids, byId, phase, projectionsBySession, nextCursor, total })
   }
 
   private startScopeDrop(

@@ -21,6 +21,18 @@ import type {
 
 const SEARCH_PROVIDER_CALL_LIMIT = 100
 const SESSION_SEARCH_QUERY_MAX_CHARS = 500
+/**
+ * Rows per list page. The sidebar shows roughly this many before its "show
+ * more" affordance, and every extra row is payload a reader has not asked for.
+ */
+const SESSION_LIST_PAGE_SIZE = 50
+/** Read a page cursor; anything unusable means "from the newest row". */
+function parseListCursor(cursor: string | undefined): number {
+  if (cursor === undefined) return 0
+  if (!/^(0|[1-9][0-9]*)$/.test(cursor)) return 0
+  const offset = Number(cursor)
+  return Number.isSafeInteger(offset) ? offset : 0
+}
 const MESSAGE_TYPES = new Set(['user/message', 'assistant/message'])
 
 const imageLimitsSchema = z.object({
@@ -109,7 +121,41 @@ export class ApiSessionList {
    */
   async list(signal?: AbortSignal): Promise<SessionSummary[]> {
     signal?.throwIfAborted()
-    const records = await this.ctx.sessionQuery.listSessions(signal)
+    return this.summarizeList(await this.ctx.sessionQuery.listSessions(signal), signal)
+  }
+
+  /**
+   * Read one page of the visible list. The corpus is enumerated in full because
+   * ordering is activity-based, but only the page's records are projected into
+   * summaries, so a client that reads one page never pays for the whole corpus.
+   * @param allowed - authorization predicate applied before paging, so `total`
+   *   counts only rows this caller may see.
+   * @param cursor - opaque offset from an earlier page; absent selects the newest page.
+   * @param signal - optional cancellation for persistence reads and projection work.
+   * @returns the page, the next cursor when more rows remain, and the visible row count.
+   */
+  async listPage(
+    allowed: (sessionId: SessionId) => boolean,
+    cursor: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<{ items: SessionSummary[]; nextCursor?: string; total: number }> {
+    signal?.throwIfAborted()
+    const records = (await this.ctx.sessionQuery.listSessions(signal))
+      .filter(record => allowed(record.header.id))
+    signal?.throwIfAborted()
+    const offset = parseListCursor(cursor)
+    const page = records.slice(offset, offset + SESSION_LIST_PAGE_SIZE)
+    const items = await this.summarizeList(page, signal)
+    const consumed = offset + page.length
+    return {
+      items,
+      ...(consumed < records.length ? { nextCursor: String(consumed) } : {}),
+      total: records.length,
+    }
+  }
+
+  /** Project one ordered record selection into sorted summaries. */
+  private async summarizeList(records: readonly SessionRecord[], signal?: AbortSignal): Promise<SessionSummary[]> {
     signal?.throwIfAborted()
     const items: SessionSummary[] = []
     const cold: SessionRecord[] = []
