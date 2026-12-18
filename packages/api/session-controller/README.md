@@ -110,6 +110,7 @@ A successful `selectModel` response acknowledges the recorded Session selection 
 | Field | Default | Meaning |
 |---|---:|---|
 | `listWorkSliceMs` | `16` | Positive integral list-work time slice in milliseconds; checks occur between complete rows |
+| `compactArchivedSummaries` | `false` | Serve navigation projections for cold archived Sessions; all Session ids remain listed, and history views load full projections on demand. |
 
 The generated [configuration catalog](../../../docs/config-catalog.md#deepseek-aidsh-api-session-controller) is the exhaustive source for accepted fields and their JSDoc.
 

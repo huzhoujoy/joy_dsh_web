@@ -195,6 +195,22 @@ describe('Session-list work slices', () => {
     expect(SessionController.Config({ listWorkSliceMs: 32 })).toMatchObject({ listWorkSliceMs: 32 })
   })
 
+  it('retains archived identities while deferring their non-navigation projections', async () => {
+    const h = await harness([{ id: 'archived', phase: 'cold' }, { id: 'active', phase: 'cold' }], 0)
+    h.ctx.provide('workspaceRegistry', { archivedSessionIds: [brandString<SessionId>('archived')] } as never)
+    const keys = new Set(['title', 'sessionListMetadata', 'modelSelection'] as const)
+    vi.spyOn(h.ctx.sessionProjections, 'summaryKeys').mockReturnValue(keys)
+    const read = vi.mocked(h.ctx.sessionProjections.getProjectionsFromCache)
+    const compact = new ApiSessionList(h.ctx, 16, true)
+
+    const rows = await compact.list()
+
+    expect(rows.map(row => row.sessionId)).toEqual(['archived', 'active'])
+    expect(read.mock.calls[0]?.[1]).toEqual(['title', 'sessionListMetadata'])
+    expect(read.mock.calls[1]?.[1]).toBe(keys)
+    expect(rows[0]?.projections?.values.sessionListMetadata).toEqual({ blank: false, lastPromptAt: null })
+  })
+
   it('rejects the nativeOpen field that moved to workspace-files', () => {
     // @ts-expect-error -- a profile written for an earlier release can still carry the moved field.
     expect(() => SessionController.Config({ nativeOpen: false })).toThrow('expected nullable')

@@ -263,3 +263,7 @@ restart`）+ 原 41 例 **41/41** + 原 27 例独立套件 **27/27**，断言零
 - 重建校验记录（2026-12-17，隔离环境 /tmp/dsb-iso-minfix，临时可清理）：以已安装副本反向
   apply 活补丁得 pristine 0.4.12 → 正向 apply 补丁 → 与已安装副本 cmp 逐字节一致
   （channel.js / client.js / index.js / store.js / roster.js 全部 IDENTICAL）。
+
+## Web account authentication
+
+`dsh-webui-auth@0.3.7.patch` adapts account sessions to the current Connection authentication registry. The login page issues its HttpOnly account Cookie, which authenticates an owner Peer for HTTP and WebSocket history reads. Revocation disposes the Peer and its streams. The Web profile enables this bundle and disables its default `authentication-token` row. Reapply the patch through the profile’s pnpm `patchedDependencies` and approve its installed content in the Bot plugin manager after a patch change. `scripts/start-web.sh` checks that an installed account-authentication bundle remains enabled before launching the Web profile.
