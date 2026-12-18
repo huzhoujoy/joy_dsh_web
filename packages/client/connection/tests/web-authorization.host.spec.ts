@@ -8,13 +8,11 @@ import * as Connection from '../src/index.ts'
 const roots: Context[] = []
 afterEach(async () => { for (const root of roots.splice(0)) await root.fiber.dispose() })
 
-type MountedConfig = Omit<Connection.ConnectionConfig, 'recovery'> & { recovery?: Connection.ConnectionRecoveryConfig }
-
-async function mounted(config?: MountedConfig) {
+async function mounted() {
   const ctx = new Context()
   roots.push(ctx)
   await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
-  const connection = ctx.plugin(Connection, config)
+  const connection = ctx.plugin(Connection)
   await connection.await()
   return { ctx, connection, origin: ctx.webServer.getOrigin() }
 }
@@ -44,45 +42,26 @@ it('checks anonymous route sources without authenticating their credentials', as
   expect(handler.mock.calls[0]?.[2]).toBeUndefined()
 })
 
-it('admits loopback requests as the owner peer without a credential provider', async () => {
+it('authenticates once and passes the selected Peer to shared and custom RPC routes', async () => {
   const { ctx, origin } = await mounted()
-  const service = ctx.connection
-  const authenticate = vi.fn(() => service.createPeer({ principal: { kind: 'owner' } }))
-  service.authentication.register({ authenticate })
-  const handler = vi.fn<Connection.ConnectionRpcHandler>(async (_endpoint, _payload, _signal, caller) => ({ ok: true, value: caller.id }))
-  service.rpc.intercept('/api', () => true, handler)
-  const response = await fetch(`${origin}/api/fixture/read`, {
-    method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ type: 'client-request', rpcId: 'one', method: 'fixture/read', payload: {} }),
-  })
-  expect(response.status).toBe(200)
-  expect(await response.json()).toMatchObject({ result: { ok: true, value: service.browserPeer.id } })
-  expect(authenticate).not.toHaveBeenCalled()
-  expect(handler.mock.calls.every(call => call[3] === service.browserPeer)).toBe(true)
-})
-
-it('still authenticates a request on a non-loopback trusted authority', async () => {
-  const { ctx, origin } = await mounted({ trustedHosts: ['harness.example'] })
-  const service = ctx.connection
-  const peer = service.createPeer({ principal: { kind: 'owner' } })
+  const peer = ctx.connection.createPeer({ principal: { kind: 'owner' } })
   const authenticate = vi.fn(() => peer)
-  service.authentication.register({ authenticate })
+  ctx.connection.authentication.register({ authenticate })
   const handler = vi.fn<Connection.ConnectionRpcHandler>(async (_endpoint, _payload, _signal, caller) => ({ ok: true, value: caller.id }))
-  service.rpc.intercept('/api', () => true, handler)
-  const body = JSON.stringify({ type: 'client-request', rpcId: 'one', method: 'fixture/read', payload: {} })
-  const status = await new Promise<number | undefined>((resolve, reject) => {
-    const request = httpRequest(`${origin}/api/fixture/read`, {
-      method: 'POST',
-      headers: { host: 'harness.example', 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(body)) },
-    }, (response) => {
-      response.resume()
-      response.once('end', () => { resolve(response.statusCode) })
+  ctx.connection.rpc.intercept('/api', () => true, handler)
+  await ctx.plugin({ inject: ['connection', 'webServer'], apply(owner: Context) {
+    owner.connection.rpc.handle('/custom', handler)
+  } }).await()
+  for (const channel of ['/api', '/custom']) {
+    const response = await fetch(`${origin}${channel}/fixture/read`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ type: 'client-request', rpcId: 'one', method: 'fixture/read', payload: {} }),
     })
-    request.once('error', reject)
-    request.end(body)
-  })
-  expect(status).toBe(200)
-  expect(authenticate).toHaveBeenCalled()
+    expect(response.status).toBe(200)
+    expect(await response.json()).toMatchObject({ result: { ok: true, value: peer.id } })
+  }
+  expect(authenticate).toHaveBeenCalledTimes(2)
+  expect(handler).toHaveBeenCalledTimes(2)
   expect(handler.mock.calls.every(call => call[3] === peer)).toBe(true)
 })
 
@@ -90,11 +69,8 @@ it('withdraws authorization with Connection and leaves authenticated routes unav
   const { ctx, connection, origin } = await mounted()
   const handler = vi.fn<WebRoute['handler']>((_request, response) => { response.end('private') })
   ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: '/private', handler }))
-  // Loopback requests are admitted by the short-circuit as the owner peer,
-  // so no provider credential is required before disposal.
-  expect((await fetch(`${origin}/private`)).status).toBe(200)
-  expect(handler).toHaveBeenCalled()
+  expect((await fetch(`${origin}/private`)).status).toBe(401)
   await connection.dispose()
   expect((await fetch(`${origin}/private`)).status).toBe(503)
-  expect(handler).toHaveBeenCalledTimes(1)
+  expect(handler).not.toHaveBeenCalled()
 })

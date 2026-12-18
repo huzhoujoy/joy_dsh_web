@@ -103,34 +103,6 @@ function isBindAddressAuthority(hostUrl: URL, bindHost: string | undefined): boo
 }
 
 /**
- * Whether the request Host names a loopback authority (`localhost`, `::1`, or
- * any 127/8 literal). The browser-trust fence already admits these; this
- * predicate lets the host admit loopback callers without a browser credential.
- * It reads the Host only: the rebinding and Origin fences still apply before
- * this short-circuit.
- */
-export function isLoopbackAuthorityRequest(request: ConnectionTrustRequest): boolean {
-  const host = header(request.headers, 'host')
-  if (host === undefined) return false
-  const hostUrl = parseAuthority(host)
-  return hostUrl !== undefined && isLoopbackHostname(hostUrl.hostname)
-}
-
-/**
- * Whether the request carries a credential that must still be verified. A
- * loopback request without one is admitted as the in-process owner; any
- * presented Cookie or Authorization header still goes through the registered
- * providers, so operator session scoping, expiry and withdrawal keep working
- * on the local carrier too.
- */
-export function hasRequestCredential(request: ConnectionTrustRequest): boolean {
-  const cookie = header(request.headers, 'cookie')
-  if (cookie !== undefined && cookie.trim() !== '') return true
-  const authorization = header(request.headers, 'authorization')
-  return authorization !== undefined && authorization.trim() !== ''
-}
-
-/**
  * Decide whether one request satisfies the deployment's source policy.
  * @param request - Node HTTP or Fetch request facts (headers).
  * @param trustedHosts - non-loopback authorities this deployment serves: exact `host:port`, or port-less `host` matching any port.
