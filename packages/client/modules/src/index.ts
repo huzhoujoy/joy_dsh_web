@@ -20,6 +20,7 @@ import type { Entry } from '@deepseek-ai/cordis-plugin-loader'
 import type { IndexInjection } from '@deepseek-ai/dsh-host-webserver'
 import type { Principal } from '@deepseek-ai/dsh-typert-protocol'
 import { PACKAGE_ASSET_SEGMENT, packageAssetMediaType } from './assets.ts'
+import { COMPRESS_MIN_BYTES, EncodingTwins, isCompressibleMediaType, negotiateEncoding } from './compress.ts'
 import { CLIENT_CHUNK_FILE } from './chunks.ts'
 import { exactPackageSpecifier, parseClientIsolation, parseDshClient, stripClientSuffix } from './protocol.ts'
 import { SyncedConfigPublisher } from './config-sync.ts'
@@ -655,6 +656,8 @@ export class ClientModuleRegistry extends Service {
   private readonly dirty = new Set<string>()
   private responses = new Map<string, LazyResponse>()
   private batchResponses = new Map<string, LazyResponse>()
+  /** Compressed twins of immutable bundle bodies, keyed by revision-carrying URL. */
+  private readonly twins = new EncodingTwins()
   /** One prior graph generation covers a request racing the HMR recomposition that replaced its URL. */
   private previousBatchResponses = new Map<string, LazyResponse>()
   private flushQueued = false
@@ -759,11 +762,28 @@ export class ClientModuleRegistry extends Service {
    */
   async fetchBundle(request: Request): Promise<Response> {
     const resource = await this.bundleResource(request.method, request.url, request.headers.get('if-none-match') ?? undefined)
+    const headers = new Headers(resource.headers)
+    // The Web server flushes this route's headers before the first body chunk, so
+    // its compression middleware never inspects these bytes. An immutable bundle
+    // is compressed here instead, once per revision, and the twin is cached.
+    let compressed: Buffer | undefined
+    const coding = negotiateEncoding(request.headers.get('accept-encoding'))
+    if (resource.body instanceof Buffer
+      && request.method === 'GET'
+      && coding !== null
+      && headers.get('content-encoding') === null
+      && resource.body.byteLength >= COMPRESS_MIN_BYTES
+      && isCompressibleMediaType(headers.get('content-type'))) {
+      compressed = await this.twins.get(request.url, resource.body, coding)
+      headers.set('content-encoding', coding)
+      headers.set('vary', 'accept-encoding')
+    }
     const body = resource.body === undefined ? null
-      : resource.body instanceof Readable ? transforStreamBody(resource.body) : heldBody(resource.body)
+      : compressed !== undefined ? heldBody(compressed)
+        : resource.body instanceof Readable ? transforStreamBody(resource.body) : heldBody(resource.body)
     return new Response(body, {
       status: resource.status,
-      ...(resource.headers === undefined ? {} : { headers: resource.headers }),
+      ...(resource.headers === undefined && compressed === undefined ? {} : { headers }),
     })
   }
 

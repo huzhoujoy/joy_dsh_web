@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { runInNewContext } from 'node:vm'
+import { brotliDecompressSync, gunzipSync } from 'node:zlib'
 import { Context, FiberState } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { renderIndexInjections, type WebServer, type WebResourceRoute, type WebRoute } from '@deepseek-ai/dsh-host-webserver'
@@ -1042,6 +1043,14 @@ describe('client bundle activation', () => {
     expect(shellResponse.status).toBe(200)
     expect(shellResponse.headers.get('cache-control')).toBe('public, max-age=31536000, immutable')
     expect(await shellResponse.text()).toBe(batchScript.body.toString('utf8'))
+    // Below the threshold an encoding would cost more than it saves, so the body stays plain
+    // even when the client advertises every coding the shell route can produce.
+    const plain = batchScript.body
+    expect(plain.byteLength).toBeLessThan(1024)
+    const identity = await service.fetchBundle(new Request(`dsh-app://app/${batch.url}`, {
+      headers: { 'accept-encoding': 'gzip, deflate, br' },
+    }))
+    expect(identity.headers.get('content-encoding')).toBeNull()
     expect((await routeRequest(route, batch.url, 'HEAD')).body).toHaveLength(0)
     expect((await routeRequest(route, batch.url, 'POST')).status).toBe(405)
     const batchMap = await routeRequest(route, mapUrl(batch.url))
@@ -1071,6 +1080,33 @@ describe('client bundle activation', () => {
     expect(JSON.parse(nextMap.body.toString('utf8'))).toMatchObject({
       sections: [{ map: { sources: ['/plugins/@fixture/source-map/src/changed.tsx'] } }],
     })
+
+    // The shell route compresses its own bytes because the Web server flushes these headers
+    // before the first chunk: brotli when the client admits it, gzip otherwise, never twice.
+    const large = `module.exports = { marker: ${JSON.stringify('deepseek-harness '.repeat(200))} }\n`
+    expect(Buffer.byteLength(large)).toBeGreaterThan(1024)
+    writeFileSync(clientPath, large)
+    const largeStat = statSync(clientPath)
+    utimesSync(clientPath, largeStat.atime, new Date(largeStat.mtimeMs + 2_000))
+    service.rebuilt(packageName)
+    const largeBatch = service.graph().batches[0]!
+    const plainLarge = await service.fetchBundle(new Request(`dsh-app://app/${largeBatch.url}`, {
+      headers: { 'accept-encoding': 'identity' },
+    }))
+    expect(plainLarge.headers.get('content-encoding')).toBeNull()
+    const plainBytes = Buffer.from(await plainLarge.arrayBuffer())
+    expect(plainBytes.byteLength).toBeGreaterThan(1024)
+    const brotli = await service.fetchBundle(new Request(`dsh-app://app/${largeBatch.url}`, {
+      headers: { 'accept-encoding': 'gzip, deflate, br' },
+    }))
+    expect(brotli.headers.get('content-encoding')).toBe('br')
+    expect(brotli.headers.get('vary')).toBe('accept-encoding')
+    expect(brotliDecompressSync(Buffer.from(await brotli.arrayBuffer())).equals(plainBytes)).toBe(true)
+    const gzipped = await service.fetchBundle(new Request(`dsh-app://app/${largeBatch.url}`, {
+      headers: { 'accept-encoding': 'gzip' },
+    }))
+    expect(gzipped.headers.get('content-encoding')).toBe('gzip')
+    expect(gunzipSync(Buffer.from(await gzipped.arrayBuffer())).equals(plainBytes)).toBe(true)
   })
 
   it('serves a package-local chunk only after its versioned URL is requested', async () => {

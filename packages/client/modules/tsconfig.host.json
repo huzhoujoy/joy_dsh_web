@@ -8,6 +8,7 @@
   "files": [
     "src/assets.ts",
     "src/chunks.ts",
+    "src/compress.ts",
     "src/config-projection.ts",
     "src/config-sync.ts",
     "src/index.ts",
