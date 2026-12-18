@@ -103,3 +103,25 @@ test('an invalid retention window is rejected when the plugin starts', async () 
   const plugin = await import('../src/index.mjs')
   assert.throws(() => plugin.apply({ effect: () => {} }, { botStatePath: '/tmp/x', botWorkspace: '/bot', archiveAfterDays: 5, intervalMs: 1, keepRecentPerScope: 1.5 }), /Invalid keepRecentPerScope/)
 })
+
+test('a total cap keeps the newest Scopes and drops the older candidates first', () => {
+  const state = {
+    bots: {},
+    rooms: {
+      busy: { segments: { view: [5, 4, 3, 2, 1].map(n => ({ sessionId: sessionId(n), endedAt: n })) } },
+      quiet: { segments: { view: [9, 8, 7].map(n => ({ sessionId: sessionId(n), endedAt: n })) } },
+    },
+    agents: {},
+  }
+  // Window of 3 per scope would protect 6; a cap of 4 must keep the 4 newest overall.
+  const ids = protectedSessionIds(state, 3, 4)
+  for (const n of [9, 8, 7, 5]) assert.ok(ids.has(sessionId(n)), sessionId(n))
+  for (const n of [4, 3, 2, 1]) assert.ok(!ids.has(sessionId(n)), sessionId(n))
+  // Without a cap the same window protects everything it covers.
+  assert.equal(protectedSessionIds(state, 3, 0).size, 6)
+})
+
+test('an invalid total cap is rejected when the plugin starts', async () => {
+  const plugin = await import('../src/index.mjs')
+  assert.throws(() => plugin.apply({ effect: () => {} }, { botStatePath: '/tmp/x', botWorkspace: '/bot', archiveAfterDays: 5, intervalMs: 1, keepRecentTotalCap: -3 }), /Invalid keepRecentTotalCap/)
+})
