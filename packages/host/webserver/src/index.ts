@@ -185,7 +185,7 @@ export interface Config {
    * over plain HTTP.
    */
   tls?: TlsConfig
-  /** Response compression for socket-backed HTTP requests. @default 'none' */
+  /** Response compression for socket-backed HTTP requests. @default 'gzip' */
   compression?: 'none' | 'gzip'
   /** Gzip DEFLATE level from 0 through 9. @default 1 */
   compressionLevel?: number
@@ -193,7 +193,9 @@ export interface Config {
   compressionThresholdBytes?: number
 }
 
-const DEFAULT_COMPRESSION = 'none' as const
+// Compressing by default keeps the served client bundles small for a tunneled
+// remote page; level 1 keeps the per-request CPU cost negligible.
+const DEFAULT_COMPRESSION = 'gzip' as const
 const DEFAULT_COMPRESSION_LEVEL = 1
 const DEFAULT_COMPRESSION_THRESHOLD_BYTES = 1024
 

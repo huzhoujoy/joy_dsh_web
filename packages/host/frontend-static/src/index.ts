@@ -6,12 +6,13 @@
  */
 
 import { createHash } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
+import { readFile, stat } from 'node:fs/promises'
 import { dirname, extname, join, normalize, resolve, sep } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type { PeerScope } from '@deepseek-ai/dsh-client-connection'
 import type {} from '@deepseek-ai/dsh-host-webserver'
+import { AssetCache, cacheControlFor } from './asset-cache.ts'
 
 /** Stable Cordis plugin name. */
 export const name = 'frontend-static'
@@ -30,6 +31,9 @@ export const Config: z<Config> = z.object({
 })
 
 const HTML_MIME = 'text/html; charset=utf-8'
+
+/** Dist files retained for repeat loads; roughly four packed client bundles fit below it. */
+const assetCache = new AssetCache(64 * 1024 * 1024)
 
 const MIME: Record<string, string> = {
   '.html': HTML_MIME,
@@ -95,11 +99,29 @@ async function serveStatic(
       body = renderIndex(html)
       headers = { 'content-type': HTML_MIME }
     } else {
-      body = await readFile(target)
+      const info = await stat(target)
+      const cacheControl = cacheControlFor(target)
+      const identity = { size: info.size, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs }
+      const hit = assetCache.get(target, identity)
+      if (hit !== undefined) {
+        const cached = {
+          'content-type': MIME[extname(target)] ?? 'application/octet-stream',
+          'cache-control': cacheControl,
+          etag: hit.etag,
+        }
+        if (request.headers.get('if-none-match') === hit.etag) return new Response(null, { status: 304, headers: cached })
+        return request.method === 'HEAD'
+          ? new Response(null, { status: 200, headers: cached })
+          : new Response(bytesBody(hit.bytes), { status: 200, headers: cached })
+      }
+      const bytes = await readFile(target)
       // Weak: gzip changes the transferred bytes.
-      const cache = { 'cache-control': 'no-cache', etag: `W/"${createHash('sha1').update(body).digest('base64url')}"` }
+      const etag = `W/"${createHash('sha1').update(bytes).digest('base64url')}"`
+      assetCache.retain(target, { bytes, etag, ...identity })
+      const cache = { 'cache-control': cacheControl, etag }
       if (request.headers.get('if-none-match') === cache.etag) return new Response(null, { status: 304, headers: cache })
       headers = { 'content-type': MIME[extname(target)] ?? 'application/octet-stream', ...cache }
+      body = bytes
     }
   } catch (error) {
     // Only absent or non-file targets are 404; other filesystem failures reach
