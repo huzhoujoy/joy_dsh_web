@@ -208,15 +208,15 @@ export class SessionController extends TypertRemoteService {
 
   /**
    * Read one page of visible Session rows without resuming an Agent.
-   * @param request - opaque page cursor from an earlier page.
+   * @param _request - opaque page cursor from an earlier page.
    * @param signal - cancellation for persistence reads and summary generation.
    * @returns this page's summaries ordered by activity, plus the next cursor.
    */
   @Remote('list')
-  async list(request: SessionListRequest, signal: AbortSignal): Promise<SessionListValue> {
+  async list(_request: SessionListRequest, signal: AbortSignal): Promise<SessionListValue> {
     const page = await this.listState.listPage(
       sessionId => this.ctx.remoteAccess.allows({ kind: 'session', id: sessionId }),
-      request.cursor,
+      _request.cursor,
       signal,
     )
     return { items: page.items, ...(page.nextCursor === undefined ? {} : { nextCursor: page.nextCursor }), total: page.total }
