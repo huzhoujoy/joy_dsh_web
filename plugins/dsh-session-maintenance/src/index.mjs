@@ -8,26 +8,39 @@ function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
-/** Add the newest `keepRecent` Segments of one chat scope, so recent switching stays warm. */
-function protectRecentSegments(segments, keepRecent, ids) {
-  if (!Array.isArray(segments)) return
+/** The newest `keepRecent` Segments of one chat scope, so recent switching stays warm. */
+function recentSegmentsOf(segments, keepRecent) {
+  if (!Array.isArray(segments)) return []
   const ordered = segments.filter(entry => isRecord(entry) && typeof entry.sessionId === 'string')
   ordered.sort((left, right) => (left.endedAt ?? 0) - (right.endedAt ?? 0))
-  for (const entry of ordered.slice(-keepRecent)) ids.add(entry.sessionId)
+  return ordered.slice(-keepRecent)
 }
 
-/** Add the newest Segments of every Room view and every single-chat Bot. */
-function protectRecentScopes(state, keepRecent, ids) {
+/**
+ * Add the newest Segments of every Room view and every single-chat Bot. `totalCap` bounds how
+ * many Sessions stay unarchived overall: the newest candidates win, so the busiest scopes keep
+ * their history warm while total memory and disk growth stay bounded.
+ */
+function protectRecentScopes(state, keepRecent, ids, totalCap = 0) {
   if (!Number.isSafeInteger(keepRecent) || keepRecent <= 0) return
+  const candidates = []
+  const gather = segments => {
+    for (const entry of recentSegmentsOf(segments, keepRecent)) {
+      candidates.push({ id: entry.sessionId, endedAt: entry.endedAt ?? 0 })
+    }
+  }
   for (const room of Object.values(state.rooms)) {
     if (!isRecord(room.segments)) continue
-    for (const segments of Object.values(room.segments)) protectRecentSegments(segments, keepRecent, ids)
+    for (const segments of Object.values(room.segments)) gather(segments)
   }
-  for (const bot of Object.values(state.bots)) protectRecentSegments(bot.segments, keepRecent, ids)
+  for (const bot of Object.values(state.bots)) gather(bot.segments)
+  candidates.sort((left, right) => right.endedAt - left.endedAt)
+  const limit = Number.isSafeInteger(totalCap) && totalCap > 0 ? totalCap : candidates.length
+  for (const candidate of candidates.slice(0, limit)) ids.add(candidate.id)
 }
 
 /** Collect current team identities and outstanding work from the saved roster. */
-export function protectedSessionIds(state, keepRecentPerScope = 0) {
+export function protectedSessionIds(state, keepRecentPerScope = 0, keepRecentTotalCap = 0) {
   if (!isRecord(state) || !['bots', 'rooms', 'agents'].every(key => isRecord(state[key]))) {
     throw new Error('Invalid DS Bot roster; cannot determine protected Sessions')
   }
@@ -53,7 +66,7 @@ export function protectedSessionIds(state, keepRecentPerScope = 0) {
   }
   // Retired parts stay archivable; only the newest Segments of each chat scope a reader
   // switches among keep their Agent and history warm.
-  protectRecentScopes(state, keepRecentPerScope, ids)
+  protectRecentScopes(state, keepRecentPerScope, ids, keepRecentTotalCap)
   return ids
 }
 
@@ -64,16 +77,19 @@ function validate(config) {
   for (const key of ['archiveAfterDays', 'intervalMs']) {
     if (!Number.isSafeInteger(config[key]) || config[key] <= 0) throw new Error(`Invalid ${key}`)
   }
-  if (config.keepRecentPerScope !== undefined
-    && (!Number.isSafeInteger(config.keepRecentPerScope) || config.keepRecentPerScope < 0)) {
-    throw new Error('Invalid keepRecentPerScope')
+  for (const key of ['keepRecentPerScope', 'keepRecentTotalCap']) {
+    if (config[key] !== undefined && (!Number.isSafeInteger(config[key]) || config[key] < 0)) {
+      throw new Error(`Invalid ${key}`)
+    }
   }
 }
 
 /** Archive only old, unowned, materialized Bot Sessions using the native registry. */
 export async function archiveIdleSessions(ctx, config, signal, now = Date.now()) {
   const readProtected = async () => protectedSessionIds(
-    JSON.parse(await readFile(config.botStatePath, 'utf8')), config.keepRecentPerScope ?? 0)
+    JSON.parse(await readFile(config.botStatePath, 'utf8')),
+    config.keepRecentPerScope ?? 0,
+    config.keepRecentTotalCap ?? 0)
   const protectedIds = await readProtected()
   const cutoff = now - config.archiveAfterDays * 86_400_000
   const snapshots = await ctx.sessionPersistence.list({ signal })
