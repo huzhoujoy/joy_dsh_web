@@ -59,11 +59,13 @@ export class ApiSessionList {
    * @param ctx - Host context carrying Session, query, persistence, and projection services.
    * @param workSliceMs - Resolved positive integral list-work budget in milliseconds.
    * @param compactArchivedSummaries - Whether archived cold rows carry only navigation projections.
+   * @param compactArchivedKeepRecent - Most recent rows exempt from that compaction.
    */
   constructor(
     private readonly ctx: Context,
     private readonly workSliceMs: number,
     private readonly compactArchivedSummaries = false,
+    private readonly compactArchivedKeepRecent = 0,
   ) {}
 
   /**
@@ -122,6 +124,11 @@ export class ApiSessionList {
     signal?.throwIfAborted()
     const archived = this.compactArchivedSummaries
       ? new Set(this.ctx.workspaceRegistry.archivedSessionIds) : undefined
+    // The records arrive ordered by activity, so the leading rows name the Sessions a reader opens
+    // first; keeping their full summary avoids a second read when switching among them.
+    const recent = archived !== undefined && this.compactArchivedKeepRecent > 0
+      ? new Set(records.slice(0, this.compactArchivedKeepRecent).map(record => record.header.id))
+      : undefined
     const summaryKeys = this.ctx.sessionProjections.summaryKeys()
     const archivedKeys = [...summaryKeys].filter(key => ARCHIVED_NAVIGATION_KEYS.has(key))
     const items: SessionSummary[] = []
@@ -143,7 +150,11 @@ export class ApiSessionList {
     }
     for (const record of cold) {
       signal?.throwIfAborted()
-      items.push(this.summarizeCold(record, archived?.has(record.header.id) === true ? archivedKeys : summaryKeys))
+      items.push(this.summarizeCold(
+        record,
+        archived?.has(record.header.id) === true && recent?.has(record.header.id) !== true
+          ? archivedKeys : summaryKeys,
+      ))
       if (performance.now() >= yieldDeadline) {
         await scheduler.yield()
         signal?.throwIfAborted()
