@@ -265,8 +265,6 @@ type SessionTreeProps = Pick<
   | 'sidebar.session.row.leading'
   | 'sidebar.session.row.hover'
 > & {
-  /** Append the next Host page when the loaded rows run out and older ones exist. */
-  loadMoreSessions?: (() => void) | undefined
   shortcuts: readonly import('@deepseek-ai/dsh-client-shortcuts/client').ShortcutCatalogEntry[]
   /** Always-mounted Session list snapshot. */
   list: SessionListState
@@ -360,7 +358,7 @@ function SessionTree({
   insertWorkspaceBefore,
   nestWorkspaces, groupExpansion, setGroupExpanded,
   setSessionOrder, home, t,
-  revealSessionId, onSessionRevealed, shortcuts, loadMoreSessions,
+  revealSessionId, onSessionRevealed, shortcuts,
 }: SessionTreeProps) {
   const panelActive = usePanelInfo(info => info.activePanelId !== null)
   const statuses = useSessionStatus(s => s)
@@ -655,7 +653,7 @@ function SessionTree({
             />
           )
         })}
-        {(collapsed.hiddenCount > 0 || list.nextCursor !== null && list.nextCursor !== undefined) && (
+        {collapsed.hiddenCount > 0 && (
           <button
             type="button"
             className={css.sessionOverflowButton}
@@ -666,24 +664,16 @@ function SessionTree({
                 dropWatermarks(key => key === group.key)
                 return
               }
-              if (collapsed.hiddenCount > 0) {
-                setStoredWatermarks(marks => ({
-                  ...marks,
-                  [group.key]: visible.hiddenCount <= SESSION_WATERMARK_BASE ? Infinity : watermark + SESSION_WATERMARK_BASE,
-                }))
-                setWatermarkMotionKey(key => key + 1)
-                return
-              }
-              // Every loaded row is visible and the Host still has older pages:
-              // read the next one rather than rendering rows nobody asked for.
-              loadMoreSessions?.()
+              setStoredWatermarks(marks => ({
+                ...marks,
+                [group.key]: visible.hiddenCount <= SESSION_WATERMARK_BASE ? Infinity : watermark + SESSION_WATERMARK_BASE,
+              }))
+              setWatermarkMotionKey(key => key + 1)
             }}
           >
             {sessionsExpanded
               ? t('sessions.collapse')
-              : collapsed.hiddenCount > 0
-                ? t('sessions.expand', { n: visible.hiddenCount })
-                : t('sessions.loadOlder', { n: Math.max((list.total ?? list.ids.length) - list.ids.length, 1) })}
+              : t('sessions.expand', { n: visible.hiddenCount })}
           </button>
         )}
       </div>
@@ -959,7 +949,6 @@ export function WorkspaceBrowser({
   deleteWorkspace,
   insertWorkspaceBefore,
   unarchiveSession,
-  loadMoreSessions,
   createWorkspace,
   searchSessions,
   searchResultLimit,
@@ -1475,7 +1464,6 @@ export function WorkspaceBrowser({
             )
             : (
               <SessionTree
-                loadMoreSessions={loadMoreSessions}
                 useSessionAccess={useSessionAccess}
                 useWorkspaceAccess={useWorkspaceAccess}
                 usePanelInfo={usePanelInfo}

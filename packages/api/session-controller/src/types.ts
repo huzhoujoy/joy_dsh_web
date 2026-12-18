@@ -194,13 +194,6 @@ export interface SessionListRequest {
 /** Session list response value. */
 export interface SessionListValue {
   readonly items: readonly SessionSummary[]
-  /**
-   * Opaque cursor for the next page of `items`; absent when this page reaches
-   * the end of the visible list. Callers that ignore it see the newest page.
-   */
-  readonly nextCursor?: string
-  /** Visible rows across every page, so a client can label "load more" honestly. */
-  readonly total?: number
 }
 
 /** Session search request. */

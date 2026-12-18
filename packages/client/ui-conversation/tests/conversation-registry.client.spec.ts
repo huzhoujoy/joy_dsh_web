@@ -97,7 +97,6 @@ function fakeSessions(ctx: Context): {
   }
   const sessions: ISessions = {
     list,
-    loadMore: () => Promise.resolve(),
     searchResultLimit: 50,
     create: () => Promise.reject(new Error('unused fake Sessions operation')),
     retain: () => reference,

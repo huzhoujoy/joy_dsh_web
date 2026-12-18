@@ -407,7 +407,6 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
       await workspaces.insertBefore(workspaceId, beforeWorkspaceId)
     },
     unarchiveSession: async (sessionId) => { await uiWorkspace.unarchiveSession(sessionId) },
-    loadMoreSessions: () => { void sessions.loadMore() },
     createWorkspace: input => workspaces.create(input),
     requestSearch: shortcutControls.search,
     requestAddWorkspace: shortcutControls.add,

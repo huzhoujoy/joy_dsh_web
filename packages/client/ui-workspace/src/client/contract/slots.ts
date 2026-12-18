@@ -340,12 +340,6 @@ export type DirectoryPickingHooks = PropsHooks<DirectoryPickingInjected['hooks']
  * browsing region drives.
  */
 export type WorkspaceBrowserInjected = {
-  /**
-   * Append the next page of the Host catalog. The first page arrives with the
-   * connection; older rows load only when the reader asks for them. Absent
-   * means the catalog arrives whole (fixtures, embeds without a Host list).
-   */
-  loadMoreSessions?: () => void
   /** Dismiss the settled Workspace dialog. */
   settleWorkspaceAction: () => void
   hooks: DirectoryPickingInjected['hooks'] & {

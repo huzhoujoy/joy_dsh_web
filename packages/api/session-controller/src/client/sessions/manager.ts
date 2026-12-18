@@ -55,10 +55,6 @@ export interface SessionListSnapshot {
   phase: SessionListPhase
   error: RemoteFailure | null
   projectionsBySession: Readonly<Record<SessionId, SessionProjectionSnapshot>>
-  /** Cursor for the next Host page; null when the loaded pages reach the end. */
-  nextCursor: string | null
-  /** Visible row count across every page (Host-reported). */
-  total: number
 
 }
 
@@ -114,12 +110,6 @@ export class SessionManager {
   private listPhase: SessionListPhase = 'pending'
   private listError: RemoteFailure | null = null
   private listInflight: Promise<void> | null = null
-  /** Opaque cursor for the next page of the Host list; null when the loaded pages reach the end. */
-  private listCursor: string | null = null
-  /** Rows the Host reports across every page, for the "show more" label. */
-  private listTotal = 0
-  /** Single-flight guard for appending the next page. */
-  private listMoreInflight: Promise<void> | null = null
   /** Active list request's mutation log; its identity also fences completion after reconnect. */
   private listMutations: SessionListMutation[] | null = null
   private readonly addresses = new Map<SessionId, SubagentAddress>()
@@ -449,10 +439,6 @@ export class SessionManager {
           for (const s of result.value.items) {
             if (s.projections !== undefined) this.applyListBlock(s.sessionId, s.projections)
           }
-          // A refresh replaces the paged window: the next page continues after
-          // what the Host just reported, never after a stale local count.
-          this.listCursor = result.value.nextCursor ?? null
-          this.listTotal = result.value.total ?? result.value.items.length
         } else {
           this.listState = 'error'
           this.listError = result.error
@@ -471,47 +457,6 @@ export class SessionManager {
       }
     })()
     return this.listInflight
-  }
-
-  /**
-   * Append the next page of the Host list. The first page arrives with the
-   * connection; older rows cost a round trip only when a reader asks for them.
-   * Duplicate ids are dropped so a concurrent mutation cannot mint a second row.
-   * @returns resolution after the page lands (or the caller's request joins one).
-   */
-  loadMore(): Promise<void> {
-    if (this.listCursor === null) return Promise.resolve()
-    if (this.listMoreInflight !== null) return this.listMoreInflight
-    const cursor = this.listCursor
-    const mutations = this.listMutations
-    this.listMoreInflight = (async () => {
-      try {
-        const result = await this.remote.session.list({ cursor })
-        if (this.listMutations !== mutations) return
-        if (!result.ok) {
-          this.listError = result.error
-          return
-        }
-        const known = new Set(this.summaries.map(summary => summary.sessionId))
-        const appended = result.value.items.filter(summary => !known.has(summary.sessionId))
-        for (const summary of result.value.items) {
-          if (summary.projections !== undefined) this.applyListBlock(summary.sessionId, summary.projections)
-          if (summary.running) this.engagedSessions.add(summary.sessionId)
-        }
-        this.summaries = [...this.summaries, ...appended]
-        this.listCursor = result.value.nextCursor ?? null
-        this.listTotal = result.value.total ?? this.listTotal
-        this.listState = 'idle'
-        this.listPhase = 'ready'
-      } catch (error) {
-        if (!isRemoteFailure(error)) throw error
-        this.listError = error
-      } finally {
-        this.listMoreInflight = null
-        this.notifier.markDirty()
-      }
-    })()
-    return this.listMoreInflight
   }
 
   /**
@@ -850,8 +795,6 @@ export class SessionManager {
       state: this.listState,
       phase: this.listPhase,
       error: this.listError,
-      nextCursor: this.listCursor,
-      total: this.listTotal,
       projectionsBySession: Object.fromEntries([...this.projectionStores].map(([sessionId, store]) => [
         sessionId,
         { values: store.values(), state: 'idle', error: null, ...this.projectionLoads.get(sessionId) },
