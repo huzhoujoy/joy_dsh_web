@@ -200,7 +200,7 @@ describe('Session-list work slices', () => {
     h.ctx.provide('workspaceRegistry', { archivedSessionIds: [brandString<SessionId>('archived')] } as never)
     const keys = new Set(['title', 'sessionListMetadata', 'modelSelection'] as const)
     vi.spyOn(h.ctx.sessionProjections, 'summaryKeys').mockReturnValue(keys)
-    const read = vi.mocked(h.ctx.sessionProjections.getProjectionsFromCache)
+    const read = vi.spyOn(h.ctx.sessionProjections, 'getProjectionsFromCache')
     const compact = new ApiSessionList(h.ctx, 16, true)
 
     const rows = await compact.list()
