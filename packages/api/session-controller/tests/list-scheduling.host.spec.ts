@@ -193,6 +193,10 @@ describe('Session-list work slices', () => {
   it('resolves default and overridden budgets', () => {
     expect(SessionController.Config({}).listWorkSliceMs).toBe(16)
     expect(SessionController.Config({ listWorkSliceMs: 32 })).toMatchObject({ listWorkSliceMs: 32 })
+    expect(SessionController.Config({}).compactArchivedSummaries).toBe(false)
+    expect(SessionController.Config({}).compactArchivedKeepRecent).toBe(0)
+    expect(SessionController.Config({ compactArchivedSummaries: true, compactArchivedKeepRecent: 15 }))
+      .toMatchObject({ compactArchivedSummaries: true, compactArchivedKeepRecent: 15 })
   })
 
   it('retains archived identities while deferring their non-navigation projections', async () => {
@@ -209,6 +213,33 @@ describe('Session-list work slices', () => {
     expect(read.mock.calls[0]?.[1]).toEqual(['title', 'sessionListMetadata'])
     expect(read.mock.calls[1]?.[1]).toBe(keys)
     expect(rows[0]?.projections?.values.sessionListMetadata).toEqual({ blank: false, lastPromptAt: null })
+  })
+
+  it('keeps the most recent archived rows uncompacted', async () => {
+    const h = await harness([
+      { id: 'newest', phase: 'cold' },
+      { id: 'older', phase: 'cold' },
+      { id: 'oldest', phase: 'cold' },
+    ], 0)
+    h.ctx.provide('workspaceRegistry', {
+      archivedSessionIds: [
+        brandString<SessionId>('newest'),
+        brandString<SessionId>('older'),
+        brandString<SessionId>('oldest'),
+      ],
+    } as never)
+    const keys = new Set(['title', 'sessionListMetadata', 'modelSelection'] as const)
+    vi.spyOn(h.ctx.sessionProjections, 'summaryKeys').mockReturnValue(keys)
+    const read = vi.spyOn(h.ctx.sessionProjections, 'getProjectionsFromCache')
+    const compact = new ApiSessionList(h.ctx, 16, true, 1)
+
+    const rows = await compact.list()
+
+    expect(rows.map(row => row.sessionId)).toEqual(['newest', 'older', 'oldest'])
+    // The leading row keeps the full summary; the rows behind it carry navigation keys only.
+    expect(read.mock.calls[0]?.[1]).toBe(keys)
+    expect(read.mock.calls[1]?.[1]).toEqual(['title', 'sessionListMetadata'])
+    expect(read.mock.calls[2]?.[1]).toEqual(['title', 'sessionListMetadata'])
   })
 
   it('rejects the nativeOpen field that moved to workspace-files', () => {

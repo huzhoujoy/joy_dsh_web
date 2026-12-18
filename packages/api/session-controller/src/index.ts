@@ -76,10 +76,12 @@ export interface Config {
   readonly listWorkSliceMs?: number
   /** Limit cold archived rows to navigation metadata; opening the Session loads its detailed projections. */
   readonly compactArchivedSummaries?: boolean
+  /** Most recent Sessions that keep their full summary even when archived; 0 compacts every archived row. */
+  readonly compactArchivedKeepRecent?: number
 }
 
 /** Deployment policy after schema defaults have been applied. */
-type ResolvedConfig = Config & Required<Pick<Config, 'listWorkSliceMs' | 'compactArchivedSummaries'>>
+type ResolvedConfig = Config & Required<Pick<Config, 'listWorkSliceMs' | 'compactArchivedSummaries' | 'compactArchivedKeepRecent'>>
 
 /** Host service backing the generated `ctx.remote.session` namespace. */
 export class SessionController extends TypertRemoteService {
@@ -102,6 +104,7 @@ export class SessionController extends TypertRemoteService {
     nativeOpen: z.never().description('Moved to the workspace-files plugin configuration.'),
     listWorkSliceMs: z.natural().min(1).default(16),
     compactArchivedSummaries: z.boolean().default(false),
+    compactArchivedKeepRecent: z.natural().default(0),
   })
 
   private historyController!: HistoryController
@@ -114,6 +117,7 @@ export class SessionController extends TypertRemoteService {
   private listState!: ApiSessionList
   private readonly listWorkSliceMs: number
   private readonly compactArchivedSummaries: boolean
+  private readonly compactArchivedKeepRecent: number
   private readonly promotions = new Set<Promise<void>>()
 
   /**
@@ -125,6 +129,7 @@ export class SessionController extends TypertRemoteService {
     const resolved = SessionController.Config(config)
     this.listWorkSliceMs = resolved.listWorkSliceMs
     this.compactArchivedSummaries = resolved.compactArchivedSummaries
+    this.compactArchivedKeepRecent = resolved.compactArchivedKeepRecent
   }
 
   protected async [Service.init](): Promise<void> {
@@ -149,7 +154,7 @@ export class SessionController extends TypertRemoteService {
     this.historyController = new HistoryController(ctx)
     this.stateController = new StateController(ctx, this.historyController)
     this.webController = new WebController(ctx, this.historyController, (observation) => { this.promote(observation) })
-    this.listState = new ApiSessionList(ctx, this.listWorkSliceMs, this.compactArchivedSummaries)
+    this.listState = new ApiSessionList(ctx, this.listWorkSliceMs, this.compactArchivedSummaries, this.compactArchivedKeepRecent)
     await this.commands.initialize()
     ctx.fiber.assertActive()
     await this.listState.initialize()
@@ -367,6 +372,20 @@ export class SessionController extends TypertRemoteService {
    */
   @Remote
   events(request: SessionPageRequest, signal: AbortSignal): Promise<SessionEventsPage> {
+    return this.historyController.events(request, signal)
+  }
+
+  /**
+   * Host-local alias of {@link events} for plugins written against the pre-split name.
+   * `ds-bot` reads Session history through `ctx.sessionController.page(...)`; the history,
+   * state, and web controller split renamed that entry point to `events`, so without this
+   * alias its memory review and follow rotation fail with `page is not a function` and the
+   * bot stops publishing new parts.
+   * @param request - durable address, optional fixed cut, backward cursor, and page budget.
+   * @param signal - cancellation for persistence reads.
+   * @returns one chronological page with its inclusive cursor.
+   */
+  page(request: SessionPageRequest, signal: AbortSignal): Promise<SessionEventsPage> {
     return this.historyController.events(request, signal)
   }
 
