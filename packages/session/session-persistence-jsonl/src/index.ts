@@ -14,7 +14,7 @@ import {
   sessionFormatCatalog,
 } from '@deepseek-ai/dsh-session-format-catalog'
 import { readdirSync, type Dirent } from 'node:fs'
-import { open, mkdir, readdir, readFile, realpath, link, rename, rm, stat, truncate, writeFile } from 'node:fs/promises'
+import { open, mkdir, readdir, realpath, link, rm, stat, truncate } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { scheduler } from 'node:timers/promises'
@@ -208,13 +208,6 @@ interface ListedHeader {
   readonly metadata: GenerationHeader | undefined
 }
 
-/** On-disk form of {@link JsonlSessionPersistence}'s listing headers, so a cold process skips header reads. */
-const LISTING_INDEX_FILE = '.listing-index.v1.json'
-/** Bumped when the on-disk listed-header shape changes; unknown versions are ignored. */
-const LISTING_INDEX_VERSION = 1
-/** Debounce for writing the listing index after a listing changed it. */
-const LISTING_INDEX_FLUSH_MS = 1500
-
 /** One backend-owned historical preparation shared by its current callers. */
 interface MigrationPreparation {
   readonly sourcePath: string
@@ -385,15 +378,6 @@ export class JsonlSessionPersistence extends SessionPersistence {
    * reuses the path-identity check its first read passed.
    */
   private listedHeaders = new Map<string, ListedHeader>()
-  /**
-   * Listed headers persisted across processes, mirroring {@link listedHeaders}.
-   * A cold backend answers a listing from stat revisions plus this map instead
-   * of decompressing every generation header; entries whose revision moved are
-   * re-read, so a foreign write still invalidates them.
-   */
-  private listingIndex: Map<string, ListedHeader> | undefined
-  private listingIndexLoading: Promise<Map<string, ListedHeader>> | undefined
-  private listingIndexFlushTimer: ReturnType<typeof setTimeout> | undefined
   /** One joinable decode/migration operation per selected historical Session file revision. */
   private readonly migrationPreparations = new Map<SessionId, MigrationPreparation>()
 
@@ -1306,7 +1290,6 @@ export class JsonlSessionPersistence extends SessionPersistence {
     signal?.throwIfAborted()
     const generations = await this.listCheckedGenerations(signal)
     const previous = this.listedHeaders
-    const persisted = await this.loadListingIndex()
     const listed = new Map<string, ListedHeader>()
     const headers = await settleLimited(this.listLimit, generations, async (selected) => {
       signal?.throwIfAborted()
@@ -1320,7 +1303,7 @@ export class JsonlSessionPersistence extends SessionPersistence {
       }
       signal?.throwIfAborted()
       const revision = fileRevision(identity)
-      const memo = previous.get(selected.sourcePath) ?? persisted.get(selected.sourcePath)
+      const memo = previous.get(selected.sourcePath)
       const metadata = memo !== undefined && memo.revision === revision
         ? memo.metadata
         : await this.readListedHeader(selected, signal)
@@ -1343,70 +1326,7 @@ export class JsonlSessionPersistence extends SessionPersistence {
     }
     signal?.throwIfAborted()
     this.listedHeaders = listed
-    this.publishListingIndex(listed)
     return { artifacts, revisions }
-  }
-
-  /**
-   * Load the persisted listing index, tolerating any unusable file as empty.
-   * @returns the shared map this backend reads memoized headers from.
-   */
-  private async loadListingIndex(): Promise<Map<string, ListedHeader>> {
-    if (this.listingIndex !== undefined) return this.listingIndex
-    this.listingIndexLoading ??= (async () => {
-      const map = new Map<string, ListedHeader>()
-      try {
-        const raw = await readFile(join(this.root, LISTING_INDEX_FILE), 'utf8')
-        const parsed = JSON.parse(raw) as {
-          version?: unknown
-          files?: Record<string, { revision?: unknown; metadata?: GenerationHeader | null }>
-        }
-        if (parsed.version === LISTING_INDEX_VERSION && parsed.files !== undefined && parsed.files !== null) {
-          for (const [path, entry] of Object.entries(parsed.files)) {
-            if (entry === null || typeof entry.revision !== 'string') continue
-            map.set(path, {
-              revision: brandString<PersistenceRevision>(entry.revision),
-              metadata: entry.metadata ?? undefined,
-            })
-          }
-        }
-      } catch {
-        /* A missing, unreadable, or stale index only costs header reads. */
-      }
-      this.listingIndex = map
-      return map
-    })()
-    return this.listingIndexLoading
-  }
-
-  /** Replace the persisted listing index with one complete listing and schedule its write. */
-  private publishListingIndex(listed: Map<string, ListedHeader>): void {
-    this.listingIndex = listed
-    if (this.listingIndexFlushTimer !== undefined) return
-    const timer = setTimeout(() => {
-      this.listingIndexFlushTimer = undefined
-      void this.flushListingIndex()
-    }, LISTING_INDEX_FLUSH_MS)
-    timer.unref?.()
-    this.listingIndexFlushTimer = timer
-  }
-
-  /** Atomically persist the listing index; failures only cost header reads later. */
-  private async flushListingIndex(): Promise<void> {
-    const index = this.listingIndex
-    if (index === undefined) return
-    const files: Record<string, { revision: string; metadata: GenerationHeader | null }> = {}
-    for (const [path, entry] of index) {
-      files[path] = { revision: String(entry.revision), metadata: entry.metadata ?? null }
-    }
-    const target = join(this.root, LISTING_INDEX_FILE)
-    const temp = `${target}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
-    try {
-      await writeFile(temp, JSON.stringify({ version: LISTING_INDEX_VERSION, files }), 'utf8')
-      await rename(temp, target)
-    } catch {
-      await rm(temp, { force: true }).catch(() => {})
-    }
   }
 
   /** Read one listed generation header; an unsupported or corrupt log is not a listed Session. */
