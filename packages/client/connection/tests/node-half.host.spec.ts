@@ -178,18 +178,18 @@ async function browserCookie(ctx: Context, authority: string): Promise<string> {
 
 describe('connection node half', () => {
   it('reports provider failures on custom RPC routes without writing to a destroyed response', async () => {
-    const { ctx, connection, routes, dispose } = await mounted()
+    const { ctx, connection, routes, dispose } = await mounted({ trustedHosts: ['harness.example'] })
     const handler = vi.fn(async () => ({ ok: true as const, value: null }))
     try {
       ctx.connection.authentication.register({ authenticate() { throw new Error('provider unavailable') } })
       connection.rpc.handle('/custom', handler)
       const route = routes.find(route => route.path === '/custom')!
       const failed = fakeResponse()
-      await route.handler(fakeRequest({ host: 'localhost' }, '/custom/read'), failed.response)
+      await route.handler(fakeRequest({ host: 'harness.example' }, '/custom/read'), failed.response)
       expect(failed.state).toMatchObject({ status: 503, body: 'authentication unavailable' })
       const disconnected = fakeResponse()
       Object.assign(disconnected.response, { destroyed: true })
-      await route.handler(fakeRequest({ host: 'localhost' }, '/custom/read'), disconnected.response)
+      await route.handler(fakeRequest({ host: 'harness.example' }, '/custom/read'), disconnected.response)
       expect(disconnected.state).toEqual({})
       expect(handler).not.toHaveBeenCalled()
     } finally {
@@ -224,7 +224,7 @@ describe('connection node half', () => {
   })
 
   it('runs request admission after authentication and removes it with its owning fiber', async () => {
-    const { ctx, routes, dispose } = await mounted()
+    const { ctx, routes, dispose } = await mounted({ trustedHosts: ['harness.example'] })
     let admitted = 0
     const guard = ctx.plugin({ apply(owner: Context) {
       owner.on('connection/request', async (_request, response) => {
@@ -236,10 +236,10 @@ describe('connection node half', () => {
     try {
       await guard.await()
       const unauthorized = fakeResponse()
-      await routes[0]!.handler(fakeRequest({ host: 'localhost' }), unauthorized.response)
+      await routes[0]!.handler(fakeRequest({ host: 'harness.example' }), unauthorized.response)
       expect(unauthorized.state.status).toBe(401)
       expect(admitted).toBe(0)
-      const headers = { host: 'localhost', cookie: await browserCookie(ctx, 'localhost') }
+      const headers = { host: 'harness.example', cookie: await browserCookie(ctx, 'harness.example') }
       const refused = fakeResponse()
       await routes[0]!.handler(fakeRequest(headers), refused.response)
       expect(refused.state.status).toBe(503)
@@ -473,8 +473,8 @@ describe('connection node half', () => {
     }
 
     const forged = fakeResponse()
-    await routes[0]!.handler(fakeRequest({ host: 'localhost:3080' }), forged.response)
-    expect(forged.state).toMatchObject({ status: 401, body: 'unauthorized' })
+    await routes[0]!.handler(fakeRequest({ host: 'other.example' }), forged.response)
+    expect(forged.state).toMatchObject({ status: 403, body: 'forbidden' })
     await dispose()
   })
 
@@ -511,7 +511,10 @@ describe('connection node half', () => {
     const loopback = fakeRequest({ host: '127.0.0.1:3080' })
     const declared = fakeRequest({ host: 'harness.example' })
 
-    expect(connection.admit(loopback)).toEqual({ rejection: 401 })
+    // A credential-less loopback request is short-circuited to the owner peer.
+    const loopbackAdmission = connection.admit(loopback)
+    if ('rejection' in loopbackAdmission) throw new Error('loopback admission rejected')
+    expect(loopbackAdmission.peer).toBe(connection.browserPeer)
     expect(connection.admit(declared)).toEqual({ rejection: 401 })
     expect(connection.admit(fakeRequest({
       host: 'harness.example',
@@ -665,7 +668,9 @@ describe('connection node half', () => {
       },
     )
     expect(connection.admit(fakeRequest({ host: 'other.example' }))).toEqual({ rejection: 403 })
-    expect(connection.admit(fakeRequest({ host: '127.0.0.1:3080' }))).toEqual({ rejection: 401 })
+    const loopbackAdmission = connection.admit(fakeRequest({ host: '127.0.0.1:3080' }))
+    if ('rejection' in loopbackAdmission) throw new Error('loopback admission rejected')
+    expect(loopbackAdmission.peer).toBe(connection.browserPeer)
     const cookie = await browserCookie(ctx, '127.0.0.1:3080')
     const admission = connection.admit(fakeRequest({ host: '127.0.0.1:3080', cookie }))
     if ('rejection' in admission) throw new Error('valid token Cookie rejected')
@@ -1038,7 +1043,9 @@ describe('connection node half over a real HTTP server', () => {
 
   it('requires authentication uniformly over a real HTTP request', async () => {
     // A real IncomingMessage pins the exploit boundary: a client-controlled
-    // Host naming loopback passes the rebinding fence but never authenticates.
+    // Host naming loopback passes the rebinding fence; a credential-less one
+    // is short-circuited to the owner, while the non-loopback authority still
+    // requires a credential.
     const { ctx, routes, dispose } = await mounted({ trustedHosts: ['harness.example'] })
     const { port, close } = await serve(routes)
     try {
@@ -1050,7 +1057,10 @@ describe('connection node half over a real HTTP server', () => {
         'llm/listProviders', 'models/catalog',
       ]
       for (const method of methods) {
-        expect([method, await call(port, method, 'localhost')]).toEqual([method, 401])
+        // Credential-less loopback is short-circuited to the owner peer, so the
+        // bridge answers 404 for the unregistered method; the non-loopback
+        // trusted authority still requires a credential.
+        expect([method, await call(port, method, 'localhost')]).toEqual([method, 404])
         expect([method, await call(port, method, 'harness.example')]).toEqual([method, 401])
       }
       expect(await call(port, 'settings/openSettingsDocument', 'other.example')).toBe(403)

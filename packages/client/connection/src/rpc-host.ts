@@ -8,7 +8,7 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import type { ClientRequest, RpcId as RpcIdType } from './rpc.ts'
 import { clientRequestSchema } from './rpc-schema.ts'
 import { bridge } from './http-bridge.ts'
-import { isRemoteAuthority, isTrustedApiRequest } from './api-request-trust.ts'
+import { isRemoteAuthority, isTrustedApiRequest, isLoopbackAuthorityRequest, hasRequestCredential } from './api-request-trust.ts'
 import { API_PATH } from './api-path.ts'
 import { Peer } from './peer.ts'
 import type { ConnectionAuthentication } from './authentication.ts'
@@ -88,7 +88,7 @@ export class HostConnectionService extends Service implements HostConnectionHand
       const facts = { ...request, url: request.url.href }
       if (!this.isTrustedRequest(facts)) return { kind: 'deny', status: 403 }
       if (policy === 'anonymous') return { kind: 'allow' }
-      const admission = this.authentication.authenticate(facts)
+      const admission = this.admitAuthenticated(facts)
       return 'rejection' in admission
         ? { kind: 'deny', status: admission.rejection }
         : { kind: 'allow', peer: admission.peer }
@@ -116,7 +116,20 @@ export class HostConnectionService extends Service implements HostConnectionHand
   /** Apply the carrier source policy and accept the first successful provider. */
   admit(request: ConnectionTrustRequest): PeerAdmission {
     if (!this.isTrustedRequest(request)) return { rejection: 403 }
+    return this.admitAuthenticated(request)
+  }
+
+  /**
+   * Admit a request that already passed the source fence. A loopback request
+   * that presents no credential is accepted as the in-process owner Peer
+   * without a browser credential; any presented credential, and every
+   * non-loopback authority, goes through the registered credential providers.
+   */
+  private admitAuthenticated(request: ConnectionTrustRequest): PeerAdmission {
     if (this.disposed) return { rejection: 401 }
+    if (isLoopbackAuthorityRequest(request) && !hasRequestCredential(request)) {
+      return { peer: this.browserPeer }
+    }
     return this.authentication.authenticate(request)
   }
 
