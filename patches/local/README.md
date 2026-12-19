@@ -1,21 +1,33 @@
 # patches/local — 本地补丁参考副本（未提交，等 joy 验收后下达提交指令）
 
-## ds-bot@0.4.14.patch — 0.4.14 隔离重基（2026-12-19，46 hunk / 11 文件，sha256 `27aea53d…`）
+## ds-bot@0.4.14.patch — 0.4.14 隔离重基（2026-12-19，48 hunk / 12 文件，sha256 `4f8c5613…`）
 
 从 0.4.13 活补丁（`e4b68702…`，51 hunk / 12 文件）在隔离目录对全新 npm `ds-bot@0.4.14`
 tarball 逐 hunk 重基；**未改运行时**（`~/.dsh/profiles/web` 安装树、活补丁、profile 绑定均未动，
 未 `pnpm install`，未重启 web），本目录仅作参考副本。
 
-### 丢弃的 hunk（上游 0.4.14 已内置，不重复实现）
+### 丢弃的 hunk（上游 0.4.14 已内置生成侧，不重复实现）
 1. `src/host/groups.js`（inspect code 构造 hunk）：上游 `room-message.js:171`
    `buildRelayRunCode` 已内置 dual contract——`await tools.group_relay(...)` 后按 `inspect`
-   是否为函数决定 `inspect(r)` 或 `return r`，本地旧构造不再需要。
-2. `src/host/mobile.js`（整段）：本地附着的 run_code vouch 校验 / inspect 正则在 14 已不存在，
-   上游统一走 `room-message.js:178 isRelayRunCode(code)`（194 行消费）；该文件保持上游原样。
-3. `src/host/plugins/index.js`（content-hash 函数体改动）：上游 `content-hash.js` 已内置
+   是否为函数决定 `inspect(r)` 或 `return r`，本地旧的 inspect/return 选择构造不再需要。
+   注意：生成侧虽丢弃，**历史 `inspect(...)` 包装调用的识别规则仍补回**（见下「P1 修复」）。
+2. `src/host/plugins/index.js`（content-hash 函数体改动）：上游 `content-hash.js` 已内置
    `hashPluginTreeWithRetry` / `isAsarPath` / `isTransientHashReadError`；合并只保留上游导入，
    consent 侧并入本地 `loadTrustedLocalPlugins` / `trustedLocalPluginBypass`，返回对象写
    `localDir: dir` 供下游 autoRefresh 读 `inputs.localDir`。
+
+### P1 修复：历史 `inspect(await group_relay(...))` 调用兼容判定（复核回补）
+0.4.14 `mobile.js` 已不再保留独立 vouch 正则，统一 `import { isRelayToolCall }` 自
+`room-message.js`。上游 `isRelayRunCode()` 只识别 legacy `await/return await`、dual contract
+body 与 IIFE 三种形态，**遗漏了**旧补丁曾生成的历史包装格式
+`inspect(await tools.group_relay({ roundId: "..." }))`（旧 groups.js 在 run_code description
+含 `inspect(...values)` 时产出）。旧会话遗留该 code 会被误判非 relay，群聊图片访问凭证被拒
+（`bot/forbidden`）。
+
+补丁在 `src/host/room-message.js` 补一条 legacy 包装正则 `RELAY_RUN_CODE_INSPECT` 并入
+`isRelayRunCode()`：严格匹配 `inspect(await tools.group_relay({ roundId: "..." }))`，
+伪造附加代码 / 其它工具调用仍拒绝；legacy 与 dual contract 既有判定不变。
+旧 `mobile.js` 正则放宽 hunk 因此上移并入此处，不再单独改 mobile.js。
 
 ### 保留的本地定制（上游未内置，全包 grep 计数为 0）
 - 双锁白名单自动续批：`consent.js` + `plugins/index.js`（`autoRefreshTrustedLocalConsent`
@@ -38,11 +50,13 @@ tarball 逐 hunk 重基；**未改运行时**（`~/.dsh/profiles/web` 安装树�
 
 ### 校验（隔离环境，临时目录可清理）
 - 干净 0.4.14 包 `git apply --check --whitespace=error` 通过；正向打完与隔离合并树
-  `diff -rq` 零差异（仅 `.git` 无关）；10 个触及 `*.js` 过 `node --check`。
+  `diff -rq` 零差异（仅 `.git` 无关）；11 个触及 `*.js` 过 `node --check`；补丁文件 0 尾随空格。
+- relay 判定矩阵探针：legacy `return/await`、dual contract、历史 inspect 包装均命中；
+  伪造附加代码 / 其它工具 / 空串均拒绝。
 - 隔离桥接回归 `DSBOT_PKG=<隔离打完补丁树> node --test
   plugins/dsh-mini-board/test/host-bridge-crazy.test.mjs`：**16 pass / 0 fail**，与 0.4.13
   运行时 baseline（16 pass）一致。
-- `dsh-mini-board` 全套 `node --test`：274 pass / 1 fail / 16 skip；唯一 fail 为
+- `dsh-mini-board` 全套 `node --test`：**290 pass / 1 fail / 0 skip**；唯一 fail 为
   `six-role-pipeline` T5 历史兼容——缺 `plugins/dsh-mini-board/data/tasks.json`（gitignore
   生产数据文件，环境性 ENOENT，非代码缺陷，断言未放宽）。
 

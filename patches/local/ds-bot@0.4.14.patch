@@ -14,7 +14,7 @@ index dca3ae4..6ba28ba 100644
      dismissBlocked: (botIdOrItems, at3) => after(call2("dismiss-blocked", Array.isArray(botIdOrItems) ? { items: botIdOrItems } : { botId: botIdOrItems, ...typeof at3 === "number" && Number.isFinite(at3) ? { at: at3 } : {} })),
      // Escape hatch when continuous context overflow prevents auto-switching, or manual `/new-part`.
 @@ -44465,7 +44469,7 @@ body[data-bt-motion=lively] :is(.bt-row,.bt-tile)>.bt-mark:hover .bt-badge-alert
- 
+
  .bt-side{display:flex;flex-direction:column;min-height:0;flex:1 1 auto;gap:2px;padding:0 12px 8px 0;color:var(--bt-ink);font-family:var(--bt-font);user-select:none;-webkit-user-select:none}
  .bt-side :is(input,textarea){user-select:text;-webkit-user-select:text}
 -.bt-side-top{display:flex;flex-wrap:nowrap;justify-content:flex-start;align-items:center;gap:2px;height:52px;box-sizing:border-box;flex:none;margin-right:-12px;padding:0 2px 0 4px}
@@ -375,7 +375,7 @@ index 44aa258..4bba2cb 100644
  // extraFolders answers an approval ahead of approvals, which would show it to the user.
 -const MODULES = [diagnostics, branding, store, sessionRecovery, sessionLifecycle, contextRuntime, coordinationDb, ledger, mentions, dshAdapter, models, providers, permissions, turns, steer, handoffs, requests, sessionPool, delivery, roster, folders, privacy, agents, prompt, timeContext, tools, issueReport, deepseekServices, sideApp, chatIndex, groups, goals, agentCommands, tasks, approvals, extraFolders, resume, memory, parts, botTasks, changes, images, avatarLibrary, appearance, secrets, connectors, capabilities, plugins, learning, schedules, browser, browserPlugins, computer, inbox, chatgpt, xaiPlan, providerGate, usage, update, releaseNotes, dshUpdate, telemetry, thinking, mobile, sessionControls, feed, fonts, deepViewAssets, sessionFollow, jobs, workspacePanel, engineSettings, messageFeedback, cloudAuth, phone, im, externalApi, channel, remote, officeSkills, goalSkills, maintenanceSkills, manualSkills, localAgents]
 +const MODULES = [diagnostics, branding, store, sessionRecovery, sessionLifecycle, contextRuntime, coordinationDb, ledger, mentions, dshAdapter, models, providers, permissions, turns, steer, handoffs, requests, sessionPool, delivery, roster, folders, privacy, agents, prompt, timeContext, tools, issueReport, deepseekServices, sideApp, chatIndex, groups, goals, agentCommands, tasks, approvals, extraFolders, resume, memory, parts, botTasks, changes, images, avatarLibrary, appearance, secrets, connectors, capabilities, plugins, learning, schedules, browser, browserPlugins, computer, inbox, broadcastInbox, chatgpt, xaiPlan, providerGate, usage, update, releaseNotes, dshUpdate, telemetry, thinking, mobile, sessionControls, feed, fonts, deepViewAssets, sessionFollow, jobs, workspacePanel, engineSettings, messageFeedback, cloudAuth, phone, im, externalApi, channel, remote, officeSkills, goalSkills, maintenanceSkills, manualSkills, localAgents]
- 
+
  export function apply(ctx, config = {}) {
    ctx.effect(() => installSocketTosGuard(), 'ds-bot: socket type of service')
 diff --git a/src/host/broadcast-inbox.js b/src/host/broadcast-inbox.js
@@ -626,7 +626,7 @@ index d82f080..12965fc 100644
 @@ -3338,7 +3338,85 @@ export function install(rt) {
      }
    }
- 
+
 -  Object.assign(rt, { sendUser: sendUserSerialized, answerQuestion, answerView, resolveUserQuestionWait })
 +  // Native user rows and pending handovers are two durable forms of the same send.
 +  function miniBoardLedgerProof(groupId, requestId) {
@@ -707,7 +707,7 @@ index d82f080..12965fc 100644
 +  }
 +
 +  Object.assign(rt, { sendUser: sendUserSerialized, sendMiniBoardFirstMessage, answerQuestion, answerView, resolveUserQuestionWait })
- 
+
    async function handleBinaryUpload(request) {
      const jsonRes = (payload, status = 200) => new Response(JSON.stringify(payload), {
 @@ -3502,7 +3580,7 @@ export function install(rt) {
@@ -792,7 +792,7 @@ index e809410..0ca14e2 100644
 -    return { count: items.length, counts, items }
 +    return { count: items.length, counts, items, ...(rt.broadcastInbox?.() ? { broadcasts: true } : {}) }
    }
- 
+
    // New items, for notifications: the ids already shown are remembered, and the first
 diff --git a/src/host/plugins/consent.js b/src/host/plugins/consent.js
 index 58a4c56..75d3c78 100644
@@ -805,7 +805,7 @@ index 58a4c56..75d3c78 100644
 +import { readFileSync, realpathSync } from 'node:fs'
 +import { homedir } from 'node:os'
 +import { join, sep as pathSep } from 'node:path'
- 
+
  function cleanSortedList(list) {
    if (!Array.isArray(list)) return []
 @@ -85,3 +88,70 @@ export function evaluateConsent(record, fingerprint) {
@@ -932,7 +932,7 @@ index 68f447f..1d18d76 100644
 @@ -1275,6 +1291,52 @@ function oversizedConsentMessage(hashError) {
      if (!isReadOnly()) void rt.save().catch(() => {})
    }
- 
+
 +  // ── local patch: double-locked auto re-approval of a DRIFTED consent fingerprint ──
 +  // joy-approved policy (2026-12-14). Returns true only when ALL of these hold;
 +  // otherwise false and the caller keeps the original fail-closed behavior:
@@ -1008,6 +1008,29 @@ index 68f447f..1d18d76 100644
        const consented = states.some(s => s.state === 'granted')
        const unverifiable = Boolean(unverifiableError)
        const oversizedUnconsented = Boolean(oversizedError) && !consented
+diff --git a/src/host/room-message.js b/src/host/room-message.js
+index 59f4314..f0755d9 100644
+--- a/src/host/room-message.js
++++ b/src/host/room-message.js
+@@ -162,6 +162,10 @@ const RELAY_DUAL_CONTRACT_BODY_SOURCE = `const r = await tools\\.group_relay\\(\
+ const RELAY_RUN_CODE_LEGACY = new RegExp(`^(?:return )?await tools\\.group_relay\\(\\{${RELAY_ROUND_ID_PART}\\}\\)$`)
+ const RELAY_RUN_CODE_BODY = new RegExp(`^${RELAY_DUAL_CONTRACT_BODY_SOURCE}$`)
+ const RELAY_RUN_CODE_IIFE = new RegExp(`^await \\(async \\(\\) => \\{ ${RELAY_DUAL_CONTRACT_BODY_SOURCE} \\}\\)\\(\\)$`)
++// Legacy DSH PTC format from pre-0.4.13 patched sessions: the relay call was wrapped
++// in `inspect(...)` when the run_code description advertised `inspect(...values)`.
++// Older stored sessions still carry this code; recognize it so relay vouching still works.
++const RELAY_RUN_CODE_INSPECT = new RegExp(`^inspect\\(await tools\\.group_relay\\(\\{ roundId: "[\\da-f-]+" \\}\\)\\)$`)
+
+ // Build the synthesized PTC `run_code` snippet for `group_relay`.
+ // Both `function-body` and REPL/Script modes share the dual output contract:
+@@ -180,6 +184,7 @@ export function isRelayRunCode(code) {
+     RELAY_RUN_CODE_LEGACY.test(code)
+     || RELAY_RUN_CODE_BODY.test(code)
+     || RELAY_RUN_CODE_IIFE.test(code)
++    || RELAY_RUN_CODE_INSPECT.test(code)
+   )
+ }
+
 diff --git a/src/host/roster.js b/src/host/roster.js
 index e808941..abe50b8 100644
 --- a/src/host/roster.js
@@ -1025,7 +1048,7 @@ index e808941..abe50b8 100644
 @@ -1466,8 +1467,10 @@ export function install(rt) {
      return notice
    }
- 
+
 +  const roomNameText = text => unquote(text).replace(/\s+/g, ' ').slice(0, ROOM_NAME_MAX)
 +
    function cleanRoomName(text, selfId) {
@@ -1037,7 +1060,7 @@ index e808941..abe50b8 100644
 @@ -1738,10 +1741,27 @@ export function install(rt) {
      return { room, changes }
    }
- 
+
 -  async function deleteRoom(id) {
 +  // Dedicated marker for deleteRoom's own "room not found" entry guards. Only the
 +  // entry lookup sets it, so the room-automation surface can tell a genuinely absent
@@ -1067,7 +1090,7 @@ index e808941..abe50b8 100644
 @@ -1996,8 +2016,594 @@ export function install(rt) {
      }
    }
- 
+
 +  // ---------------------------------------------------------------------------
 +  // Room-automation surface for in-process plugins (exposed via the `dsBotRoster`
 +  // service; consumer: dsh-mini-board t_ecebf9be "done 分组 + 5 天自动解散").
@@ -1690,7 +1713,7 @@ index 864ad87..0afe2c3 100644
 @@ -399,6 +399,7 @@ export function install(rt) {
      return changed
    }
- 
+
 +  state.miniBoardRooms = {}
    const EMPTY = JSON.stringify(state)
    // The other dsh host that holds state.lock while this one only reads (see home-lock.js);
@@ -1698,7 +1721,7 @@ index 864ad87..0afe2c3 100644
 @@ -480,6 +481,28 @@ export function install(rt) {
      return `The Bot team in ${home} is open in another dsh (Web or Desktop, ${where}). This window shows the team but cannot change it; close the other one and reload.`
    }
- 
+
 +  // Automation trust ledger (local patch, dsh-mini-board t_ecebf9be). Every load /
 +  // adopt read path records here what the state file actually was. This matters
 +  // because a corrupted document is backed up and then silently replaced by a
@@ -1841,7 +1864,7 @@ index 864ad87..0afe2c3 100644
 -    return { state: snapshot.state, seen: snapshot.seen, stuck: snapshot.stuck }
 +    return { state: snapshot.state, seen: snapshot.seen, stuck: snapshot.stuck, trust: snapshot.trust }
    }
- 
+
    // Fill `state` from the saved file and bring an older team up to date. Returns the
 @@ -595,6 +655,18 @@ export function install(rt) {
      const hadCapabilities = parsed !== null && parsed !== undefined && Object.hasOwn(parsed, 'capabilities')
@@ -1890,7 +1913,7 @@ index 864ad87..0afe2c3 100644
 @@ -1861,9 +1942,33 @@ export function install(rt) {
      groupSessionsOf, hasGroupVaultHistory, roomsOf, dropGroupSession, retireGroupSession, findBot, findRooms, isAdminOf,
    })
- 
+
 +  // Call-time trust-ledger reader for the roster automation surface (dsh-mini-board
 +  // t_ecebf9be): tells the room-automation entry points whether the current in-memory
 +  // state was loaded from verifiably good version-1 data (or is a genuine fresh start)
