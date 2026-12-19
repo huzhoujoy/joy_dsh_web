@@ -16,7 +16,7 @@ function row(id: SessionId, overrides: Partial<SessionSummary> = {}): SessionSum
   return { id, displayTitle: id, running: false, blank: false, updatedAt: 0, retainedBy: {}, ...overrides }
 }
 
-function bench(ids: readonly SessionId[], limit = 10) {
+function bench(ids: readonly SessionId[], limit = 10, cap = 0) {
   const list = createSnapshotStore<SessionListState>({
     ids: [...ids], byId: Object.fromEntries(ids.map(id => [id, row(id)])), phase: 'ready', projectionsBySession: {},
   })
@@ -44,7 +44,8 @@ function bench(ids: readonly SessionId[], limit = 10) {
   const workspaceController: Pick<IWorkspaces, 'list'> = { list: workspaces }
   const status = createSnapshotStore<SessionStatusSnapshot>(new Map())
   const recentViewLimit = createSnapshotStore<number | undefined>(limit)
-  const recent = new RecentSessionViews(sessions, workspaceController, status, recentViewLimit)
+  const recentViewRetentionCap = createSnapshotStore<number | undefined>(cap)
+  const recent = new RecentSessionViews(sessions, workspaceController, status, recentViewLimit, recentViewRetentionCap)
   const stop = recent.start()
   const update = (id: SessionId, patch: Partial<SessionSummary>): void => {
     const state = list.getSnapshot()
@@ -64,7 +65,7 @@ function bench(ids: readonly SessionId[], limit = 10) {
   }
   return {
     recent, stop, list, workspaces, retain, subagentAddress, update, retained, setOnRetain, setStatus, visit,
-    recentViewLimit,
+    recentViewLimit, recentViewRetentionCap,
   }
 }
 
@@ -208,6 +209,18 @@ describe('recently viewed Sessions', () => {
 })
 
 describe('recent view configuration', () => {
+  it('caps retained history even when every visited Session needs attention', () => {
+    const ids = Array.from({ length: 12 }, (_, index) => sid(`cap${index}`))
+    const b = bench(ids, 3, 4)
+    for (const id of ids) b.setStatus(id, { completionUnread: true })
+    b.visit(ids.slice(0, 11), ids[11])
+    expect(b.retained().toSorted()).toEqual(ids.slice(7, 11).toSorted())
+    b.recentViewRetentionCap.set(2)
+    expect(b.retained().toSorted()).toEqual(ids.slice(9, 11).toSorted())
+    b.recentViewRetentionCap.set(4)
+    expect(b.retained()).toHaveLength(2)
+  })
+
   it('follows a changed limit, evicting and retaining as it moves', () => {
     const ids = Array.from({ length: 5 }, (_, index) => sid(`l${index}`))
     const b = bench(ids, 2)

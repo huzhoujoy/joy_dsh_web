@@ -281,6 +281,10 @@ export interface Config {
   readonly listWorkSliceMs?: number
   /** Limit cold archived rows to navigation metadata; opening the Session loads its detailed projections. */
   readonly compactArchivedSummaries?: boolean
+  /** Most recent Sessions that keep their full summary even when archived; 0 compacts every archived row. */
+  readonly compactArchivedKeepRecent?: number
+  /** Maximum messages in a Web conversation opening snapshot; zero preserves the requested history window. */
+  readonly webFollowMessageLimit?: number
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-api-session-controller -->
@@ -2730,7 +2734,7 @@ export interface Config {
    * over plain HTTP.
    */
   tls?: TlsConfig
-  /** Response compression for socket-backed HTTP requests. @default 'none' */
+  /** Response compression for socket-backed HTTP requests. @default 'gzip' */
   compression?: 'none' | 'gzip'
   /** Gzip DEFLATE level from 0 through 9. @default 1 */
   compressionLevel?: number

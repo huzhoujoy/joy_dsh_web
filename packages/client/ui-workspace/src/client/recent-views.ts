@@ -16,7 +16,8 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
  * one `recentViews` reference without facets, so its history stays loaded but nothing is derived from it.
  *
  * A Session that is running, awaits the user, or has an unread completion is neither counted nor evicted; beyond
- * the limit, the least recently left unpinned Session is evicted first, then the least recently left pinned one.
+ * the quiet-session limit, the least recently left unpinned Session is evicted first, then the least recently left pinned one.
+ * A configured total retention cap bounds all recent-view references, prioritizing Sessions needing attention.
  * An evicted, removed, archived, or blank Session also leaves the order, so it returns only when the main view
  * leaves it again.
  */
@@ -35,12 +36,14 @@ export class RecentSessionViews {
    * @param status - unified Session UI status deciding which Sessions need attention.
    * @param limit - Host-synced count of Sessions needing no attention kept besides the main-view Session;
    * absent until a value arrives.
+   * @param cap - Optional limit on all retained recent views; zero disables the cap.
    */
   constructor(
     private readonly sessions: Pick<ISessions, 'list' | 'retain' | 'subagentAddress'>,
     private readonly workspaces: Pick<IWorkspaces, 'list'>,
     private readonly status: ObservableSnapshot<SessionStatusSnapshot>,
     private readonly limit: ObservableSnapshot<number | undefined>,
+    private readonly cap?: ObservableSnapshot<number | undefined>,
   ) {}
 
   /**
@@ -69,6 +72,7 @@ export class RecentSessionViews {
       this.workspaces.list.subscribe(sync),
       this.status.subscribe(sync),
       this.limit.subscribe(sync),
+      ...(this.cap === undefined ? [] : [this.cap.subscribe(sync)]),
     ]
     return () => {
       for (const stop of stops) stop()
@@ -121,11 +125,14 @@ export class RecentSessionViews {
     const countedIds = new Set(counted)
     const pinned = new Set(workspaces.pinnedSessionIds)
     // Pinned Sessions take the limit first, so eviction reaches them only after every unpinned Session.
-    const kept = new Set([
+    const kept = [
       ...counted.filter(id => pinned.has(id)),
       ...counted.filter(id => !pinned.has(id)),
-    ].slice(0, this.limit.getSnapshot() ?? Number.POSITIVE_INFINITY))
-    return eligible.filter(id => kept.has(id) || !countedIds.has(id))
+    ].slice(0, this.limit.getSnapshot() ?? Number.POSITIVE_INFINITY)
+    const prioritized = [...eligible.filter(id => !countedIds.has(id)), ...kept]
+    const cap = this.cap?.getSnapshot() ?? 0
+    const wanted = new Set(cap > 0 ? prioritized.slice(0, cap) : prioritized)
+    return eligible.filter(id => wanted.has(id))
   }
 
   private acquire(sessionId: SessionId): void {

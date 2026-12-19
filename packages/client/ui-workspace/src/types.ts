@@ -5,4 +5,6 @@ import type { Volatile } from '@deepseek-ai/cordis'
 export interface WorkspaceNavigationConfig {
   /** Recently viewed Sessions needing no attention kept loaded besides the main-view Session. */
   recentViewLimit: Volatile<number>
+  /** Maximum retained recent-view histories, including Sessions needing attention; zero disables this cap. */
+  recentViewRetentionCap?: Volatile<number>
 }
