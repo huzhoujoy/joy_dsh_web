@@ -16,11 +16,13 @@ export class WebController {
    * @param ctx - Host context carrying Session queries and identity projections.
    * @param historyController - passive reading and listener construction.
    * @param promote - background activation requested before an opening snapshot is delivered.
+   * @param webFollowMessageLimit - configured limit for a Web opening snapshot; zero leaves the request unchanged.
    */
   constructor(
     private readonly ctx: Context,
     private readonly historyController: HistoryController,
     private readonly promote: (observation: SessionObservation) => void,
+    private readonly webFollowMessageLimit = 0,
   ) {}
 
   /**
@@ -31,7 +33,16 @@ export class WebController {
    */
   async *follow(request: SessionFollowRequest, signal: AbortSignal): AsyncIterable<SessionFollowFrame> {
     const sessionId = addressId(request.address)
-    const spec = resolveHistoryRequest(request)
+    const requested = resolveHistoryRequest(request)
+    const maxMessages = request.assistantStream === true && this.webFollowMessageLimit > 0
+      ? Math.min(requested.maxMessages, this.webFollowMessageLimit) : requested.maxMessages
+    const spec = maxMessages < requested.maxMessages ? {
+      ...requested,
+      maxMessages,
+      ...(requested.turnWindow === undefined ? {} : {
+        turnWindow: { minMessages: Math.min(requested.turnWindow.minMessages, maxMessages), minTurns: 1 },
+      }),
+    } : requested
     using queue = new ListenerBuffer<SessionFollowFrame>(this.ctx, signal)
     using listener = new EventListener(this.ctx, sessionId, signal, queue)
     const streams = this.historyController.streamsListener

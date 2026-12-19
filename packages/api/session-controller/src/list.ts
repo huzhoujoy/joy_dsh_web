@@ -124,15 +124,11 @@ export class ApiSessionList {
     signal?.throwIfAborted()
     const archived = this.compactArchivedSummaries
       ? new Set(this.ctx.workspaceRegistry.archivedSessionIds) : undefined
-    // The records arrive ordered by activity, so the leading rows name the Sessions a reader opens
-    // first; keeping their full summary avoids a second read when switching among them.
-    const recent = archived !== undefined && this.compactArchivedKeepRecent > 0
-      ? new Set(records.slice(0, this.compactArchivedKeepRecent).map(record => record.header.id))
-      : undefined
     const summaryKeys = this.ctx.sessionProjections.summaryKeys()
     const archivedKeys = [...summaryKeys].filter(key => ARCHIVED_NAVIGATION_KEYS.has(key))
     const items: SessionSummary[] = []
     const cold: SessionRecord[] = []
+    const archivedCold = new Map<SessionId, SessionRecord>()
     let yieldDeadline = performance.now() + this.workSliceMs
     for (const record of records) {
       signal?.throwIfAborted()
@@ -150,11 +146,9 @@ export class ApiSessionList {
     }
     for (const record of cold) {
       signal?.throwIfAborted()
-      items.push(this.summarizeCold(
-        record,
-        archived?.has(record.header.id) === true && recent?.has(record.header.id) !== true
-          ? archivedKeys : summaryKeys,
-      ))
+      const isArchived = archived?.has(record.header.id) === true
+      if (isArchived && this.compactArchivedKeepRecent > 0) archivedCold.set(record.header.id, record)
+      items.push(this.summarizeCold(record, isArchived ? archivedKeys : summaryKeys))
       if (performance.now() >= yieldDeadline) {
         await scheduler.yield()
         signal?.throwIfAborted()
@@ -163,6 +157,24 @@ export class ApiSessionList {
     }
     signal?.throwIfAborted()
     items.sort((left, right) => right.updatedAt - left.updatedAt)
+    // SessionQuery orders headers by creation time. The list orders by last prompt,
+    // which is available in the compact navigation projections.
+    const recentCount = Math.min(this.compactArchivedKeepRecent, items.length)
+    for (let index = 0; index < recentCount && archivedCold.size > 0; index += 1) {
+      signal?.throwIfAborted()
+      const summaryId = items[index]?.sessionId
+      if (summaryId === undefined) continue
+      const record = archivedCold.get(summaryId)
+      if (record === undefined) continue
+      items[index] = this.summarizeCold(record, summaryKeys)
+      if (performance.now() >= yieldDeadline) {
+        await scheduler.yield()
+        signal?.throwIfAborted()
+        yieldDeadline = performance.now() + this.workSliceMs
+      }
+    }
+    signal?.throwIfAborted()
+    if (archivedCold.size > 0) items.sort((left, right) => right.updatedAt - left.updatedAt)
     return items
   }
 

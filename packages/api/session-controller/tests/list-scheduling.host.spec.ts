@@ -230,16 +230,20 @@ describe('Session-list work slices', () => {
     } as never)
     const keys = new Set(['title', 'sessionListMetadata', 'modelSelection'] as const)
     vi.spyOn(h.ctx.sessionProjections, 'summaryKeys').mockReturnValue(keys)
-    const read = vi.spyOn(h.ctx.sessionProjections, 'getProjectionsFromCache')
+    const read = vi.spyOn(h.ctx.sessionProjections, 'getProjectionsFromCache').mockImplementation(header => ({
+      asOfSeq: -1, meta: {}, values: { sessionListMetadata: {
+        blank: false, lastPromptAt: header.id === brandString<SessionId>('oldest') ? 200 : 100,
+      } },
+    }))
     const compact = new ApiSessionList(h.ctx, 16, true, 1)
 
     const rows = await compact.list()
 
-    expect(rows.map(row => row.sessionId)).toEqual(['newest', 'older', 'oldest'])
-    // The leading row keeps the full summary; the rows behind it carry navigation keys only.
-    expect(read.mock.calls[0]?.[1]).toBe(keys)
-    expect(read.mock.calls[1]?.[1]).toEqual(['title', 'sessionListMetadata'])
-    expect(read.mock.calls[2]?.[1]).toEqual(['title', 'sessionListMetadata'])
+    expect(rows.map(row => row.sessionId)).toEqual(['oldest', 'newest', 'older'])
+    // An earlier-created Session with the latest prompt keeps the full summary.
+    expect(read.mock.calls.slice(0, 3).map(call => call[1])).toEqual(Array(3).fill(['title', 'sessionListMetadata']))
+    expect(read.mock.calls[3]?.[0].id).toBe(brandString<SessionId>('oldest'))
+    expect(read.mock.calls[3]?.[1]).toBe(keys)
   })
 
   it('rejects the nativeOpen field that moved to workspace-files', () => {

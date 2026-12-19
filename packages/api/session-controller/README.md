@@ -111,6 +111,8 @@ A successful `selectModel` response acknowledges the recorded Session selection 
 |---|---:|---|
 | `listWorkSliceMs` | `16` | Positive integral list-work time slice in milliseconds; checks occur between complete rows |
 | `compactArchivedSummaries` | `false` | Serve navigation projections for cold archived Sessions; all Session ids remain listed, and history views load full projections on demand. |
+| `compactArchivedKeepRecent` | `0` | Keep full summaries for this many most-recent rows by activity when archived summaries are compacted. |
+| `webFollowMessageLimit` | `0` | Maximum messages in a Web conversation opening snapshot. Zero preserves the requested window; earlier history remains available by paging. |
 
 The generated [configuration catalog](../../../docs/config-catalog.md#deepseek-aidsh-api-session-controller) is the exhaustive source for accepted fields and their JSDoc.
 

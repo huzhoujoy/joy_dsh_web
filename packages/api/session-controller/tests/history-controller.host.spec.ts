@@ -31,6 +31,30 @@ async function fixture() {
 }
 
 describe('HistoryController passive reads', () => {
+  it('limits Web opening history while preserving older pages and ordinary follow reads', async () => {
+    const f = await fixture()
+    for (let turn = 1; turn <= 4; turn += 1) {
+      f.session.append('turn/start', { turn })
+      f.session.append('assistant/message', {
+        turn, step: 1,
+        message: createMessage({ role: 'assistant', content: [{ type: 'text', text: `message ${turn}` }], source: { kind: 'model', provider: 'p', model: 'm' } }),
+        stream: [],
+      }, { surfaceOp: 'append' })
+      f.session.append('turn/end', { turn, reason: { kind: 'completed' } })
+    }
+    const web = new WebController(f.ctx, f.history, (observation) => { observation[Symbol.dispose]() }, 2)
+    const request = { address: f.address, maxMessages: 4, turnWindow: { minMessages: 4, minTurns: 2 } }
+    const stream = web.follow({ ...request, assistantStream: true }, f.abort.signal)[Symbol.asyncIterator]()
+    const opening = await stream.next()
+    expect(opening.value).toMatchObject({ type: 'snapshot', hasMore: true })
+    if (opening.done || opening.value.type !== 'snapshot') throw new Error('Expected history snapshot')
+    expect(opening.value.records.filter(record => record.event.type === 'assistant/message')).toHaveLength(2)
+    const page = await f.history.events(request, f.abort.signal)
+    expect(page.records.filter(record => record.event.type === 'assistant/message')).toHaveLength(4)
+    f.abort.abort()
+    await stream.next()
+  })
+
   it('subscribes without reading an Observation and emits later durable events', async () => {
     const f = await fixture()
     const observe = vi.spyOn(f.ctx.sessionQuery, 'observeSession')

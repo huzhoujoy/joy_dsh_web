@@ -78,10 +78,12 @@ export interface Config {
   readonly compactArchivedSummaries?: boolean
   /** Most recent Sessions that keep their full summary even when archived; 0 compacts every archived row. */
   readonly compactArchivedKeepRecent?: number
+  /** Maximum messages in a Web conversation opening snapshot; zero preserves the requested history window. */
+  readonly webFollowMessageLimit?: number
 }
 
 /** Deployment policy after schema defaults have been applied. */
-type ResolvedConfig = Config & Required<Pick<Config, 'listWorkSliceMs' | 'compactArchivedSummaries' | 'compactArchivedKeepRecent'>>
+type ResolvedConfig = Config & Required<Pick<Config, 'listWorkSliceMs' | 'compactArchivedSummaries' | 'compactArchivedKeepRecent' | 'webFollowMessageLimit'>>
 
 /** Host service backing the generated `ctx.remote.session` namespace. */
 export class SessionController extends TypertRemoteService {
@@ -105,6 +107,7 @@ export class SessionController extends TypertRemoteService {
     listWorkSliceMs: z.natural().min(1).default(16),
     compactArchivedSummaries: z.boolean().default(false),
     compactArchivedKeepRecent: z.natural().default(0),
+    webFollowMessageLimit: z.natural().default(0),
   })
 
   private historyController!: HistoryController
@@ -118,6 +121,7 @@ export class SessionController extends TypertRemoteService {
   private readonly listWorkSliceMs: number
   private readonly compactArchivedSummaries: boolean
   private readonly compactArchivedKeepRecent: number
+  private readonly webFollowMessageLimit: number
   private readonly promotions = new Set<Promise<void>>()
 
   /**
@@ -130,6 +134,7 @@ export class SessionController extends TypertRemoteService {
     this.listWorkSliceMs = resolved.listWorkSliceMs
     this.compactArchivedSummaries = resolved.compactArchivedSummaries
     this.compactArchivedKeepRecent = resolved.compactArchivedKeepRecent
+    this.webFollowMessageLimit = resolved.webFollowMessageLimit
   }
 
   protected async [Service.init](): Promise<void> {
@@ -153,7 +158,11 @@ export class SessionController extends TypertRemoteService {
     // opening frame arriving during that await would otherwise have no listener.
     this.historyController = new HistoryController(ctx)
     this.stateController = new StateController(ctx, this.historyController)
-    this.webController = new WebController(ctx, this.historyController, (observation) => { this.promote(observation) })
+    this.webController = new WebController(
+      ctx, this.historyController,
+      (observation) => { this.promote(observation) },
+      this.webFollowMessageLimit,
+    )
     this.listState = new ApiSessionList(ctx, this.listWorkSliceMs, this.compactArchivedSummaries, this.compactArchivedKeepRecent)
     await this.commands.initialize()
     ctx.fiber.assertActive()
