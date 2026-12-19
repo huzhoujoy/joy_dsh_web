@@ -1,5 +1,5 @@
 diff --git a/client.js b/client.js
-index 37b8bec..6b579a8 100644
+index 37b8bec..0217516 100644
 --- a/client.js
 +++ b/client.js
 @@ -39646,6 +39646,10 @@ function teamActions({ call: call2, after, partFor, roster, ui, live: live2, car
@@ -69,7 +69,7 @@ index 37b8bec..6b579a8 100644
      (0, import_react67.createElement)(UpdateButton, { useUpdate: props.useUpdate, actions }),
      (0, import_react67.createElement)("button", { type: "button", className: "bt-round", "aria-label": t("Search"), title: t("Search"), onClick: () => actions.openPalette() }, (0, import_react67.createElement)(SearchIcon)),
      (0, import_react67.createElement)(InboxEntry, { roster, open: inboxOpen, actions: rowActions }),
-@@ -113842,8 +113848,131 @@ function Empty({ text, soft = false }) {
+@@ -113842,8 +113848,213 @@ function Empty({ text, soft = false }) {
      (0, import_react127.createElement)("span", { className: "bt-ib-empty-text" }, text)
    );
  }
@@ -86,6 +86,16 @@ index 37b8bec..6b579a8 100644
 +    omitHtml: true
 +  }));
 +}
++function formatBroadcastTime(value) {
++  if (value === null || value === void 0 || value === "") return null;
++  const at = new Date(value);
++  if (Number.isNaN(at.getTime())) return null;
++  try {
++    return new Intl.DateTimeFormat(dateLocale(), { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }).format(at);
++  } catch {
++    return at.toLocaleString();
++  }
++}
 +function BroadcastHistory({ actions, activeId, select, unreadVersion }) {
 +  const [archived, setArchived] = (0, import_react127.useState)(false);
 +  const [page, setPage] = (0, import_react127.useState)(null);
@@ -93,6 +103,10 @@ index 37b8bec..6b579a8 100644
 +  const [error, setError] = (0, import_react127.useState)("");
 +  const [busy, setBusy] = (0, import_react127.useState)(false);
 +  const [pageVersion, reload] = (0, import_react127.useState)(0);
++  const [selected, setSelected] = (0, import_react127.useState)(() => /* @__PURE__ */ new Set());
++  const [archiving, setArchiving] = (0, import_react127.useState)(false);
++  const [failed, setFailed] = (0, import_react127.useState)(() => /* @__PURE__ */ new Map());
++  const archivingRef = (0, import_react127.useRef)(false);
 +  (0, import_react127.useEffect)(() => {
 +    if (activeId !== null) return;
 +    let live2 = true;
@@ -127,6 +141,8 @@ index 37b8bec..6b579a8 100644
 +    if (archived === next) return;
 +    setError("");
 +    setPage(null);
++    setSelected(/* @__PURE__ */ new Set());
++    setFailed(/* @__PURE__ */ new Map());
 +    setArchived(next);
 +  }
 +  function selectBroadcast(id) {
@@ -149,12 +165,53 @@ index 37b8bec..6b579a8 100644
 +    setBusy(true);
 +    try {
 +      await actions.broadcastArchive(activeId);
++      setFailed((current) => {
++        if (!current.has(activeId)) return current;
++        const next = new Map(current);
++        next.delete(activeId);
++        return next;
++      });
 +      selectBroadcast(null);
 +    } catch (failure) {
 +      setError(failure.message);
 +    } finally {
 +      setBusy(false);
 +    }
++  }
++  function toggleSelect(id, on) {
++    setSelected((current) => {
++      if (current.has(id) === on) return current;
++      const next = new Set(current);
++      if (on) next.add(id);
++      else next.delete(id);
++      return next;
++    });
++  }
++  async function runBatch(ids) {
++    const targets = [...ids];
++    if (targets.length === 0 || archivingRef.current) return;
++    archivingRef.current = true;
++    setArchiving(true);
++    const nextFailed = new Map(failed);
++    let archivedCount = 0;
++    try {
++      for (const id of targets) {
++        try {
++          await actions.broadcastArchive(id);
++          nextFailed.delete(id);
++          archivedCount += 1;
++        } catch (failure) {
++          const title = page?.rows.find((row) => row.id === id)?.title ?? id;
++          nextFailed.set(id, { title, message: failure?.message ?? String(failure) });
++        }
++      }
++    } finally {
++      setFailed(nextFailed);
++      setSelected(/* @__PURE__ */ new Set());
++      archivingRef.current = false;
++      setArchiving(false);
++    }
++    if (archivedCount > 0) reload((value) => value + 1);
 +  }
 +  return (0, import_react127.createElement)(
 +    "div",
@@ -181,15 +238,40 @@ index 37b8bec..6b579a8 100644
 +        (0, import_react127.createElement)("button", { type: "button", "aria-pressed": !archived, onClick: () => switchHistory(false) }, "历史"),
 +        (0, import_react127.createElement)("button", { type: "button", "aria-pressed": archived, onClick: () => switchHistory(true) }, "已归档")
 +      ),
++      !archived ? (0, import_react127.createElement)("div", { className: "bt-ib-bcast-tools" },
++        (0, import_react127.createElement)("span", { className: "bt-ib-bcast-count", role: "status" }, archiving ? "正在归档…" : `已选 ${selected.size} 条`),
++        (0, import_react127.createElement)("button", {
++          type: "button",
++          className: "bt-ib-link",
++          disabled: selected.size === 0 || archiving,
++          onClick: () => runBatch(selected)
++        }, "归档所选")
++      ) : null,
++      !archived && failed.size > 0 ? (0, import_react127.createElement)("div", { className: "bt-ib-bcast-failed", role: "alert" },
++        (0, import_react127.createElement)("p", null, `${failed.size} 条归档失败，可重试失败项：`),
++        (0, import_react127.createElement)("ul", null, [...failed.entries()].map(([id, info]) => (0, import_react127.createElement)("li", { key: id }, `${info.title}：${info.message}`))),
++        (0, import_react127.createElement)("button", { type: "button", className: "bt-ib-link", disabled: archiving, onClick: () => runBatch(new Set(failed.keys())) }, "重试失败项")
++      ) : null,
 +      error ? (0, import_react127.createElement)("button", { type: "button", onClick: () => reload((value) => value + 1) }, t("Retry")) : null,
 +      page === null && !error ? (0, import_react127.createElement)("p", { role: "status" }, t("Loading…")) : null,
 +      page?.rows.length === 0 ? (0, import_react127.createElement)(Empty, { text: "暂无播报" }) : null,
-+      (0, import_react127.createElement)("div", { className: "bt-ib-list" }, page?.rows.map((row) => (0, import_react127.createElement)("button", {
-+        key: row.id,
-+        type: "button",
-+        className: "bt-ib-row bt-ib-reply-row",
-+        onClick: () => selectBroadcast(row.id)
-+      }, row.read_at === null ? (0, import_react127.createElement)("span", { className: "bt-ib-unread-dot" }) : null, row.title))),
++      (0, import_react127.createElement)("div", { className: "bt-ib-list" }, page?.rows.map((row) => {
++        const timeText = formatBroadcastTime(row.occurred_at);
++        const openRow = (0, import_react127.createElement)("button", {
++          type: "button",
++          className: "bt-ib-row bt-ib-reply-row",
++          onClick: () => selectBroadcast(row.id)
++        }, row.read_at === null ? (0, import_react127.createElement)("span", { className: "bt-ib-unread-dot" }) : null, (0, import_react127.createElement)("span", { className: "bt-ib-bcast-title" }, row.title), timeText === null ? (0, import_react127.createElement)("span", { className: "bt-ib-bcast-time", "data-missing": "" }, "时间未知") : (0, import_react127.createElement)("time", { className: "bt-ib-bcast-time", dateTime: row.occurred_at }, timeText));
++        if (archived) return (0, import_react127.cloneElement)(openRow, { key: row.id });
++        return (0, import_react127.createElement)("div", { key: row.id, className: "bt-ib-bcast-row" }, (0, import_react127.createElement)("input", {
++          type: "checkbox",
++          className: "bt-ib-check",
++          checked: selected.has(row.id),
++          "aria-label": `选择播报：${row.title}`,
++          disabled: archiving,
++          onChange: (event) => toggleSelect(row.id, event.target.checked)
++        }), openRow);
++      })),
 +      page?.next != null ? (0, import_react127.createElement)("button", { type: "button", disabled: busy, onClick: nextPage }, t("Load more")) : null
 +    )
 +  );
@@ -201,7 +283,7 @@ index 37b8bec..6b579a8 100644
    const [who, setWho] = (0, import_react127.useState)("all");
    const [dismissingAll, setDismissingAll] = (0, import_react127.useState)(false);
    const dismissingAllRef = (0, import_react127.useRef)(false);
-@@ -114113,7 +114242,15 @@ function InboxPane({ paneLeft, modal, roster, actions, useSessions, useWork, use
+@@ -114113,7 +114324,15 @@ function InboxPane({ paneLeft, modal, roster, actions, useSessions, useWork, use
                    { type: "button", "aria-pressed": tab === "replies", onClick: () => setTab("replies") },
                    t("New replies"),
                    replies.length > 0 ? (0, import_react127.createElement)("span", { className: "bt-ib-tab-n" }, String(replies.length)) : null
@@ -218,7 +300,7 @@ index 37b8bec..6b579a8 100644
                )
              ),
              (0, import_react127.createElement)("button", { type: "button", className: "bt-icon-btn bt-ib-close", "aria-label": t("Close"), title: t("Close"), onClick: () => actions.closeInbox?.() }, (0, import_react127.createElement)(CloseIcon))
-@@ -114197,6 +114334,17 @@ function InboxPane({ paneLeft, modal, roster, actions, useSessions, useWork, use
+@@ -114197,6 +114416,17 @@ function InboxPane({ paneLeft, modal, roster, actions, useSessions, useWork, use
                    )
                  ),
                  (0, import_react127.createElement)("div", { className: "bt-ib-list" }, rows2.map((item) => {
@@ -236,7 +318,7 @@ index 37b8bec..6b579a8 100644
                    const bot = item.botId === void 0 ? void 0 : roster.byId?.[item.botId];
                    const room2 = item.roomId === void 0 ? void 0 : roster.roomsById?.[item.roomId];
                    return (0, import_react127.createElement)(TriageCard, {
-@@ -114221,7 +114369,7 @@ function InboxPane({ paneLeft, modal, roster, actions, useSessions, useWork, use
+@@ -114221,7 +114451,7 @@ function InboxPane({ paneLeft, modal, roster, actions, useSessions, useWork, use
                  }))
                )
              );
@@ -245,7 +327,7 @@ index 37b8bec..6b579a8 100644
              "button",
              {
                key: entry.id,
-@@ -114263,6 +114411,9 @@ function InboxPane({ paneLeft, modal, roster, actions, useSessions, useWork, use
+@@ -114263,6 +114493,9 @@ function InboxPane({ paneLeft, modal, roster, actions, useSessions, useWork, use
    );
  }
  var INBOX_CSS = `
@@ -255,6 +337,26 @@ index 37b8bec..6b579a8 100644
  .bt-ib-trigger{position:relative}
  .bt-ib-trigger[data-has]{color:var(--bt-ink)}
  .bt-side-top .bt-ib-trigger[aria-current=page],.bt-leftcol-foot-rail .bt-ib-trigger[aria-current=page]{background:var(--bt-active);color:var(--bt-ink)}
+@@ -114364,6 +114597,19 @@ body[data-ds-dark-theme] .bt-ib-page .bt-ib-row:hover:not([data-settled])>.bt-ib
+ .bt-ib-row.bt-ib-reply-row{width:100%;display:flex;flex-direction:row;align-items:center;gap:12px;padding:12px 14px;border-radius:12px;background:transparent;border:0;color:inherit;font:inherit;text-align:left;cursor:pointer;transition:background-color .12s ease}
+ .bt-ib-row.bt-ib-reply-row:hover{background:var(--bt-hover)}
+ .bt-ib-row.bt-ib-reply-row:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px}
++.bt-ib-bcast-row{display:flex;align-items:center;min-width:0;border-radius:12px}
++.bt-ib-bcast-row>.bt-ib-reply-row{flex:1;min-width:0;width:auto}
++.bt-ib-bcast-row:hover>.bt-ib-reply-row{background:var(--bt-hover)}
++.bt-ib-check{flex:none;align-self:center;width:15px;height:15px;margin:0 4px 0 10px;accent-color:var(--bt-accent);cursor:pointer}
++.bt-ib-check:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px}
++.bt-ib-bcast-title{flex:1;min-width:0}
++.bt-ib-bcast-time{flex:none;font-size:11px;line-height:16px;color:var(--bt-ink-3);font-variant-numeric:tabular-nums;white-space:nowrap}
++.bt-ib-bcast-time[data-missing]{opacity:.65}
++.bt-ib-bcast-tools{display:flex;align-items:center;flex-wrap:wrap;gap:10px;margin:10px 0 0;padding:0 4px;min-height:26px}
++.bt-ib-bcast-count{font-size:12px;line-height:16px;color:var(--bt-ink-2);font-variant-numeric:tabular-nums}
++.bt-ib-bcast-failed{margin:10px 0 0;padding:10px 12px;border:1px solid var(--bt-line-2);border-radius:10px;background:var(--bt-card)}
++.bt-ib-bcast-failed p{margin:0 0 6px;font-size:12px;line-height:16px;font-weight:500;color:var(--bt-danger)}
++.bt-ib-bcast-failed ul{margin:0 0 8px;padding-left:18px;font-size:12px;line-height:18px;color:var(--bt-ink-2);overflow-wrap:anywhere}
+ .bt-ib-reply-row .bt-ib-name{font-size:14px;line-height:20px;color:var(--bt-ink)}
+ .bt-ib-copy{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px}
+ .bt-ib-reply-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px;min-width:0}
 diff --git a/index.js b/index.js
 index 3549ba3..a9e8722 100644
 --- a/index.js
@@ -1838,3 +1940,50 @@ index ca4b056..e6fed71 100644
      }))
    }
  }
+diff --git a/src/host/groups.js b/src/host/groups.js
+--- a/src/host/groups.js
++++ b/src/host/groups.js
+@@ -12831,6 +12831,12 @@
+       const latest = [...options.messages].reverse()
+         .find(message => message.role === 'assistant' || message.role === 'tool' || opens(message))
+       if (latest?.role !== 'user') {
++        if (latest?.role === 'tool' && latest.isError === true) {
++          const text = 'The group relay reported an error. Check whether the Bots received the message before retrying.'
++          yield { type: 'block-start', index: 0, blockType: 'text' }
++          yield { type: 'text-delta', index: 0, text }
++          yield { type: 'block-end', index: 0, block: { type: 'text', text } }
++        }
+         yield { type: 'finish', reason: { kind: 'stop' } }
+         return
+       }
+@@ -12846,8 +12852,13 @@
+       }
+       const id = `toolu_relay_${randomUUID().replace(/-/g, '')}`
+       const roundId = `${Date.now()}-${randomUUID()}`
++      const runCode = options.tools?.find(tool => tool.name === 'run_code')
++      const relayCall = `await tools.group_relay({ roundId: ${JSON.stringify(roundId)} })`
++      // DSH's TypeScript PTC displays inspected values and may reject top-level return.
++      const code = runCode?.description?.includes('inspect(...values)')
++        ? `inspect(${relayCall})` : `return ${relayCall}`
+       const [name, args] = declared.has('run_code') && !declared.has('group_relay')
+-        ? ['run_code', JSON.stringify({ description: `Relay the group chat to its Bots (${roundId})`, code: `return await tools.group_relay({ roundId: ${JSON.stringify(roundId)} })`, timeoutMs: 600_000 })]
++        ? ['run_code', JSON.stringify({ description: `Relay the group chat to its Bots (${roundId})`, code, timeoutMs: 600_000 })]
+         : ['group_relay', JSON.stringify({ roundId })]
+       yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+       yield { type: 'tool-call-delta', index: 0, id, name, argumentsDelta: args }
+diff --git a/src/host/mobile.js b/src/host/mobile.js
+--- a/src/host/mobile.js
++++ b/src/host/mobile.js
+@@ -1474,9 +1474,10 @@
+     if (event.data?.name !== 'run_code') return false
+     let args
+     try { args = JSON.parse(event.data.arguments) } catch { return false }
+-    // Only the code that returns the relay itself can vouch for its result.
++    // Only a program displaying the unmodified relay result can vouch for it.
+     return typeof args?.code === 'string'
+-      && /^return await tools\.group_relay\(\{(?: roundId: "[\da-f-]+" )?\}\)$/.test(args.code)
++      && (/^return await tools\.group_relay\(\{(?: roundId: "[\da-f-]+" )?\}\)$/.test(args.code)
++        || /^inspect\(await tools\.group_relay\(\{ roundId: "[\da-f-]+" \}\)\)$/.test(args.code))
+   }
+ 
+   async function roomHasImageReply(roomId, sessionId, botId, path, memberSession) {

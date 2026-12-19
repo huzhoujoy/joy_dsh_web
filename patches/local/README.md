@@ -1,6 +1,6 @@
 # patches/local — 本地补丁参考副本（未提交，等 joy 验收后下达提交指令）
 
-## ds-bot@0.4.13.patch — 0.4.13 重基（2026-12-17，47 hunk / 10 文件全量干净应用）
+## ds-bot@0.4.13.patch — 0.4.13 重基（2026-12-19 同步活补丁，51 hunk / 12 文件）
 
 从线上 `~/.dsh/profiles/web/patches/ds-bot@0.4.12.patch`（含 t_ecebf9be 双锁续批、
 t_50332908 宿主桥接、t_7885130c 发送按钮 CSS 三条线成果）对 npm 原包 0.4.13 做
@@ -13,6 +13,24 @@ t_50332908 宿主桥接、t_7885130c 发送按钮 CSS 三条线成果）对 npm 
 `pnpm install` exit 0，安装树 `ds-bot@0.4.13_patch_hash=1bc3705f…`。
 校验：安装态与重基产物 `diff -rq` 零差异；`opacity:.4;cursor:default` 11 处、
 旧 `display:none!important` 0 处；host 5 文件齐全。
+
+### 2026-12-19 同步活补丁（47→51 hunk / 10→12 文件，sha256 `e4b68702…`）
+
+参考副本此前停留在 47 hunk，已按 12-19 02:30 活补丁 cp 回写并校验逐字节一致。
+相对旧副本新增三类成果（均已在运行安装树生效）：
+
+- `client.js`（播报收件箱批量归档 UI）：多选 checkbox、`runBatch` 顺序批量归档、
+  失败明细 Map（标题 + 错误信息）与「重试失败项」、`formatBroadcastTime` 时间格式化
+  （非法/空值回退「时间未知」），配套 CSS `.bt-ib-bcast-*`；单条归档路径行为不变。
+- `src/host/groups.js`：tool 错误（`isError === true`）时在流内给出 relay 报错提示；
+  run_code 兼容 DSH TypeScript PTC 的 `inspect(...values)` 显示形式——按 run_code
+  description 是否含 `inspect(...values)` 选择 `inspect(relayCall)` 或 `return relayCall`。
+- `src/host/mobile.js`：结果核对正则放宽，除 `return await tools.group_relay(...)`
+  外也接受 `inspect(await tools.group_relay(...))` 形式，与 groups.js 的 inspect 输出配套。
+
+基线包未变（源 blob `37b8bec` / `3549ba3` 与旧副本一致）；未重新打补丁/重装，
+副本仅作参考。隔离环境全新包 `git apply --check` 因大文件复制超时未跑，本次回写为
+文件级 cp 同步；安装树已于 12-19 02:30 成功打该补丁并运行。
 
 
 ## ds-bot@0.4.12.patch — 双锁白名单自动续批（2026-12-14，joy 方案确认通过）
