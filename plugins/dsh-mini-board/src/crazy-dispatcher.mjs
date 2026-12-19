@@ -48,6 +48,9 @@ import { normalizeAssigneeRoleList, extractLastAssigneeFromTasks } from './last-
 // 6 角色常量唯一真源（t_39732d30）：store.mjs 为纯模块（仅函数/常量定义，
 // import 无副作用），不违反本模块「不 import 在途文件」纪律。
 import { ROLE_KEYS, ROLE_LABELS } from './store.mjs';
+// W78：群名/公告长度收口——room-limit.mjs 为纯函数模块（仅常量与纯函数，
+// import 无副作用），与 store.mjs 同纪律，不违反「不 import 在途文件」。
+import { clampGroupName, clampNotice, clampRoomSpec } from './room-limit.mjs';
 
 /** 6 角色空位记录（t_39732d30）：每次返回新对象，避免共享引用被意外修改。 */
 function emptyRoles() {
@@ -97,7 +100,8 @@ export function defaultGroupName(task) {
   const t = task && typeof task === 'object' ? task : {};
   const id = String(t.id == null ? '' : t.id);
   const title = String(t.title == null ? '' : t.title);
-  return ('任务 ' + id + ' · ' + title).slice(0, 60);
+  // W78：折叠空白 + 截断 60（宿主 roomNameText 同口径）；空名显式抛错。
+  return clampGroupName('任务 ' + id + ' · ' + title);
 }
 
 /** 默认群公告（与 ui.mjs buildTaskNotice 同口径的严格四行；接线时可注入覆盖）。 */
@@ -106,12 +110,13 @@ export function defaultNotice(task) {
   const id = String(t.id == null ? '' : t.id);
   const title = String(t.title == null ? '' : t.title);
   const description = String(t.description == null ? '' : t.description).trim();
-  return [
+  // W78：长 description 必超宿主公告上限（2000）——截断并附说明；短公告原样。
+  return clampNotice([
     '- 任务 ID：' + id,
     '- 标题：' + title,
     '- 任务详情：' + (description === '' ? '（无）' : description),
     '- 协作要求：全员围绕本任务推进，完成后同步更新看板状态。',
-  ].join('\n');
+  ].join('\n'));
 }
 
 /** 默认首条派工消息（接线时可注入 buildTaskGoal 覆盖；这里只做最小可用形态）。 */
@@ -763,6 +768,9 @@ export function createCrazyDispatcher(options = {}) {
           const holdBreak = existing.source !== 'manual' && isQuarantineGroupCreatedOrUncertain(existing);
           const takeover = {
             ...existing,
+            // W78：老超长 spec 归一化——磁盘上的历史预留可能带超限公告/群名，
+            // 接管时收口，避免老 spec 继续触发宿主 mini-board/invalid。
+            spec: clampRoomSpec(existing.spec),
             source: 'manual',
             quarantined: false,
             quarantine: null,
@@ -923,7 +931,9 @@ export function createCrazyDispatcher(options = {}) {
           log('released', { taskId, reason: 'exited-crazy-before-ensure: 落盘等待期间退出，释放预留防误建群' });
           return 'crazy-release';
         }
-        const room = await host.ensureMiniBoardRoom(res.spec);
+        // W78：发往宿主前最后收口（覆盖一切来源的 res.spec：新准入/磁盘恢复/
+        // 隔离接管）；clampRoomSpec 幂等，与 index.mjs 桥接包装处收口双保险。
+        const room = await host.ensureMiniBoardRoom(clampRoomSpec(res.spec));
         const groupId = extractGroupId(room);
         if (!groupId) throw Object.assign(new Error('宿主未返回真实群 ID'), { code: 'mini-board/unconfirmed' });
         const requestId = 'mini-board:' + taskId + ':' + groupId;

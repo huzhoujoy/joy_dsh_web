@@ -43,6 +43,10 @@ import { createReservationStore } from './reservation-store.mjs';
 import { createHumanStatusWatcher, DEFAULT_HUMAN_STATUS_FILE } from './human-status-watcher.mjs';
 import { createCrazyDispatcher } from './crazy-dispatcher.mjs';
 import { createLastAssigneeStore } from './last-assignee-store.mjs';
+// W78：群名/群公告长度收口——宿主 ROOM_NAME_MAX=60 / ROOM_NOTICE_MAX=2000，
+// cleanNotice 超 2000 直接抛错（Invalid Mini Board room name or notice）。
+// 一切发往宿主的 room spec 出口统一收口；首条消息不截断、保持完整。
+import { clampGroupName, clampNotice, clampRoomSpec } from './room-limit.mjs';
 // t_e1f64b57：看板设置（doing 并发 / 解散窗口 / 清理窗口，三项可配置、重启保留）。
 import { createBoardSettings, settingsDaysToMs } from './board-settings.mjs';
 
@@ -168,7 +172,10 @@ function buildAssignedNotice(task, roles) {
     return ROLE_LABELS[key] + ' ' + (names.length > 0 ? names.join('、') : '-');
   });
   const notice = buildTaskNotice(task);
-  return notice + ' 分工：' + assignments.join('，') + '。';
+  // W78：长 description 拼入后必超宿主公告上限——截断并附说明；短公告原样不变。
+  // 本函数是 createGroupForTask spec.notice 与调度器 buildNotice 选项的共同出口，
+  // 在此收口即覆盖两条接线。
+  return clampNotice(notice + ' 分工：' + assignments.join('，') + '。');
 }
 
 export function apply(ctx, userConfig = {}) {
@@ -510,12 +517,14 @@ export function apply(ctx, userConfig = {}) {
     const task = store.get(id);
     const group = {
       id: groupId,
-      name: String(spec.name || (task ? '[' + id + '] ' + task.title : id)).slice(0, 60),
+      // W78：看板记录与实发宿主口径一致（折叠空白 + 截断 60；兜底链保证非空）。
+      name: clampGroupName(String(spec.name || (task ? '[' + id + '] ' + task.title : id))),
       url: '',
       members: memberNames,
       roles,
       goal: payload.firstText || (task ? buildGroupGoal(task, basePath) : ''),
-      notice: typeof spec.notice === 'string' ? spec.notice : (task ? buildTaskNotice(task) : ''),
+      // W78：spec.notice 兜底 buildTaskNotice 同样收口（goal/首条消息不截断）。
+      notice: typeof spec.notice === 'string' ? clampNotice(spec.notice) : (task ? clampNotice(buildTaskNotice(task)) : ''),
       status: 'created',
       createdAt: new Date().toISOString(),
       goalSent: true,
@@ -586,7 +595,8 @@ export function apply(ctx, userConfig = {}) {
         if (!bridge) {
           return Promise.reject(httpError('mini-board/host-unavailable: 宿主桥接未注入', 503, 'mini-board/host-unavailable'));
         }
-        return Promise.resolve(bridge.ensureMiniBoardRoom(spec));
+        // W78：桥接宿主前最后收口（与调度器 driveReservation 处收口双保险，幂等）。
+        return Promise.resolve(bridge.ensureMiniBoardRoom(clampRoomSpec(spec)));
       },
       sendMiniBoardFirstMessage: (input) => {
         const bridge = getBridge();
@@ -597,7 +607,8 @@ export function apply(ctx, userConfig = {}) {
       },
     },
     markTaskDoing: (payload) => markTaskDoingFromBridge(payload),
-    buildGroupName: (task) => ('[' + task.id + '] ' + task.title).slice(0, 60),
+    // W78：折叠空白 + 截断 60（宿主 roomNameText 同口径）。
+    buildGroupName: (task) => clampGroupName('[' + task.id + '] ' + task.title),
     buildNotice: (task, resolved) => buildAssignedNotice(task, resolved.roles),
     buildFirstMessage: (task, resolved) => buildGroupGoal({ ...task, roles: resolved.roles }, basePath),
     // t_55651bd9：单任务隔离阈值（可配置 crazyQuarantineAfter，默认 3）。
@@ -1365,7 +1376,8 @@ export function apply(ctx, userConfig = {}) {
           sendJson(res, 400, { error: '缺少 groupId，无法写入群公告' });
           return true;
         }
-        const notice = buildTaskNotice(task);
+        // W78：长 description 必超宿主公告上限——截断并附说明（首条消息不受影响）。
+        const notice = clampNotice(buildTaskNotice(task));
         const result = await writeGroupNotice(req, groupId, notice);
         const group = Object.assign({}, task.group || {}, {
           id: groupId,
