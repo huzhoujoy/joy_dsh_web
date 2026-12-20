@@ -110,6 +110,14 @@ test('renderBoardHtml：搜索框、清空按钮、移动端入口与抽屉结�
   for (const status of ['todo', 'plan', 'doing', 'done']) {
     assert.ok(html.includes('data-col="' + status + '"'), '列必须带 data-col=' + status);
   }
+  // plan 缓存区列必须位于 todo 列左侧
+  const planAt = html.indexOf('<section class="col" data-col="plan"');
+  const todoAt = html.indexOf('<section class="col" data-col="todo"');
+  assert.ok(planAt >= 0 && todoAt >= 0 && planAt < todoAt, 'plan 列必须排在 todo 列左边');
+  // 空态隐藏样式规则
+  assert.ok(html.includes('.board.no-plan'), 'plan 空时看板必须退化为三列规则');
+  assert.ok(html.includes('.col.col-hidden'), '空列隐藏规则必须存在');
+  assert.ok(html.includes('.drawer-item.drawer-item-hidden'), '空 plan 移动端入口隐藏规则必须存在');
   // 响应式与抽屉 CSS
   assert.ok(html.includes('@media (max-width: 900px)'), '必须含移动端断点');
   assert.ok(html.includes('position: sticky'), '移动端 header 必须吸顶');
@@ -351,4 +359,25 @@ test('VM 实跑：刷新后搜索词与移动端视图保持不重置', async ()
   assert.equal(input.value, 'board', '刷新不得清空搜索词');
   assert.equal(env.document.getElementById('count-todo').textContent, '1/1', '刷新后必须自动重应用过滤');
   assert.ok(env.document.getElementById('boardMain')._classes.has('view-doing'), '刷新后必须保持选中栏目');
+});
+
+test('VM 实跑：plan 为空时默认隐藏 plan 列并退化为三列', async () => {
+  const env = await runPage(FIXTURE); // FIXTURE 不含 plan 任务
+  const board = env.document.getElementById('boardMain');
+  const planSection = env.document.getElementById('col-plan-section');
+  assert.equal(env.document.getElementById('count-plan').textContent, '0');
+  assert.ok(board._classes.has('no-plan'), 'plan 空时看板必须带 no-plan 类');
+  assert.ok(planSection._classes.has('col-hidden'), 'plan 空时 plan 列必须隐藏');
+});
+
+test('VM 实跑：存在 plan 任务时 plan 列恢复显示', async () => {
+  const withPlan = FIXTURE.concat([{
+    id: 't_plan', title: '待推进的缓存需求', description: '', status: 'plan', source: 'ui', roles: {},
+  }]);
+  const env = await runPage(withPlan);
+  const board = env.document.getElementById('boardMain');
+  const planSection = env.document.getElementById('col-plan-section');
+  assert.equal(env.document.getElementById('count-plan').textContent, '1');
+  assert.ok(!board._classes.has('no-plan'), '有 plan 任务时不得带 no-plan 类');
+  assert.ok(!planSection._classes.has('col-hidden'), '有 plan 任务时 plan 列必须显示');
 });

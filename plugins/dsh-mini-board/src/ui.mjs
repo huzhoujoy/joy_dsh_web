@@ -308,6 +308,10 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
       padding: 16px 20px;
       align-items: start;
     }
+    /* plan 缓存区为空时默认隐藏该列，看板退化为三列 */
+    .board.no-plan { grid-template-columns: repeat(3, 1fr); }
+    .col.col-hidden { display: none !important; }
+    .drawer-item.drawer-item-hidden { display: none !important; }
     @media (max-width: 900px) {
       .board { grid-template-columns: 1fr; }
       header { position: sticky; top: 0; z-index: 90; }
@@ -649,14 +653,14 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
   <datalist id="categoryList"></datalist>
 
   <main class="board view-todo" id="boardMain">
-    <section class="col" data-col="todo">
-      <div class="col-head"><span>TODO</span><span class="badge" id="count-todo">0</span></div>
-      <div id="col-todo"></div>
-    </section>
-    <section class="col" data-col="plan">
+    <section class="col" data-col="plan" id="col-plan-section">
       <div class="col-head"><span>PLAN</span><span class="badge" id="count-plan">0</span></div>
       <div class="col-hint">需求缓存区，不参与疯狂调度，推进时手动移入 TODO</div>
       <div id="col-plan"></div>
+    </section>
+    <section class="col" data-col="todo">
+      <div class="col-head"><span>TODO</span><span class="badge" id="count-todo">0</span></div>
+      <div id="col-todo"></div>
     </section>
     <section class="col" data-col="doing">
       <div class="col-head"><span>DOING</span><span class="badge" id="count-doing">0</span></div>
@@ -1127,6 +1131,27 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
             '</div>' +
           '</div>';
         }).join('');
+      });
+      // plan 缓存区为空时默认隐藏该列（与移动端入口），避免空列占位。
+      const planEmpty = totals.plan === 0;
+      const board = document.getElementById('boardMain');
+      if (planEmpty && state.mobileView === 'plan') {
+        state.mobileView = 'todo';
+        if (board) {
+          MOBILE_VIEWS.forEach(function(v) { board.classList.remove('view-' + v); });
+          board.classList.add('view-todo');
+        }
+      }
+      if (board) {
+        if (planEmpty) board.classList.add('no-plan'); else board.classList.remove('no-plan');
+      }
+      const planSection = document.getElementById('col-plan-section');
+      if (planSection) {
+        if (planEmpty) planSection.classList.add('col-hidden'); else planSection.classList.remove('col-hidden');
+      }
+      document.querySelectorAll('.drawer-item').forEach(function(el) {
+        if (el.getAttribute('data-view') !== 'plan') return;
+        if (planEmpty) el.classList.add('drawer-item-hidden'); else el.classList.remove('drawer-item-hidden');
       });
       renderDrawerCounts(keywords, totals, hits);
       renderMobileMenuLabel(totals, hits, keywords);
