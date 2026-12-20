@@ -34,7 +34,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { TaskStore, VALID_STATUSES, hasRealGroup, normalizeRoles, applyDefaultRoles, ROLE_KEYS, ROLE_LABELS } from './store.mjs';
+import { TaskStore, VALID_STATUSES, TASK_CATEGORIES, hasRealGroup, normalizeRoles, applyDefaultRoles, ROLE_KEYS, ROLE_LABELS } from './store.mjs';
 import { renderBoardHtml, buildTaskGoal, buildTaskNotice } from './ui.mjs';
 import { hostStatePath, readHostBotsFile, readHostRoomsFile, resolveDshHome } from './host-state.mjs';
 import { canonicalizeBotNames, extractBotNames } from './bot-roster.mjs';
@@ -43,6 +43,11 @@ import { createReservationStore } from './reservation-store.mjs';
 import { createHumanStatusWatcher, DEFAULT_HUMAN_STATUS_FILE } from './human-status-watcher.mjs';
 import { createCrazyDispatcher } from './crazy-dispatcher.mjs';
 import { createLastAssigneeStore } from './last-assignee-store.mjs';
+import {
+  normalizeArchiveIds,
+  normalizeArchiveResult,
+  buildAuditEntry,
+} from './broadcast-archive.mjs';
 // W78：群名/群公告长度收口——宿主 ROOM_NAME_MAX=60 / ROOM_NOTICE_MAX=2000，
 // cleanNotice 超 2000 直接抛错（Invalid Mini Board room name or notice）。
 // 一切发往宿主的 room spec 出口统一收口；首条消息不截断、保持完整。
@@ -268,6 +273,10 @@ export function apply(ctx, userConfig = {}) {
   const BRIDGE_METHODS = ['ensureMiniBoardRoom', 'sendMiniBoardFirstMessage'];
   let rosterService = null;
   let bridgeService = null;
+  // t_7b9d4194：停摆唤醒冷却（ms）。疯狂态全员停摆且仍有未完成时，按冷却节流唤醒
+  // 主管 antigravity，避免每轮巡检重复派发骚扰；记录上次唤醒时间戳（内存态，重启归零）。
+  const STALL_WAKE_COOLDOWN_MS = 30 * 60 * 1000;
+  let lastStallWakeAt = 0;
   if (typeof ctx?.inject === 'function') {
     try {
       ctx.inject(['dsBotRoster'], (scope) => {
@@ -298,6 +307,34 @@ export function apply(ctx, userConfig = {}) {
       });
     } catch {
       /* dsBotRoster 服务缺失：群同步降级为仅落盘 + 待重试标记 */
+    }
+  }
+
+  // t_c6b4bec6：收件箱广播归档内部服务（宿主闭包鉴权 + 归档 + 审计）。
+  // 插件只做参数校验、白名单二次防线与结果归一；最终授权以宿主闭包内会话身份与
+  // 来源判定为准（remote / readOnly 守卫在宿主侧复现，不信任 loopback 或请求头）。
+  let broadcastArchiveService = null;
+  const BROADCAST_METHODS = ['archiveBroadcast'];
+  if (typeof ctx?.inject === 'function') {
+    try {
+      ctx.inject(['dsBroadcastInbox'], (scope) => {
+        const candidate = scope?.dsBroadcastInbox ?? null;
+        if (candidate && typeof candidate === 'object'
+          && BROADCAST_METHODS.every((m) => typeof candidate[m] === 'function')) {
+          broadcastArchiveService = candidate;
+        } else {
+          broadcastArchiveService = null;
+          note('warn', 'dsBroadcastInbox 服务缺失或方法不全，广播归档工具降级');
+        }
+        const reset = () => { broadcastArchiveService = null; };
+        if (typeof scope?.effect === 'function') {
+          try { scope.effect(() => reset, 'dsh-mini-board: dsBroadcastInbox'); } catch { /* best effort */ }
+        } else if (typeof ctx?.effect === 'function') {
+          try { ctx.effect(() => reset, 'dsh-mini-board: dsBroadcastInbox'); } catch { /* best effort */ }
+        }
+      });
+    } catch {
+      /* dsBroadcastInbox 服务缺失：归档工具返回不可用降级 */
     }
   }
 
@@ -1008,6 +1045,50 @@ export function apply(ctx, userConfig = {}) {
       } catch (err) {
         note('warn', 'done 任务清理失败：' + (err instanceof Error ? err.message : String(err)));
       }
+      // ⑤ 疯狂态停摆巡检（t_7b9d4194）：仅 crazy 执行——
+      //  a) 回收「doing 但无关联真实群」的孤儿单（看似 doing 实际无人跟进）→ 移回 todo；
+      //  b) 全员停摆（无在跑真实任务）但仍有未完成任务 → 按冷却唤醒主管 antigravity 推动。
+      // 非 crazy、或有 bot 在跑、或无未完成且无孤儿单，一律静默跳过。
+      try {
+        if (humanStatusWatcher.isCrazy()) {
+          const doingTasks = store.tasks.filter((t) => t.status === 'doing');
+          const orphans = doingTasks.filter((t) => !hasRealGroup(t));
+          // a) 孤儿 doing 回收：逐任务错误隔离，锁内重验后移回 todo。
+          for (const orphan of orphans) {
+            try {
+              await withBoardGate(() => store.update(orphan.id, { status: 'todo' }));
+              note('info', '孤儿 doing 任务无关联真实群，已移回 todo：' + orphan.id);
+            } catch (err) {
+              note('warn', '孤儿 doing 回收失败（任务 ' + orphan.id + '）：' + (err instanceof Error ? err.message : String(err)));
+            }
+          }
+          // b) 停摆判定：真实在跑任务 = doing 且有真实群。无在跑且仍有进行中任务
+          //    （todo/doing；plan 缓存区不参与调度，不计入停摆未完成）→ 唤醒。
+          const realDoing = doingTasks.filter((t) => hasRealGroup(t));
+          const unfinished = store.tasks.filter((t) => t.status === 'todo' || t.status === 'doing');
+          if (realDoing.length === 0 && unfinished.length > 0) {
+            const now = Date.now();
+            if (now - lastStallWakeAt >= STALL_WAKE_COOLDOWN_MS) {
+              lastStallWakeAt = now;
+              const dsh = getDshService();
+              if (dsh && typeof dsh.dispatch === 'function') {
+                const summary = unfinished
+                  .map((t) => t.id + ' ' + t.title)
+                  .slice(0, 10)
+                  .join('；');
+                const prompt = '【停摆跟进】疯狂模式下所有 bot 已停止，但仍有 ' + unfinished.length + ' 个任务未完成：' + summary
+                  + '。请检查各群进展，推动未完成任务继续推进。';
+                await dsh.dispatch({ bot: 'antigravity', prompt, taskId: 'stall-wake' });
+                note('info', '全员停摆，已唤醒 antigravity 跟进（未完成 ' + unfinished.length + ' 个）');
+              } else {
+                note('warn', '停摆唤醒：宿主派发不可用，本轮跳过（未完成 ' + unfinished.length + ' 个）');
+              }
+            }
+          }
+        }
+      } catch (err) {
+        note('warn', '停摆巡检阶段失败：' + (err instanceof Error ? err.message : String(err)));
+      }
     } finally {
       sweeping = false;
       lastSweepAt = Date.now();
@@ -1278,6 +1359,7 @@ export function apply(ctx, userConfig = {}) {
         sendJson(res, 200, {
           bots,
           statuses: VALID_STATUSES,
+          categories: TASK_CATEGORIES,
           basePath,
           lastAssignee,
           hostBridge: { enabled: bridgeAvailable() },
@@ -1332,6 +1414,7 @@ export function apply(ctx, userConfig = {}) {
           description: body.description,
           assignee: body.assignee,
           roles,
+          category: body.category,
           status: body.autoCreateGroup && requestedStatus === 'doing' ? 'todo' : requestedStatus,
           source: body.source || 'localhost-api',
         });
@@ -1539,6 +1622,7 @@ export function apply(ctx, userConfig = {}) {
               parameters: {
                 id: { type: 'string', required: true, description: 'Task id, e.g. t_1a2b3c4d.' },
                 status: { type: 'string', description: 'New status: ' + VALID_STATUSES.join(' | ') },
+                category: { type: 'string', description: 'Project category: ' + TASK_CATEGORIES.join(' | ') + '; a custom name is allowed.' },
                 result: { type: 'string', description: 'Short result/conclusion text recorded on the task.' },
               },
               output: { schema: { type: 'string' }, render },
@@ -1560,6 +1644,7 @@ export function apply(ctx, userConfig = {}) {
                   }
                   const patch = {};
                   if (args.status !== undefined && args.status !== null && args.status !== '') patch.status = String(args.status);
+                  if (args.category !== undefined && args.category !== null) patch.category = String(args.category);
                   if (args.result !== undefined && args.result !== null) patch.result = String(args.result);
                   const synced = await updateTaskAndSyncGroup(id, patch);
                   if (!synced) return JSON.stringify({ error: 'task not found: ' + id });
@@ -1587,6 +1672,7 @@ export function apply(ctx, userConfig = {}) {
               parameters: {
                 title: { type: 'string', required: true, description: 'Task title; trimmed, must not be empty.' },
                 description: { type: 'string', description: 'Task details / acceptance criteria.' },
+                category: { type: 'string', description: 'Project category: ' + TASK_CATEGORIES.join(' | ') + '; a custom name is allowed.' },
                 status: {
                   type: 'string',
                   description:
@@ -1726,6 +1812,7 @@ export function apply(ctx, userConfig = {}) {
 
                   let task = await createBoardTask({
                     title, description, assignee, roles,
+                    category: args.category,
                     status: args.autoCreateGroup === true && status === 'doing' ? 'todo' : status,
                     source: 'host-tool',
                   });
@@ -1752,6 +1839,50 @@ export function apply(ctx, userConfig = {}) {
                 }
               },
             },
+            {
+              name: 'mini_broadcast_archive',
+              description: '按广播 ID 归档（或反归档恢复）收件箱广播。仅授权本机 Bot 可用，最终鉴权由宿主闭包完成；可传单个 id 或 ids 数组，重复归档幂等。',
+              parameters: {
+                id: { type: 'string', description: '单个广播 UUID。' },
+                ids: { type: 'array', items: { type: 'string' }, description: '批量广播 UUID。' },
+                restore: { type: 'boolean', description: 'true 反归档（可逆恢复），默认 false 归档。' },
+              },
+              output: { schema: { type: 'string' }, render },
+              async execute(args = {}, exec) {
+                // t_c6b4bec6：服务缺失降级 503；鉴权（身份/来源/remote/readOnly）在宿主闭包
+                // 完成，插件不凭 loopback 或请求头做信任判定。
+                if (!broadcastArchiveService) {
+                  return JSON.stringify({ error: '广播归档服务不可用', code: 'mini-board/unavailable' });
+                }
+                let ids;
+                try {
+                  ids = normalizeArchiveIds(args);
+                } catch (e) {
+                  return JSON.stringify({ error: e.message, code: e.code || 'mini-board/invalid' });
+                }
+                const sessionId = exec?.agent?.id || '';
+                try {
+                  const out = [];
+                  for (const id of ids) {
+                    const result = await broadcastArchiveService.archiveBroadcast({
+                      id,
+                      sessionId,
+                      restore: args.restore === true,
+                    });
+                    out.push({ id, ...normalizeArchiveResult(result) });
+                  }
+                  const audit = buildAuditEntry({
+                    sessionId,
+                    ids: out.map((o) => o.id),
+                    result: { archived: out.some((o) => o.archived), already: out.every((o) => o.already) },
+                  });
+                  return JSON.stringify({ archived: out, audit }, null, 2);
+                } catch (e) {
+                  const code = e?.code || 'mini-board/forbidden';
+                  return JSON.stringify({ error: e instanceof Error ? e.message : String(e), code });
+                }
+              },
+            },
           ];
           for (const def of defs) {
             const returned = reg.register(defineTool(def));
@@ -1763,7 +1894,7 @@ export function apply(ctx, userConfig = {}) {
             }
             toolDisposers.push(disposer);
           }
-          note('info', '工具已注册：mini_board_list / mini_board_update / mini_board_create');
+          note('info', '工具已注册：mini_board_list / mini_board_update / mini_board_create / mini_broadcast_archive');
         } catch (e) {
           note('debug', '工具注册跳过：' + (e instanceof Error ? e.message : String(e)));
         }

@@ -3,7 +3,18 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { safeUrl } from './ui.mjs';
 
-export const VALID_STATUSES = ['todo', 'doing', 'done'];
+// 状态机：plan（需求缓存区，不参与疯狂调度，手动移入 todo）→ todo → doing → done。
+export const VALID_STATUSES = ['todo', 'plan', 'doing', 'done'];
+
+// 任务项目类别预设（t_440e5858）：疯狂调度按类别打散，并发上限内尽量不撞同一项目；
+// 除预设外允许自定义命名（normalizeCategory 不强制命中本清单）。
+export const TASK_CATEGORIES = ['dsh', 'homeworkv2', 'homeworkv2Us', 'homeworkv2web', 'dsh-plug'];
+const CATEGORY_MAX = 32;
+
+/** 类别归一：trim、限长；空串表示未分类。自定义命名允许，不强制命中预设清单。 */
+function normalizeCategory(value) {
+  return String(value ?? '').trim().slice(0, CATEGORY_MAX);
+}
 
 // ---- 6 角色标准交付流水线（2026-12-16，任务 t_39732d30；codex 契约变更单）----
 // 单一真源常量：角色固定顺序 / 展示标签 / 默认 Bot 映射 / 显式跳过记号。
@@ -229,6 +240,7 @@ export class TaskStore {
             groupMovePending: t.groupMovePending && typeof t.groupMovePending === 'object' && !Array.isArray(t.groupMovePending) ? t.groupMovePending : null,
             groupDissolve: t.groupDissolve && typeof t.groupDissolve === 'object' && !Array.isArray(t.groupDissolve) ? t.groupDissolve : null,
             groupArchivedConfirmedAt: typeof t.groupArchivedConfirmedAt === 'string' ? t.groupArchivedConfirmedAt : '',
+            category: normalizeCategory(t.category),
           }))
         : [];
     } catch {
@@ -242,12 +254,14 @@ export class TaskStore {
     fs.renameSync(tmpPath, this.filePath);
   }
 
-  list({ status, assignee } = {}) {
+  list({ status, assignee, category } = {}) {
     // assignee 过滤按忽略大小写匹配：存量任务里可能存着旧写法（如小写 'chief'），
     // 而宿主真实 Bot 名是 'Chief'，过滤下拉必须仍能筛出这些任务（只读兼容，不改数据）。
     const wanted = assignee ? String(assignee).trim().toLowerCase() : '';
+    const wantedCategory = category ? normalizeCategory(category) : null;
     return this.tasks.filter((t) => {
       if (status && t.status !== status) return false;
+      if (wantedCategory && (t.category || '') !== wantedCategory) return false;
       if (wanted) {
         const members = collectUniqueMembers(t);
         const hit = members.some((name) => String(name).trim().toLowerCase() === wanted);
@@ -261,7 +275,7 @@ export class TaskStore {
     return this.tasks.find((t) => t.id === id) || null;
   }
 
-  create({ title, description = '', assignee = '', roles = {}, status = 'todo', source = 'ui' }) {
+  create({ title, description = '', assignee = '', roles = {}, status = 'todo', source = 'ui', category = '' }) {
     const cleanTitle = String(title || '').trim();
     if (!cleanTitle) {
       throw new Error('title is required');
@@ -277,6 +291,7 @@ export class TaskStore {
       status: safeStatus,
       assignee: cleanAssignee,
       roles: cleanRoles,
+      category: normalizeCategory(category),
       group: null,
       groupId: null,
       source: String(source || 'ui').trim(),
@@ -320,6 +335,9 @@ export class TaskStore {
     }
     if (patch.assignee !== undefined) {
       task.assignee = String(patch.assignee).trim();
+    }
+    if (patch.category !== undefined) {
+      task.category = normalizeCategory(patch.category);
     }
     if (patch.roles !== undefined) {
       task.roles = normalizeRoles(patch.roles);

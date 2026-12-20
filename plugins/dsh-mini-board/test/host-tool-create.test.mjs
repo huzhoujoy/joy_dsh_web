@@ -127,15 +127,15 @@ function findTool(registered, name) {
 
 const SKIP_TOOLS = TOOLS_AVAILABLE ? false : '@deepseek-ai/dsh-tools 不在 profile，无法加载真实 defineTool';
 
-test('注册：三个 host 工具齐备 + 注册日志文案 + 扁平 schema 形态锁', { skip: SKIP_TOOLS }, async () => {
+test('注册：四个 host 工具齐备 + 注册日志文案 + 扁平 schema 形态锁', { skip: SKIP_TOOLS }, async () => {
   const dataFile = tmpDataFile();
   const { ctx, registered, notes } = makeCtx({});
   apply(ctx, { dataFile });
-  await waitForRegistered(registered, 3, { notes });
-  assert.deepEqual(registered.map((t) => t.name).sort(), ['mini_board_create', 'mini_board_list', 'mini_board_update']);
+  await waitForRegistered(registered, 4, { notes });
+  assert.deepEqual(registered.map((t) => t.name).sort(), ['mini_board_create', 'mini_board_list', 'mini_board_update', 'mini_broadcast_archive']);
   assert.ok(
-    notes.some(([level, m]) => level === 'info' && m.includes('工具已注册：mini_board_list / mini_board_update / mini_board_create')),
-    '注册日志必须逐字包含「工具已注册：mini_board_list / mini_board_update / mini_board_create」（note 自带 [dsh-mini-board] 前缀）',
+    notes.some(([level, m]) => level === 'info' && m.includes('工具已注册：mini_board_list / mini_board_update / mini_board_create / mini_broadcast_archive')),
+    '注册日志必须逐字包含「工具已注册：mini_board_list / mini_board_update / mini_board_create / mini_broadcast_archive」（note 自带 [dsh-mini-board] 前缀）',
   );
   // 扁平 schema 形态锁：provider 兼容红线——不得出现 $ref/oneOf/anyOf/allOf/const
   const create = findTool(registered, 'mini_board_create');
@@ -150,7 +150,7 @@ test('仅传 title 建单：6 角色自动填默认、assignee 回落默认 Owne
   const dataFile = tmpDataFile();
   const { ctx, registered } = fixedRosterCtx();
   const api = apply(ctx, { dataFile });
-  await waitForRegistered(registered, 3);
+  await waitForRegistered(registered, 4);
   const create = findTool(registered, 'mini_board_create');
   const out = JSON.parse(await create.execute({ title: '  仅标题测试任务  ' }, {}));
   assert.ok(out.task, '必须返回 task：' + JSON.stringify(out));
@@ -175,7 +175,7 @@ test('完整参数建单：title + description + status + assignee + roles', { s
   const dataFile = tmpDataFile();
   const { ctx, registered } = fixedRosterCtx();
   const api = apply(ctx, { dataFile });
-  await waitForRegistered(registered, 3);
+  await waitForRegistered(registered, 4);
   const create = findTool(registered, 'mini_board_create');
   const out = JSON.parse(await create.execute({
     title: '完整参数任务',
@@ -201,7 +201,7 @@ test('负向校验：空/纯空白 title、非法 status、autoDispatch 无派�
   const dataFile = tmpDataFile();
   const { ctx, registered } = fixedRosterCtx();
   const api = apply(ctx, { dataFile });
-  await waitForRegistered(registered, 3);
+  await waitForRegistered(registered, 4);
   const create = findTool(registered, 'mini_board_create');
 
   // schema required/类型校验（真实 defineTool 抛 ToolArgsError，显式不静默）
@@ -219,7 +219,7 @@ test('负向校验：空/纯空白 title、非法 status、autoDispatch 无派�
   // 非法 status：显式报错，绝不静默回落 todo（store.create 的回落被前置校验拦截）
   const badStatus = JSON.parse(await create.execute({ title: '非法状态', status: 'pending' }, {}));
   assert.match(badStatus.error, /invalid status: pending/);
-  assert.match(badStatus.error, /todo \| doing \| done/);
+  assert.match(badStatus.error, /todo \| plan \| doing \| done/);
 
   // autoDispatch=true 但无 assignee 且 6 角色全部显式跳过（L1 式空角色）：落库前报错，
   // 严禁半成品任务。t_39732d30：roles 缺席时会自动填默认、必有派发对象，
@@ -242,7 +242,7 @@ test('roles 对象与扁平角色参数合并去重，条目 trim；缺席角色
   const dataFile = tmpDataFile();
   const { ctx, registered } = fixedRosterCtx();
   const api = apply(ctx, { dataFile });
-  await waitForRegistered(registered, 3);
+  await waitForRegistered(registered, 4);
   const create = findTool(registered, 'mini_board_create');
   const out = JSON.parse(await create.execute({
     title: 'roles-合并',
@@ -269,7 +269,7 @@ test('autoDispatch=true 且有 assignee：建单后立即派发（dsh.dispatch �
   const dsh = { dispatch: async (spec) => { dispatchCalls.push(spec); } };
   const { ctx, registered } = makeCtx({ dsh });
   const api = apply(ctx, { dataFile });
-  await waitForRegistered(registered, 3);
+  await waitForRegistered(registered, 4);
   const create = findTool(registered, 'mini_board_create');
   const out = JSON.parse(await create.execute({
     title: '派发任务', assignee: 'minimax', autoDispatch: true,
@@ -290,7 +290,7 @@ test('autoDispatch=true 无显式 assignee 但 roles.owner 有人：按 store.cr
   const dsh = { dispatch: async (spec) => { dispatchCalls.push(spec); } };
   const { ctx, registered } = makeCtx({ dsh });
   const api = apply(ctx, { dataFile });
-  await waitForRegistered(registered, 3);
+  await waitForRegistered(registered, 4);
   const create = findTool(registered, 'mini_board_create');
   const out = JSON.parse(await create.execute({
     title: 'roles-回落派发', owner: ['Chief'], autoDispatch: true,
@@ -321,7 +321,7 @@ test('autoCreateGroup 优先于 autoDispatch（与 POST /api/tasks 一致），g
   };
   const { ctx, registered } = makeCtx({ dsh, dsBotRoster });
   const api = apply(ctx, { dataFile });
-  await waitForRegistered(registered, 3);
+  await waitForRegistered(registered, 4);
   const create = findTool(registered, 'mini_board_create');
 
   const out = JSON.parse(await create.execute({
@@ -356,7 +356,7 @@ test('autoCreateGroup=true 但无任何成员：显式报错（任务已建但�
     },
   });
   const api = apply(ctx, { dataFile });
-  await waitForRegistered(registered, 3);
+  await waitForRegistered(registered, 4);
   const create = findTool(registered, 'mini_board_create');
   const out = JSON.parse(await create.execute({ title: '建群无成员', autoCreateGroup: true }, {}));
   assert.match(out.error, /有效 Owner 及 2 至 12/);
@@ -368,12 +368,12 @@ test('autoCreateGroup=true 但无任何成员：显式报错（任务已建但�
   assert.equal(tasks[0].groupId, null);
 });
 
-test('卸载回收：effect disposer 执行后三个工具全部注销，双重 dispose 不抛', { skip: SKIP_TOOLS }, async () => {
+test('卸载回收：effect disposer 执行后四个工具全部注销，双重 dispose 不抛', { skip: SKIP_TOOLS }, async () => {
   const dataFile = tmpDataFile();
   const { ctx, registered, effectDisposers } = makeCtx({});
   apply(ctx, { dataFile });
-  await waitForRegistered(registered, 3);
-  assert.equal(registered.length, 3);
+  await waitForRegistered(registered, 4);
+  assert.equal(registered.length, 4);
   assert.ok(effectDisposers.length >= 3, '路由/巡检/工具等 disposer 必须被捕获');
   for (const dispose of effectDisposers) dispose();
   assert.equal(registered.length, 0, 'dispose 后工具注册必须全部回收（无泄漏）');

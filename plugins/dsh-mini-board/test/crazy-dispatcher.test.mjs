@@ -1513,3 +1513,34 @@ test('createManualGroup：首轮 kept 等待有界——超时抛原语义错误
   assert.equal(reserving.attempts, 1, '尝试计数停留在首轮');
   assert.ok(env.state.schedules.length >= 1, '后台同键重试仍被调度');
 });
+
+test('调度器：plan 缓存区任务不参与疯狂自动调度', async () => {
+  const roles = { owner: ['Zeta'], rd: ['Eta'], qa: ['Theta'] };
+  const env = makeDispatcher({
+    tasks: [
+      makeTask({ id: 'p1', status: 'plan', roles, category: 'dsh' }),
+      makeTask({ id: 't1', roles, category: 'dsh' }),
+      makeTask({ id: 't2', roles, category: 'homeworkv2' }),
+    ],
+  });
+  const res = await env.dispatcher.runOnce();
+  assert.equal(res.admitted, 2);
+  assert.deepEqual(env.calls.ensure.map((s) => s.taskId), ['t1', 't2']);
+  const plan = env.state.tasks.find((t) => t.id === 'p1');
+  assert.equal(plan.status, 'plan', 'plan 单保持缓存区状态，未被准入');
+});
+
+test('调度器：按类别打散——doing 已占用类别时，未占用类别候选优先', async () => {
+  const roles = { owner: ['Zeta'], rd: ['Eta'], qa: ['Theta'] };
+  const env = makeDispatcher({
+    tasks: [
+      makeTask({ id: 'd1', status: 'doing', roles, category: 'dsh' }),
+      makeTask({ id: 'tA', createdAt: '2026-01-01T00:00:00Z', roles, category: 'dsh' }),
+      makeTask({ id: 'tB', createdAt: '2026-02-01T00:00:00Z', roles, category: 'homeworkv2' }),
+    ],
+  });
+  const res = await env.dispatcher.runOnce();
+  assert.equal(res.admitted, 2);
+  // FIFO 顺序本为 [tA, tB]；d1 已占用 dsh，打散后未占用类别的 tB 前置。
+  assert.deepEqual(env.calls.ensure.map((s) => s.taskId), ['tB', 'tA']);
+});

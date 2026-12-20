@@ -350,3 +350,35 @@ restart`）+ 原 41 例 **41/41** + 原 27 例独立套件 **27/27**，断言零
 ## Web account authentication
 
 `dsh-webui-auth@0.3.7.patch` adapts account sessions to the current Connection authentication registry. The login page issues its HttpOnly account Cookie, which authenticates an owner Peer for HTTP and WebSocket history reads. Revocation disposes the Peer and its streams. The Web profile enables this bundle and disables its default `authentication-token` row. Reapply the patch through the profile’s pnpm `patchedDependencies` and approve its installed content in the Bot plugin manager after a patch change. `scripts/start-web.sh` checks that an installed account-authentication bundle remains enabled before launching the Web profile.
+
+---
+
+## t_c6b4bec6：本机内部广播归档——宿主侧待实现契约（未闭环，禁止上生产）
+
+插件侧已落地：`plugins/dsh-mini-board/src/broadcast-archive.mjs`（ID 校验 / 批量归一 /
+白名单二次防线 / 幂等归一 / 审计结构纯函数）与 host 工具 `mini_broadcast_archive`
+接线；宿主内部服务 `dsBroadcastInbox` 缺失时工具返回 `mini-board/unavailable` 降级，
+**不暴露任何写路径**。宿主闭包鉴权、可逆归档与审计尚未在隔离环境闭环（隔离环境起不
+了真实 host loop，无法实测会话身份链与来源判定），补丁 hunk 暂缓写入，避免留下未经验证
+的可绕过内部写接口。
+
+### 宿主侧待实现（provide `dsBroadcastInbox.archiveBroadcast({ id, sessionId, restore })`）
+1. **取存储**：`await rt.load()`；`store = rt.broadcastInbox?.()`；缺失抛 `bot/refused`。
+2. **鉴权（闭包内完成，不信任 loopback / 客户端请求头）**：
+   - `botId = rt.selfOf(sessionId)`；`bot = rt.botOf(botId)`；`bot.name` 必须在白名单
+     （当前：`report`，大小写不敏感）；非 bot 会话拒绝。
+   - `rt.readOnly()` 非 `undefined`（只读 / 他进程占用）拒绝。
+   - 来源边界：内部工具不暴露 HTTP；HTTP / 私有接口入口继续复用现有 channel 端点的
+     `remote` 拒绝与 readOnly 守卫。FRP 与本机共享环回，**严禁**把 loopback 地址或
+     `X-Forwarded-*` 头作为信任依据。
+3. **幂等 + 可逆**：先 `store.details(id)` 判 `archived_at` 已有 → `already=true`；
+   `restore=false` 归档，`restore=true` 反归档（store 需补一条清 `archived_at` 的方法，
+   现有 `archive(id, now)` 只置位不清零）。
+4. **审计**：落一条可查记录——调用身份（botId / botName / sessionId）、时间、归档 ID
+   列表、归档或恢复结果；台账位置（内存 / 状态文件）待定，须可追溯。
+5. **回归清单**：白名单放行、未授权拒绝、重复请求幂等、审计落盘、readOnly 拒绝、
+   restore 可逆；须在可起 web 的环境实测会话身份链与来源判定通过后，再重基补丁并上生产。
+
+### 红线
+- 不改变现有网页 / 公网登录行为；不重复 t_aca7d607 的 localhost 免登录 / 认证范围。
+- 未闭环前，`mini_broadcast_archive` 保持服务缺失降级，不得在宿主侧放行写路径。

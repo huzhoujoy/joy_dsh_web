@@ -328,7 +328,7 @@ test('手动建群与状态写入可超过 3，自动调度在 doing 降至 2 �
     assert.equal(created.statusCode, 201);
 
     if (TOOLS_AVAILABLE) {
-      await waitForRegistered(registered, 3);
+      await waitForRegistered(registered, 4);
       const upd = findTool(registered, 'mini_board_update');
       const toolTask = api.store.create({ title: 'tool 手动改状态' });
       await upd.execute({ id: toolTask.id, status: 'doing' }, {});
@@ -429,7 +429,7 @@ test('全触发点唤醒同一 dispatcher；dispose 释放 watcher 与调度器'
 
     // 触发点 4：mini_board_create 工具（需真实 dsh-tools）。
     if (TOOLS_AVAILABLE) {
-      await waitForRegistered(registered, 3);
+      await waitForRegistered(registered, 4);
       const createTool = findTool(registered, 'mini_board_create');
       const out = JSON.parse(await createTool.execute({ title: '唤醒任务 C', roles: { owner: ['a'], rd: ['b'], qa: ['c'] } }, {}));
       assert.ok(out.task && out.task.id, 'mini_board_create 应成功');
@@ -491,14 +491,18 @@ function realRoomBridge(onSend = () => {}) {
 test('PATCH 与宿主工具可在自动满员时重开已绑群任务', async () => {
   const { api, registered, effectDisposers } = bridgeFixture({ mode: 'crazy' });
   try {
-    for (let i = 0; i < 3; i++) api.store.create({ title: 'doing ' + i, status: 'doing' });
+    for (let i = 0; i < 3; i++) {
+      const doing = api.store.create({ title: 'doing ' + i, status: 'doing' });
+      // 占位 doing 绑真实群，避免被疯狂态孤儿回收（无真实群的 doing 才回收为 todo）。
+      api.store.update(doing.id, { group: { id: 'room-' + i, status: 'created' } });
+    }
     const done = api.store.create({ title: '旧任务', status: 'done' });
     api.store.update(done.id, { group: { id: 'old-room', status: 'created' } });
     const res = await apiCall(api, 'PATCH', '/api/tasks/' + done.id, { status: 'doing' });
     assert.equal(res.statusCode, 200);
     const doneByTool = api.store.create({ title: '旧任务 tool', status: 'done' });
     api.store.update(doneByTool.id, { group: { id: 'old-room-tool', status: 'created' } });
-    await waitForRegistered(registered, 3);
+    await waitForRegistered(registered, 4);
     await findTool(registered, 'mini_board_update').execute({ id: doneByTool.id, status: 'doing' }, {});
     assert.equal(api.store.get(done.id).status, 'doing');
     assert.equal(api.store.get(doneByTool.id).status, 'doing');
@@ -584,7 +588,7 @@ test('宿主工具标 done 立即补位，首发写入真实解析的 Owner、RD
     const current = api.store.create({ title: '完成后释放席位', status: 'doing' });
     for (let i = 0; i < 2; i++) api.store.create({ title: 'active ' + i, status: 'doing' });
     const target = api.store.create({ title: '用记忆分配的任务' });
-    await waitForRegistered(registered, 3);
+    await waitForRegistered(registered, 4);
     writeHumanStatus(fixture.humanStatusFile, 'crazy');
     // Disable file-driven wake so the assertion can only pass through the tool.
     api.humanStatusWatcher.close();

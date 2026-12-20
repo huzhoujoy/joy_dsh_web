@@ -100,20 +100,21 @@ test('renderBoardHtml：搜索框、清空按钮、移动端入口与抽屉结�
   assert.ok(html.includes('id="drawerSidebar"'), '必须含侧边栏');
   assert.ok(html.includes('id="drawerBackdrop"'), '必须含遮罩层');
   assert.ok(html.includes('id="drawerCloseBtn"'), '必须含侧边栏关闭按钮');
-  for (const view of ['todo', 'doing', 'done', 'all']) {
+  for (const view of ['todo', 'plan', 'doing', 'done', 'all']) {
     assert.ok(html.includes('data-view="' + view + '"'), '侧边栏必须含栏目项 ' + view);
     assert.ok(html.includes('id="drawer-count-' + view + '"'), '侧边栏计数 badge ' + view + ' 必须存在');
   }
   // 看板容器与三列
   assert.ok(html.includes('id="boardMain"'), '看板容器必须有 id');
   assert.ok(html.includes('class="board view-todo"'), '移动端默认聚焦 todo 列');
-  for (const status of ['todo', 'doing', 'done']) {
+  for (const status of ['todo', 'plan', 'doing', 'done']) {
     assert.ok(html.includes('data-col="' + status + '"'), '列必须带 data-col=' + status);
   }
   // 响应式与抽屉 CSS
   assert.ok(html.includes('@media (max-width: 900px)'), '必须含移动端断点');
   assert.ok(html.includes('position: sticky'), '移动端 header 必须吸顶');
   assert.ok(html.includes('.board.view-doing > .col[data-col="doing"]'), '单列聚焦规则必须存在');
+  assert.ok(html.includes('.board.view-plan > .col[data-col="plan"]'), 'plan 列单列聚焦规则必须存在');
   assert.ok(html.includes('.board.view-all > .col { display: block; }'), '「全部」视图规则必须存在');
   assert.ok(html.includes('@media (min-width: 901px)'), '桌面端必须强制隐藏抽屉');
   assert.ok(html.includes('translateX(-100%)'), '抽屉必须有滑出初始位移');

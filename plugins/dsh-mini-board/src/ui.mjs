@@ -149,7 +149,7 @@ export function parseSearchKeywords(query) {
 export function taskSearchHaystack(task) {
   const t = (task && typeof task === 'object') ? task : {};
   const roles = (t.roles && typeof t.roles === 'object') ? t.roles : {};
-  const parts = [t.id, t.title, t.description, t.result, t.assignee, t.source];
+  const parts = [t.id, t.title, t.description, t.result, t.assignee, t.source, t.category];
   if (t.group && typeof t.group === 'object') {
     parts.push(t.group.name, t.group.id);
   }
@@ -303,7 +303,7 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
     button:hover { opacity: 0.9; }
     .board {
       display: grid;
-      grid-template-columns: repeat(3, 1fr);
+      grid-template-columns: repeat(4, 1fr);
       gap: 16px;
       padding: 16px 20px;
       align-items: start;
@@ -317,6 +317,7 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
       #searchInput { width: 100%; }
       .board > .col { display: none; }
       .board.view-todo > .col[data-col="todo"],
+      .board.view-plan > .col[data-col="plan"],
       .board.view-doing > .col[data-col="doing"],
       .board.view-done > .col[data-col="done"],
       .board.view-all > .col { display: block; }
@@ -642,6 +643,7 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
     <input id="titleInput" placeholder="任务 / Bug 标题（必填）" required />
     <input id="descInput" placeholder="描述 / 复现步骤（选填）" />
     <select id="botSelect"></select>
+    <select id="createCategory"><option value="">未分类</option></select>
     <button class="primary" type="submit">新增任务</button>
   </form>
 
@@ -649,6 +651,11 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
     <section class="col" data-col="todo">
       <div class="col-head"><span>TODO</span><span class="badge" id="count-todo">0</span></div>
       <div id="col-todo"></div>
+    </section>
+    <section class="col" data-col="plan">
+      <div class="col-head"><span>PLAN</span><span class="badge" id="count-plan">0</span></div>
+      <div class="col-hint">需求缓存区，不参与疯狂调度，推进时手动移入 TODO</div>
+      <div id="col-plan"></div>
     </section>
     <section class="col" data-col="doing">
       <div class="col-head"><span>DOING</span><span class="badge" id="count-doing">0</span></div>
@@ -679,9 +686,14 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
         <label>状态</label>
         <select id="detailStatus">
           <option value="todo">TODO</option>
+          <option value="plan">PLAN</option>
           <option value="doing">DOING</option>
           <option value="done">DONE</option>
         </select>
+      </div>
+      <div class="field">
+        <label>项目分类</label>
+        <select id="detailCategory"></select>
       </div>
 
       <div class="roles-grid">
@@ -785,6 +797,7 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
     </div>
     <nav class="drawer-nav">
       <button type="button" class="drawer-item active" data-view="todo" aria-current="true">Todo<span class="badge" id="drawer-count-todo">0</span></button>
+      <button type="button" class="drawer-item" data-view="plan" aria-current="false">Plan<span class="badge" id="drawer-count-plan">0</span></button>
       <button type="button" class="drawer-item" data-view="doing" aria-current="false">Doing<span class="badge" id="drawer-count-doing">0</span></button>
       <button type="button" class="drawer-item" data-view="done" aria-current="false">Done<span class="badge" id="drawer-count-done">0</span></button>
       <button type="button" class="drawer-item" data-view="all" aria-current="false">全部<span class="badge" id="drawer-count-all">0</span></button>
@@ -806,10 +819,12 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
     const parseSearchKeywords = (${parseSearchKeywords.toString()});
     const taskSearchHaystack = (${taskSearchHaystack.toString()});
     const taskMatchesKeywords = (${taskMatchesKeywords.toString()});
-    const state = { bots: [], tasks: [], activeTaskId: null, lastAssigneeRecord: null, searchQuery: '', mobileView: 'todo', settings: null };
+    const state = { bots: [], tasks: [], activeTaskId: null, lastAssigneeRecord: null, searchQuery: '', mobileView: 'todo', settings: null, categories: [] };
     // 移动端单列聚焦视图（任务 t_9a56abbf）：可选栏目与显示名。
-    const MOBILE_VIEWS = ['todo', 'doing', 'done', 'all'];
-    const MOBILE_VIEW_LABELS = { todo: 'Todo', doing: 'Doing', done: 'Done', all: '全部' };
+    const MOBILE_VIEWS = ['todo', 'plan', 'doing', 'done', 'all'];
+    const MOBILE_VIEW_LABELS = { todo: 'Todo', plan: 'Plan', doing: 'Doing', done: 'Done', all: '全部' };
+    // 看板状态顺序（plan 为需求缓存区，不参与疯狂调度）。
+    const BOARD_STATUSES = ['todo', 'plan', 'doing', 'done'];
     // 6 角色流水线（t_39732d30）：唯一真源是 src/store.mjs 的 ROLE_KEYS/DEFAULT_ROLE_BOTS，
     // 页面侧为内联镜像（防漂移断言见 test/six-role-pipeline.test.mjs T8）。
     const PAGE_ROLE_KEYS = ['owner', 'pm', 'tl', 'rd', 'qa', 'uat'];
@@ -887,7 +902,15 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
       state.lastAssigneeRecord = meta.lastAssignee && meta.lastAssignee.roles ? meta.lastAssignee.roles : null;
       // t_e1f64b57：增量设置快照（损坏 → ok=false；done 列提示动态展示）。
       state.settings = meta.settings || null;
+      state.categories = Array.isArray(meta.categories) ? meta.categories : [];
       renderDoneRetainHint();
+      const categoryOptions = state.categories.map(function(c) {
+        return '<option value="' + escapeHtml(c) + '">' + escapeHtml(c) + '</option>';
+      }).join('');
+      const createCategory = document.getElementById('createCategory');
+      if (createCategory) {
+        createCategory.innerHTML = '<option value="">未分类</option>' + categoryOptions;
+      }
       const botSelect = document.getElementById('botSelect');
       const filterBot = document.getElementById('filterBot');
       botSelect.innerHTML = '<option value="">Owner（选填）</option>' +
@@ -1061,9 +1084,9 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
       // 关键词搜索过滤（任务 t_9a56abbf）：纯前端实时过滤 state.tasks，
       // 与 Bot 筛选（loadTasks 服务端过滤）叠加生效，刷新/建单/改状态后自动保留。
       const keywords = parseSearchKeywords(state.searchQuery);
-      const totals = { todo: 0, doing: 0, done: 0 };
-      const hits = { todo: 0, doing: 0, done: 0 };
-      ['todo', 'doing', 'done'].forEach(function(status) {
+      const totals = {};
+      const hits = {};
+      BOARD_STATUSES.forEach(function(status) {
         const all = state.tasks.filter(function(t) { return t.status === status; });
         const list = keywords.length
           ? all.filter(function(t) { return taskMatchesKeywords(t, keywords); })
@@ -1074,20 +1097,25 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
           ? (list.length + '/' + all.length)
           : String(all.length);
         const container = document.getElementById('col-' + status);
+        if (!container) return;
         if (keywords.length && list.length === 0) {
           container.innerHTML = '<div class="col-empty">无匹配任务</div>';
           return;
         }
         container.innerHTML = list.map(function(task) {
-          const statusOptions = ['todo', 'doing', 'done'].map(function(s) {
+          const statusOptions = BOARD_STATUSES.map(function(s) {
             return '<option value="' + s + '"' + (task.status === s ? ' selected' : '') + '>' + s.toUpperCase() + '</option>';
           }).join('');
+          const categoryTag = task.category
+            ? '<span class="tag">分类: ' + escapeHtml(task.category) + '</span>'
+            : '';
           return '<div class="card" data-id="' + escapeHtml(task.id) + '">' +
             '<div class="card-title" onclick="openDetail(\\\'' + escapeHtml(task.id) + '\\\')">' + escapeHtml(task.title) + '</div>' +
             (task.description ? '<div class="card-desc">' + escapeHtml(task.description) + '</div>' : '') +
             '<div class="card-meta">' +
               '<span class="tag">' + escapeHtml(task.id) + '</span>' +
               '<span class="tag">来源: ' + escapeHtml(task.source) + '</span>' +
+              categoryTag +
               (task.status === 'done' && task.doneAt ? '<span class="tag">完成于 ' + escapeHtml(task.doneAt) + '</span>' : '') +
               formatRoleTags(task) +
             '</div>' +
@@ -1110,15 +1138,15 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
     // document 级监听与 scrollTo/setAttribute 只出现在真实点击事件路径里。
 
     function renderDrawerCounts(keywords, totals, hits) {
-      ['todo', 'doing', 'done'].forEach(function(status) {
+      BOARD_STATUSES.forEach(function(status) {
         const el = document.getElementById('drawer-count-' + status);
         if (!el) return;
         el.textContent = keywords.length ? (hits[status] + '/' + totals[status]) : String(totals[status]);
       });
       const allEl = document.getElementById('drawer-count-all');
       if (!allEl) return;
-      const hitSum = hits.todo + hits.doing + hits.done;
-      const totalSum = totals.todo + totals.doing + totals.done;
+      const hitSum = BOARD_STATUSES.reduce(function(sum, s) { return sum + hits[s]; }, 0);
+      const totalSum = BOARD_STATUSES.reduce(function(sum, s) { return sum + totals[s]; }, 0);
       allEl.textContent = keywords.length ? (hitSum + '/' + totalSum) : String(totalSum);
     }
 
@@ -1128,7 +1156,8 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
       const view = state.mobileView;
       let shown;
       if (view === 'all') {
-        shown = keywords.length ? hits.todo + hits.doing + hits.done : totals.todo + totals.doing + totals.done;
+        shown = keywords.length ? BOARD_STATUSES.reduce(function(s, k) { return s + hits[k]; }, 0)
+          : BOARD_STATUSES.reduce(function(s, k) { return s + totals[k]; }, 0);
       } else {
         shown = keywords.length ? hits[view] : totals[view];
       }
@@ -1283,6 +1312,20 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
       document.getElementById('detailDesc').value = task.description || '';
       document.getElementById('detailStatus').value = task.status || 'todo';
       document.getElementById('detailResult').value = task.result || '';
+      const detailCategory = document.getElementById('detailCategory');
+      if (detailCategory) {
+        const currentCategory = String(task.category || '');
+        const preset = Array.isArray(state.categories) ? state.categories : [];
+        const options = ['<option value="">未分类</option>']
+          .concat(preset.map(function(c) {
+            return '<option value="' + escapeHtml(c) + '">' + escapeHtml(c) + '</option>';
+          }));
+        if (currentCategory && preset.indexOf(currentCategory) === -1) {
+          options.push('<option value="' + escapeHtml(currentCategory) + '">' + escapeHtml(currentCategory) + '</option>');
+        }
+        detailCategory.innerHTML = options.join('');
+        detailCategory.value = currentCategory;
+      }
       // 默认预选决议（t_00b71691 第二轮）：任务已有角色严格保留原值；
       // 未建群且非 done 的空角色才用「上次分配」预填，并显式提示。
       const initialRoles = resolveDetailInitialRoles(
@@ -1319,10 +1362,12 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
     };
 
     function collectDetailPayload() {
+      const detailCategory = document.getElementById('detailCategory');
       return {
         title: document.getElementById('detailTitle').value.trim(),
         description: document.getElementById('detailDesc').value.trim(),
         status: document.getElementById('detailStatus').value,
+        category: detailCategory ? detailCategory.value : '',
         result: document.getElementById('detailResult').value.trim(),
         // 6 键恒发（t_39732d30）：未选择的角色为 []——后端按键存在性判定显式跳过，
         // 绝不回填默认 Bot（PATCH 为整对象替换语义）。
@@ -1460,12 +1505,14 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
       const title = document.getElementById('titleInput').value.trim();
       const description = document.getElementById('descInput').value.trim();
       const owner = document.getElementById('botSelect').value;
+      const createCategory = document.getElementById('createCategory');
+      const category = createCategory ? createCategory.value : '';
       if (!title) return;
       // t_39732d30：未选 Owner 时不发 roles 键——后端按契约填全 6 角色默认
       //（宿主名册门禁）；选了 Owner 只显式发 owner 键，其余 5 角色同样按
       //「双形态缺席」填默认。显式跳过（L1/L2）在详情弹窗完成：
       // collectDetailPayload 恒发 6 键，清空的键为 [] 后端按显式跳过绝不回填。
-      const createBody = { title, description, assignee: owner, source: 'ui' };
+      const createBody = { title, description, assignee: owner, category, source: 'ui' };
       if (owner) createBody.roles = { owner: [owner] };
       await api('/api/tasks', {
         method: 'POST',

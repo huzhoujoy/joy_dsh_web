@@ -512,6 +512,23 @@ export function createCrazyDispatcher(options = {}) {
     return ia < ib ? -1 : (ia > ib ? 1 : 0);
   }
 
+  // t_440e5858：按项目类别打散。并发席位有限时，优先准入「当前 doing 尚未占用」的
+  // 类别，尽量不让多个并发任务撞同一代码项目；同组内保持传入的 FIFO 顺序。未分类
+  // （category=''）视为同一兜底桶。仅做静态首轮打散，准入循环内仍按最新任务面重验。
+  function spreadByCategory(candidates, doingTasks) {
+    const occupied = new Set(
+      (Array.isArray(doingTasks) ? doingTasks : [])
+        .map((t) => String(t?.category || '')),
+    );
+    const free = [];
+    const busy = [];
+    for (const candidate of candidates) {
+      const category = String(candidate?.category || '');
+      (occupied.has(category) ? busy : free).push(candidate);
+    }
+    return [...free, ...busy];
+  }
+
   // ---------- 单任务角色解析 ----------
   /**
    * 2026-12-16（t_39732d30）：角色循环扩为 ROLE_KEYS 6 角色——owner 仍必填，
@@ -751,8 +768,8 @@ export function createCrazyDispatcher(options = {}) {
       // 重验候选：仍存在、仍为 todo、无真实绑定群。
       const fresh = tasks.find((t) => t && String(t.id) === wantedId);
       if (!fresh) return { ok: false, reason: 'task-gone: 最新任务面已无此单' };
-      if ((data.source !== 'manual' && fresh.status !== 'todo') || hasRealGroup(fresh)) {
-        return { ok: false, reason: 'not-admissible: 已非 todo 或已绑定真实群' };
+      if (fresh.status === 'plan' || hasRealGroup(fresh) || (data.source !== 'manual' && fresh.status !== 'todo')) {
+        return { ok: false, reason: 'not-admissible: plan 缓存区任务不可准入，或已绑定真实群' };
       }
       const existing = reservations.get(wantedId);
       if (existing) {
@@ -1264,7 +1281,13 @@ export function createCrazyDispatcher(options = {}) {
       scheduleRetryWake();
       return { admitted: 0, reason: 'list-tasks-failed' };
     }
-    const candidates = fifoSort(tasks.filter((t) => t && typeof t === 'object' && t.status === 'todo' && !hasRealGroup(t)));
+    // t_91a1f5c4：plan（需求缓存区）不参与疯狂自动调度，候选只取 todo；plan 即使
+    // 被手动改回 todo 才会进入准入。t_440e5858：FIFO 后再按类别打散，避免并发撞项目。
+    const doingTasks = tasks.filter((t) => t && t.status === 'doing');
+    const candidates = spreadByCategory(
+      fifoSort(tasks.filter((t) => t && typeof t === 'object' && t.status === 'todo' && !hasRealGroup(t))),
+      doingTasks,
+    );
     if (candidates.length === 0) {
       log('idle', { reason: 'no-candidates', doing: tasks.filter((t) => t && t.status === 'doing').length });
       settle(false);
