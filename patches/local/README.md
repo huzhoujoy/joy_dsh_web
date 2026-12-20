@@ -1,5 +1,50 @@
 # patches/local — 本地补丁参考副本（已提交 cnb testing-main，仅作参考；活补丁以 `~/.dsh/profiles/web` 安装树为准）
 
+## ds-bot@0.4.15.patch — 0.4.15 隔离重基（2026-12-20 重基，48 hunk / 12 文件，sha256 `817fb58b…`）
+
+从 0.4.14 活补丁（`7cf814c4…`，48 hunk / 12 文件）在隔离目录对全新 npm `ds-bot@0.4.15`
+tarball 逐 hunk 重基；**未改运行时**（`~/.dsh/profiles/web` 安装树、活补丁、profile 绑定均未动，
+未 `pnpm install`，未重启 web），本目录仅作参考副本。profile 当前仍绑定 0.4.14。
+
+### 上游 0.4.15 带入（未改本地契约）
+changelog：飞书发文件附件、移动端新建 Bot 对话 / 安卓局域网配对、长文大图滚动跳动与空白间距
+修复、图片上传卡住 / 冷启动超时 / 会话空白修复、侧栏错位、内置浏览器代理稳定性、记忆去重整理、
+预编译桌面端 Python 运行环境、Bot 详情开始页入口。新增源码
+`src/host/agents-context.js`、`src/host/mcp-calls.js`、`src/shared/new-part-syntax.js`，
+补丁**未触及**这三个文件（diff 可证）。
+
+### 锚点漂移（两处手动落位，其余 10 文件干净 `git apply`）
+1. `index.js` MODULES 数组：0.4.15 在 `appearance` 与 `secrets` 之间新增 `mcpCalls` 模块，
+   补丁 MODULES 插入 hunk 的整行上下文失配；`broadcastInbox` import 与 MODULES 项仍落在
+   `inbox` 之后，目标位置不变。
+2. `src/host/roster.js` 导出别名表：0.4.15 在 `deleteSection,` 后新增
+   `deleteEmptySection, sectionEntryCounts,`；桥接六别名（`deleteRoomIfIdle`、`getRoomState`、
+   `moveRoomToSection`、`ensureMiniBoardRoom`、`withMiniBoardFirstMessage`、`miniBoardError`）
+   仍并入上游 `deletingBots` 别名表。
+
+### 保留的本地定制（与 0.4.14 段一致，未被上游内置）
+双锁白名单自动续批（`consent.js` + `plugins/index.js`）；自动化三方法 + 宿主桥接三方法
+（`store.js` / `roster.js`）；播报批量归档 UI（`client.js` / `broadcast-inbox.js` 新建 /
+`inbox.js` / `rt-types.d.ts` / `channel.js`）；播报归档保留期物理删除整条（`broadcast-inbox.js`，
+`DSH_BROADCAST_ARCHIVE_DAYS` 默认 7 天上限 3650，清理仅 `DSH_BROADCAST_CLEANUP=1` 每小时执行）；
+`groups.js` relay 流内报错提示；`client.js` CopyButton 兜底 + React 别名重映射；`room-message.js`
+legacy `inspect(await tools.group_relay(...))` 包装识别正则 `RELAY_RUN_CODE_INSPECT`。
+明细口径见 0.4.14 段「保留的本地定制」与「已知边界」。
+
+### 校验（隔离环境，临时目录可清理）
+- 干净 0.4.15 包 `git apply --check --whitespace=error` 通过；正向打完与隔离合并树
+  `diff -rq` 零差异；11 个触及 `*.js` 过 `node --check`；补丁 0 尾随空格；12 个 `index` 行
+  old blob 对 0.4.15 基线、new blob 对隔离工作树逐一对上（新建文件 `0000000..eecf7a4`）。
+- 隔离桥接回归 `DSBOT_PKG=<隔离打完补丁树> node --test
+  plugins/dsh-mini-board/test/host-bridge-crazy.test.mjs`：**16 pass / 0 fail**。
+- 归档保留期回归 `broadcast-retention.test.mjs`：**3 pass / 0 fail**（解析回退、默认 7 天
+  边界物理删除、自定义 14 天内外）。
+
+### 上线切换（未执行，需明确同意）
+运行时仍为 0.4.14；切到 0.4.15 需改 profile `package.json` 依赖版本与
+`pnpm-workspace.yaml` `patchedDependencies` 绑定、`pnpm install`、重启 web 并核对安装态与
+线上页面，属上线动作，需用户明确同意后另行走 `upgrade-dsh` 流程。旧 0.4.14 补丁保留不动。
+
 ## ds-bot@0.4.14.patch — 0.4.14 隔离重基（2026-12-19 重基，2026-12-20 加固归档解析；48 hunk / 12 文件，sha256 `7cf814c4…`）
 
 从 0.4.13 活补丁（`e4b68702…`，51 hunk / 12 文件）在隔离目录对全新 npm `ds-bot@0.4.14`
