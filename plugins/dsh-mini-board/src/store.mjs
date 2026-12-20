@@ -657,6 +657,10 @@ export class TaskStore {
     for (const task of this.tasks) {
       const groupId = typeof task.groupId === 'string' ? task.groupId.trim() : '';
       if (groupId === '') continue;
+      // 占位群（ready_spec/dispatched_cli）与无群任务不参与「群消失置 done」对账；
+      // plan 缓存区任务即使关联的历史群已不存在，也不自动归档为 done（待手动推进）。
+      if (!hasRealGroup(task)) continue;
+      if (task.status === 'plan') continue;
       const alive = Object.prototype.hasOwnProperty.call(roomsMap, groupId);
       if (alive) {
         this._groupMisses.delete(task.id);

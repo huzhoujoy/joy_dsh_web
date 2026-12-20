@@ -643,9 +643,10 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
     <input id="titleInput" placeholder="任务 / Bug 标题（必填）" required />
     <input id="descInput" placeholder="描述 / 复现步骤（选填）" />
     <select id="botSelect"></select>
-    <select id="createCategory"><option value="">未分类</option></select>
+    <input id="createCategory" list="categoryList" placeholder="分类（选填）" autocomplete="off" />
     <button class="primary" type="submit">新增任务</button>
   </form>
+  <datalist id="categoryList"></datalist>
 
   <main class="board view-todo" id="boardMain">
     <section class="col" data-col="todo">
@@ -693,7 +694,7 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
       </div>
       <div class="field">
         <label>项目分类</label>
-        <select id="detailCategory"></select>
+        <input id="detailCategory" list="categoryList" placeholder="分类（选填）" autocomplete="off" />
       </div>
 
       <div class="roles-grid">
@@ -904,12 +905,11 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
       state.settings = meta.settings || null;
       state.categories = Array.isArray(meta.categories) ? meta.categories : [];
       renderDoneRetainHint();
-      const categoryOptions = state.categories.map(function(c) {
-        return '<option value="' + escapeHtml(c) + '">' + escapeHtml(c) + '</option>';
-      }).join('');
-      const createCategory = document.getElementById('createCategory');
-      if (createCategory) {
-        createCategory.innerHTML = '<option value="">未分类</option>' + categoryOptions;
+      const categoryList = document.getElementById('categoryList');
+      if (categoryList) {
+        categoryList.innerHTML = state.categories.map(function(c) {
+          return '<option value="' + escapeHtml(c) + '">' + escapeHtml(c) + '</option>';
+        }).join('');
       }
       const botSelect = document.getElementById('botSelect');
       const filterBot = document.getElementById('filterBot');
@@ -1315,15 +1315,13 @@ export function renderBoardHtml({ basePath = '/plugins/dsh-mini-board', dshHomeU
       const detailCategory = document.getElementById('detailCategory');
       if (detailCategory) {
         const currentCategory = String(task.category || '');
-        const preset = Array.isArray(state.categories) ? state.categories : [];
-        const options = ['<option value="">未分类</option>']
-          .concat(preset.map(function(c) {
-            return '<option value="' + escapeHtml(c) + '">' + escapeHtml(c) + '</option>';
-          }));
-        if (currentCategory && preset.indexOf(currentCategory) === -1) {
-          options.push('<option value="' + escapeHtml(currentCategory) + '">' + escapeHtml(currentCategory) + '</option>');
+        // 当前任务若带自定义类别，补进共享 datalist 建议（不覆盖预设）。
+        if (currentCategory) {
+          const list = document.getElementById('categoryList');
+          if (list && ![...list.children].some((o) => o.value === currentCategory)) {
+            list.insertAdjacentHTML('beforeend', '<option value="' + escapeHtml(currentCategory) + '">');
+          }
         }
-        detailCategory.innerHTML = options.join('');
         detailCategory.value = currentCategory;
       }
       // 默认预选决议（t_00b71691 第二轮）：任务已有角色严格保留原值；

@@ -1,6 +1,6 @@
 # dsh-mini-board
 
-DSH bundle 插件：极简三态看板（todo / doing / done），同源寄生挂载在
+DSH bundle 插件：极简四态看板（todo / plan / doing / done），同源寄生挂载在
 `/plugins/dsh-mini-board/`，不另起端口。任务可派发给 Bot、一键建群，
 Bot 经 host 工具自行查单与回写状态。
 
@@ -10,7 +10,7 @@ Bot 经 host 工具自行查单与回写状态。
 | --- | --- | --- |
 | GET | `/plugins/dsh-mini-board/` | 看板页面 |
 | GET | `/plugins/dsh-mini-board/api/meta` | bots / statuses / basePath |
-| GET | `/plugins/dsh-mini-board/api/tasks[?status=&assignee=]` | 任务列表 |
+| GET | `/plugins/dsh-mini-board/api/tasks[?status=&assignee=&category=]` | 任务列表（可按项目类别过滤） |
 | POST | `/plugins/dsh-mini-board/api/tasks` | 创建任务（`autoDispatch` / `autoCreateGroup` 可选） |
 | PATCH | `/plugins/dsh-mini-board/api/tasks/:id` | 更新任务（status / result / roles / ...） |
 | DELETE | `/plugins/dsh-mini-board/api/tasks/:id` | 删除任务 |
@@ -71,14 +71,16 @@ Bot 经 host 工具自行查单与回写状态。
 
 ## host 工具
 
-- `mini_board_list`：查任务（可按 assignee / status 过滤）。
+- `mini_board_list`：查任务（可按 assignee / status / category 过滤）。
 - `mini_board_create`：创建任务。仅 `title` 必填，其余全部可选——不指派人员时省略
   `assignee` 与 `roles` 即可（默认 status=todo、不派发、不建群），`source` 固定为
   `host-tool`。参数：
   - `title`（必填）：任务标题，trim 后非空；
   - `description`（可选）：任务详情 / 验收标准；
-  - `status`（可选，默认 `todo`）：传非空值时严格校验属于 todo/doing/done，
-    非法值显式报错，绝不静默回落；
+  - `status`（可选，默认 `todo`）：传非空值时严格校验属于 todo/plan/doing/done，
+    非法值显式报错，绝不静默回落；`plan` 为缓存区：不得 `autoDispatch` /
+    `autoCreateGroup`，也不可经 `/dispatch` 派发，须先手动移入 todo；
+  - `category`（可选）：项目类别，trim 后限长 32，允许自定义名称；空串 = 未分类；
   - `assignee`（可选）：指派 Bot 名（须为宿主真实注册名，如 `Chief`）；
   - `owner` / `pm` / `tl` / `rd` / `qa` / `uat`（可选）：字符串数组，映射到 `roles`
     六角色（Owner 团队主管 → PM 项目经理 → TL 主程 → RD 开发 → QA 测试 → UAT 验收）；
@@ -94,7 +96,11 @@ Bot 经 host 工具自行查单与回写状态。
     `autoDispatch`（与 `POST /api/tasks` 一致，二者不同时生效）；
   - `groupName`（可选）：`autoCreateGroup` 为 true 时的自定义群名，
     默认 `[<任务id>] <标题>`。
-- `mini_board_update`：更新任务状态（todo/doing/done）与 result 结论。
+- `mini_board_update`：更新任务状态（todo/plan/doing/done）、category 与 result 结论。
+- `mini_broadcast_archive`：按广播 ID 归档（或反归档恢复）收件箱广播。可传单个 `id`
+  或 `ids` 数组，重复归档幂等；逐条隔离失败，成功/失败条目原样保留，`failures` 单列，
+  返回审计明细。仅授权本机 Bot 可用，最终鉴权由宿主闭包完成（插件层只做 UUID 分段 hex
+  严格校验与结果归一）。
 
 ## 安装
 

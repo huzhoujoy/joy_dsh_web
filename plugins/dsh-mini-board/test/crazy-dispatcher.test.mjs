@@ -1544,3 +1544,68 @@ test('调度器：按类别打散——doing 已占用类别时，未占用类�
   // FIFO 顺序本为 [tA, tB]；d1 已占用 dsh，打散后未占用类别的 tB 前置。
   assert.deepEqual(env.calls.ensure.map((s) => s.taskId), ['tB', 'tA']);
 });
+
+test('调度器：逐席位重算占用——同轮已准入类别不重复撞项目（dsh 仅占一席）', async () => {
+  const roles = { owner: ['Zeta'], rd: ['Eta'], qa: ['Theta'] };
+  const env = makeDispatcher({
+    tasks: [
+      makeTask({ id: 'a1', createdAt: '2026-01-01T00:00:00Z', roles, category: 'dsh' }),
+      makeTask({ id: 'a2', createdAt: '2026-01-02T00:00:00Z', roles, category: 'dsh' }),
+      makeTask({ id: 'a3', createdAt: '2026-01-03T00:00:00Z', roles, category: 'dsh' }),
+      makeTask({ id: 'b1', createdAt: '2026-02-01T00:00:00Z', roles, category: 'homeworkv2' }),
+      makeTask({ id: 'c1', createdAt: '2026-03-01T00:00:00Z', roles, category: 'dsh-plug' }),
+    ],
+  });
+  const res = await env.dispatcher.runOnce();
+  assert.equal(res.admitted, 3);
+  // 首轮空占用取 FIFO 第一 a1；之后逐席位避开已占用类别 → b1、c1；同 dsh 的 a2/a3 不撞入。
+  assert.deepEqual(env.calls.ensure.map((s) => s.taskId), ['a1', 'b1', 'c1']);
+  const admitted = new Set(env.calls.ensure.map((s) => s.taskId));
+  assert.ok(!admitted.has('a2') && !admitted.has('a3'));
+});
+
+test('调度器：plan 任务的 reserved 预留未发起建群即安全释放，绝不误建群', async () => {
+  const roles = { owner: ['Zeta'], rd: ['Eta'], qa: ['Theta'] };
+  const dir = tmpDir('resv-plan-');
+  const file = path.join(dir, 'reservations.json');
+  fs.writeFileSync(file, JSON.stringify([{
+    taskId: 't-plan', spec: { taskId: 't-plan', memberIds: ['b1', 'b2', 'b3'], adminId: 'b1' },
+    firstText: 'x', members: [], roles, phase: 'reserved', groupId: null, requestId: null,
+    startedAt: 1, ensureAmbiguous: false,
+  }]));
+  const store = {
+    read: () => JSON.parse(fs.readFileSync(file, 'utf8')),
+    write: (list) => { fs.writeFileSync(file, JSON.stringify(list)); },
+  };
+  const env = makeDispatcher({
+    tasks: [makeTask({ id: 't-plan', status: 'plan', roles })],
+    dispatcherOpts: { reservationStore: store },
+  });
+  await env.dispatcher.runOnce();
+  assert.equal(env.dispatcher.getReservations().length, 0, 'reserved 预留必须被安全释放');
+  assert.equal(env.calls.ensure.length, 0, 'plan 任务绝不发起宿主建群');
+  assert.equal(env.state.tasks.find((t) => t.id === 't-plan').status, 'plan');
+});
+
+test('调度器：plan 任务的 creating 预留保留原键对账，暂停建群与首发', async () => {
+  const roles = { owner: ['Zeta'], rd: ['Eta'], qa: ['Theta'] };
+  const dir = tmpDir('resv-plan-creating-');
+  const file = path.join(dir, 'reservations.json');
+  fs.writeFileSync(file, JSON.stringify([{
+    taskId: 't-plan', spec: { taskId: 't-plan', memberIds: ['b1', 'b2', 'b3'], adminId: 'b1' },
+    firstText: 'x', members: [{ id: 'b1', name: 'Zeta' }], roles, phase: 'creating', groupId: null,
+    requestId: null, startedAt: 1, ensureAmbiguous: false,
+  }]));
+  const store = {
+    read: () => JSON.parse(fs.readFileSync(file, 'utf8')),
+    write: (list) => { fs.writeFileSync(file, JSON.stringify(list)); },
+  };
+  const env = makeDispatcher({
+    tasks: [makeTask({ id: 't-plan', status: 'plan', roles })],
+    dispatcherOpts: { reservationStore: store },
+  });
+  await env.dispatcher.runOnce();
+  assert.equal(env.dispatcher.getReservations().length, 1, '已发起的预留保留原键对账，不释放');
+  assert.equal(env.calls.ensure.length, 0, 'plan 任务暂停建群，本轮不打宿主');
+  assert.equal(env.state.tasks.find((t) => t.id === 't-plan').status, 'plan');
+});

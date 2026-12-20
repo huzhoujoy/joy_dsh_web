@@ -72,7 +72,7 @@ const fixedRosterCtx = () => makeCtx({ dsh: { listBots: async () => FIXED_ROSTER
 
 // 假 ctx：tools 服务捕获注册定义并提供可回收 disposer；effect 按 CR-F1 语义
 // （函数体立即执行、返回值是卸载 disposer）捕获全部回收函数；logger 捕获 note。
-function makeCtx({ dsh, dsBotRoster } = {}) {
+function makeCtx({ dsh, dsBotRoster, broadcastService } = {}) {
   const registered = [];
   const effectDisposers = [];
   const notes = [];
@@ -91,6 +91,7 @@ function makeCtx({ dsh, dsBotRoster } = {}) {
         },
         dsh,
         dsBotRoster,
+        dsBroadcastInbox: broadcastService,
       });
     },
     effect: (fn) => {
@@ -379,4 +380,54 @@ test('卸载回收：effect disposer 执行后四个工具全部注销，双重 
   assert.equal(registered.length, 0, 'dispose 后工具注册必须全部回收（无泄漏）');
   for (const dispose of effectDisposers) dispose(); // 幂等：重复回收不抛
   assert.equal(registered.length, 0);
+});
+
+test('plan 缓存区任务不得 autoDispatch / autoCreateGroup：落盘前互斥拒绝且零落库', { skip: SKIP_TOOLS }, async () => {
+  const dataFile = tmpDataFile();
+  const c = makeCtx({});
+  const api = apply(c.ctx, { dataFile });
+  const { registered } = c;
+  await waitForRegistered(registered, 4);
+  const create = findTool(registered, 'mini_board_create');
+
+  const viaDispatch = JSON.parse(await create.execute(
+    { title: 'plan 派发', status: 'plan', autoDispatch: true, owner: ['antigravity'] }, {}));
+  assert.match(viaDispatch.error, /plan 缓存区任务不能 autoDispatch\/autoCreateGroup/);
+
+  const viaGroup = JSON.parse(await create.execute(
+    { title: 'plan 建群', status: 'plan', autoCreateGroup: true, owner: ['antigravity'] }, {}));
+  assert.match(viaGroup.error, /plan 缓存区任务不能 autoDispatch\/autoCreateGroup/);
+
+  assert.equal(api.store.list().length, 0, '互斥拒绝不得落库');
+  assert.deepEqual(JSON.parse(fs.readFileSync(dataFile, 'utf8')), []);
+});
+
+test('广播归档：逐条隔离——单条失败不丢已成功归档，失败条目原样保留', { skip: SKIP_TOOLS }, async () => {
+  const okId = '11111111-1111-1111-1111-111111111111';
+  const badId = '22222222-2222-2222-2222-222222222222';
+  const broadcastService = {
+    async archiveBroadcast({ id }) {
+      if (id === badId) {
+        throw Object.assign(new Error('forbidden'), { code: 'mini-board/forbidden' });
+      }
+      return { archived: true };
+    },
+  };
+  const { ctx, registered } = makeCtx({ broadcastService });
+  apply(ctx, { dataFile: tmpDataFile() });
+  await waitForRegistered(registered, 4);
+  const archive = findTool(registered, 'mini_broadcast_archive');
+  const out = JSON.parse(await archive.execute({ ids: [okId, badId] }, { agent: { id: 'sess-1' } }));
+
+  assert.equal(out.archived.length, 2);
+  const ok = out.archived.find((o) => o.id === okId);
+  const bad = out.archived.find((o) => o.id === badId);
+  assert.equal(ok.archived, true);
+  assert.equal(ok.success, true);
+  assert.equal(bad.success, false);
+  assert.ok(bad.error, '失败条目必须保留错误信息');
+  assert.equal(out.failures.length, 1);
+  assert.equal(out.failures[0].id, badId);
+  assert.deepEqual(out.audit.ids, [okId, badId], '审计覆盖全部条目（含失败）');
+  assert.equal(out.audit.sessionId, 'sess-1');
 });

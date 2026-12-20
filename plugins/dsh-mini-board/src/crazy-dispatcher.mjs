@@ -512,21 +512,36 @@ export function createCrazyDispatcher(options = {}) {
     return ia < ib ? -1 : (ia > ib ? 1 : 0);
   }
 
-  // t_440e5858：按项目类别打散。并发席位有限时，优先准入「当前 doing 尚未占用」的
-  // 类别，尽量不让多个并发任务撞同一代码项目；同组内保持传入的 FIFO 顺序。未分类
-  // （category=''）视为同一兜底桶。仅做静态首轮打散，准入循环内仍按最新任务面重验。
-  function spreadByCategory(candidates, doingTasks) {
-    const occupied = new Set(
-      (Array.isArray(doingTasks) ? doingTasks : [])
-        .map((t) => String(t?.category || '')),
-    );
-    const free = [];
-    const busy = [];
-    for (const candidate of candidates) {
-      const category = String(candidate?.category || '');
-      (occupied.has(category) ? busy : free).push(candidate);
+  // t_440e5858：按项目类别打散。并发席位有限时，优先准入「当前 doing + 在途自动预留
+  // + 本轮已准入」尚未占用的类别，尽量不让多个并发任务撞同一代码项目；同类别内部
+  // 保持 FIFO。占用集合在每个席位准入前按最新任务面重算，而非整轮开始时静态排序一次。
+  function categoryOf(task) {
+    return String(task?.category || '');
+  }
+
+  /** 计算当前已被占用的类别集合：doing 任务 + 在途自动预留（非 manual、未隔离）类别。 */
+  function occupiedCategories(tasks, reservations) {
+    const list = Array.isArray(tasks) ? tasks : [];
+    const occupied = new Set();
+    for (const t of list) {
+      if (t && t.status === 'doing') occupied.add(categoryOf(t));
     }
-    return [...free, ...busy];
+    for (const r of Array.isArray(reservations) ? reservations : []) {
+      if (!r || r.source === 'manual' || r.quarantined === true) continue;
+      const t = list.find((x) => x && String(x.id) === String(r.taskId));
+      if (t) occupied.add(categoryOf(t));
+    }
+    return occupied;
+  }
+
+  /**
+   * 从 FIFO 序候选中挑下一个准入席位：未占用类别优先，同类内保持传入 FIFO 顺序；
+   * 全部类别都已占用时退回 FIFO 第一个。候选为空返回 null。
+   */
+  function pickNextCandidate(candidates, occupied) {
+    const list = Array.isArray(candidates) ? candidates : [];
+    const free = list.find((c) => !occupied.has(categoryOf(c)));
+    return free || list[0] || null;
   }
 
   // ---------- 单任务角色解析 ----------
@@ -929,6 +944,28 @@ export function createCrazyDispatcher(options = {}) {
     res = { ...res, attemptId };
     reservations.set(taskId, res);
     const phaseAtEntry = res.phase; // 缺陷 2 边界：区分「本次首次发起 ensure」与「对账重试」
+
+    // t_91a1f5c4：plan 缓存区任务不得经在途预留被重放建群/首发。驱动前重读最新
+    // 任务面：未发起 ensure（reserved）的预留安全释放；已发起（creating/sending、
+    // 结果未知）保留原键对账，暂停本次建群与首发，下轮再读，绝不丢席产生孤群。
+    let latestPlanTask = null;
+    if (listTasks) {
+      try {
+        const all = listTasks();
+        latestPlanTask = Array.isArray(all) ? all.find((x) => x && String(x.id) === String(taskId)) : null;
+      } catch {
+        latestPlanTask = null;
+      }
+    }
+    if (latestPlanTask && latestPlanTask.status === 'plan') {
+      if (res.phase === 'reserved' && !requiresGroupReconciliation(res)) {
+        await releaseSlot(taskId, attemptId);
+        log('released', { taskId, reason: 'plan-task: 缓存区任务预留未发起建群，已释放' });
+        return 'crazy-release';
+      }
+      log('skip', { taskId, reason: 'plan-task: 缓存区任务在途预留保留对账，暂停建群/首发' });
+      return 'kept';
+    }
     try {
       // 'reserved' 且已退出 crazy：ensure 未发起、不会建群 → 释放预留。
       if (res.source !== 'manual' && res.phase === 'reserved' && !requiresGroupReconciliation(res) && !isCrazyNow()) {
@@ -1282,11 +1319,10 @@ export function createCrazyDispatcher(options = {}) {
       return { admitted: 0, reason: 'list-tasks-failed' };
     }
     // t_91a1f5c4：plan（需求缓存区）不参与疯狂自动调度，候选只取 todo；plan 即使
-    // 被手动改回 todo 才会进入准入。t_440e5858：FIFO 后再按类别打散，避免并发撞项目。
-    const doingTasks = tasks.filter((t) => t && t.status === 'doing');
-    const candidates = spreadByCategory(
-      fifoSort(tasks.filter((t) => t && typeof t === 'object' && t.status === 'todo' && !hasRealGroup(t))),
-      doingTasks,
+    // 被手动改回 todo 才会进入准入。t_440e5858：FIFO 序后，每个席位准入前按最新
+    // 占用类别重算打散，避免并发撞同一项目。
+    const candidates = fifoSort(
+      tasks.filter((t) => t && typeof t === 'object' && t.status === 'todo' && !hasRealGroup(t)),
     );
     if (candidates.length === 0) {
       log('idle', { reason: 'no-candidates', doing: tasks.filter((t) => t && t.status === 'doing').length });
@@ -1304,13 +1340,15 @@ export function createCrazyDispatcher(options = {}) {
     // 4) 缺陷 4：每轮 await 一次权威名册（可能是 Promise），供全部候选解析共用。
     const index = await buildIndex();
 
-    // 5) 保留本轮 FIFO 顺序，每次解析前重读任务及历史。已确认开工的任务
-    //    可供后续候选回退，已离队的候选跳过；acquireSlot 锁内仍会重验容量。
+    // 5) 逐席位准入：每个席位前重读任务面，按「doing + 在途自动预留 + 本轮已准入」
+    //    类别重算占用，未占用类别优先、同类保持 FIFO；已离队/失效候选跳过。
+    //    acquireSlot 锁内仍会重验容量与状态。
     let admitted = 0;
     let roundError = false;
-    for (const { id } of candidates) {
+    const admittedIds = new Set();
+    while (true) {
       if (!isCrazyNow()) {
-        log('stop', { reason: 'exited-crazy', taskId: id });
+        log('stop', { reason: 'exited-crazy' });
         break;
       }
       let latest;
@@ -1322,14 +1360,23 @@ export function createCrazyDispatcher(options = {}) {
         roundError = true;
         break;
       }
-      const task = latest.find((t) => t && String(t.id) === String(id));
+      const occupied = occupiedCategories(latest, [...reservations.values()]);
+      for (const id of admittedIds) {
+        const t = latest.find((x) => x && String(x.id) === String(id));
+        if (t) occupied.add(categoryOf(t));
+      }
+      const remaining = candidates.filter((c) => !admittedIds.has(String(c.id)));
+      const pick = pickNextCandidate(remaining, occupied);
+      if (!pick) break;
+      admittedIds.add(String(pick.id)); // 先占位：失效 / task-skip 候选都不再被反复重选
+      const task = latest.find((t) => t && String(t.id) === String(pick.id));
       if (!task || task.status !== 'todo' || hasRealGroup(task)) continue;
       const outcome = await admitTask(task, index, latest);
       if (outcome === 'confirmed') admitted += 1;
       else if (outcome === 'capacity') break; // 容量已满（acquireSlot 已记 capacity 事件）
       else if (outcome === 'host-error') { roundError = true; break; } // t_55651bd9：仅宿主整体不可用/存储级错误才轮级退避
       else if (outcome === 'stopped') break;
-      // task-skip：跳过该单，继续检查下一单（kept/quarantined 等单任务状态不再中止整轮）。
+      // task-skip：该候选已在上文占位，跳过继续下一单（kept/quarantined 等单任务状态不再中止整轮）。
     }
 
     settle(roundError);

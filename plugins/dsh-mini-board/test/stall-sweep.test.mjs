@@ -1,0 +1,143 @@
+/**
+ * 疯狂态停摆巡检（t_7b9d4194）宿主权威状态判定 + 孤儿回收回归。
+ *
+ * 覆盖：
+ *  - doing 绑真实群时，经 dsBotRoster.getRoomState 权威判定 active/idle/missing/unknown；
+ *    active 不计停摆，idle/missing 视为不在跑，unknown 本轮整体跳过（不唤醒不回收）；
+ *  - 孤儿 doing（无真实群 / 群已丢失）在板门锁内重验后移回 todo；
+ *  - 全员停摆且仍有未完成 → 按冷却唤醒 antigravity；派发失败回滚冷却。
+ *
+ * 数据隔离：TaskStore / 状态文件均落 os.tmpdir() mkdtemp；roster 与 dispatch 为测试桩，
+ * 不读真实 ~/.dsh。
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const ROOT = path.resolve(import.meta.dirname, '..');
+const { apply } = await import(pathToFileURL(path.join(ROOT, 'src', 'index.mjs')).href);
+
+function tmpDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+/**
+ * 搭建被测插件实例。
+ * @param {object} opts
+ * @param {Map<string,object>} opts.roomStates groupId -> getRoomState 结果；缺省抛错(unknown)
+ * @param {boolean} [opts.roomThrow] getRoomState 始终抛错
+ * @param {Array} [opts.dispatchCalls] 派发调用收集数组
+ */
+function setup({ roomStates, roomThrow = false, dispatchCalls = [] } = {}) {
+  const dir = tmpDir('mb-stall-');
+  const dataFile = path.join(dir, 'tasks.json');
+  const statusFile = path.join(dir, 'human-status.json');
+  fs.writeFileSync(statusFile, JSON.stringify({ mode: 'crazy' }));
+
+  const roster = {
+    async getRoomState(groupId) {
+      if (roomThrow) throw new Error('roster unavailable');
+      const state = roomStates?.get(groupId);
+      if (!state) throw new Error('unknown room ' + groupId);
+      return state;
+    },
+    async moveRoomToSection() { return { status: 'unchanged' }; },
+    async deleteRoomIfIdle() { return { status: 'deleted' }; },
+  };
+
+  const effectDisposers = [];
+  const notes = [];
+  const ctx = {
+    inject: (_deps, cb) => cb({
+      webServer: { register: () => () => {} },
+      tools: { register: () => () => {} },
+      dsBotRoster: roster,
+      dsh: {
+        listBots: async () => [],
+        dispatch: async (input) => { dispatchCalls.push(input); },
+      },
+    }),
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') effectDisposers.push(d); return d; },
+    logger: { debug: (m) => notes.push(['debug', m]), info: (m) => notes.push(['info', m]), warn: (m) => notes.push(['warn', m]) },
+  };
+
+  const api = apply(ctx, { dataFile, humanStatusFile: statusFile });
+  return { api, dispatchCalls, effectDisposers, notes, dir };
+}
+
+function makeTask(over) {
+  return Object.assign({
+    id: 't1', title: '任务一', description: '', status: 'todo',
+    createdAt: new Date().toISOString(), roles: { owner: [], rd: [], qa: [] }, assignee: '',
+  }, over || {});
+}
+
+test('active 真实群不计停摆：存在在跑 doing 时不唤醒主管', async () => {
+  const calls = [];
+  const roomStates = new Map([['g-active', { status: 'present', room: { active: true } }]]);
+  const { api, effectDisposers } = setup({ roomStates, dispatchCalls: calls });
+  api.store.tasks.push(makeTask({ id: 't-active', status: 'doing', groupId: 'g-active', group: { id: 'g-active' } }));
+  api.store.tasks.push(makeTask({ id: 't-todo', status: 'todo' }));
+
+  await api.runMaintenanceSweep();
+
+  assert.equal(calls.length, 0, 'active 在跑不得触发停摆唤醒');
+  assert.equal(api.store.get('t-active').status, 'doing');
+  for (const d of effectDisposers) d();
+});
+
+test('idle 群视为不在跑：全员停摆且有未完成 → 唤醒 antigravity', async () => {
+  const calls = [];
+  const roomStates = new Map([['g-idle', { status: 'present', room: { active: false } }]]);
+  const { api, effectDisposers } = setup({ roomStates, dispatchCalls: calls });
+  api.store.tasks.push(makeTask({ id: 't-idle', status: 'doing', groupId: 'g-idle', group: { id: 'g-idle' } }));
+  api.store.tasks.push(makeTask({ id: 't-todo', status: 'todo' }));
+
+  await api.runMaintenanceSweep();
+
+  assert.equal(calls.length, 1, '停摆且有未完成应唤醒一次');
+  assert.equal(calls[0].bot, 'antigravity');
+  assert.equal(calls[0].taskId, 'stall-wake');
+  for (const d of effectDisposers) d();
+});
+
+test('unknown 状态本轮整体跳过：不唤醒、不回收 doing 孤儿', async () => {
+  const calls = [];
+  const { api, effectDisposers } = setup({ roomThrow: true, dispatchCalls: calls });
+  api.store.tasks.push(makeTask({ id: 't-orphan', status: 'doing', groupId: 'g-x' }));
+  api.store.tasks.push(makeTask({ id: 't-todo', status: 'todo' }));
+
+  await api.runMaintenanceSweep();
+
+  assert.equal(calls.length, 0, '状态无法确认不得唤醒');
+  assert.equal(api.store.get('t-orphan').status, 'doing', 'unknown 不得回收 doing');
+  for (const d of effectDisposers) d();
+});
+
+test('孤儿 doing（无真实群）锁内重验后移回 todo', async () => {
+  const calls = [];
+  const { api, effectDisposers } = setup({ dispatchCalls: calls });
+  api.store.tasks.push(makeTask({ id: 't-orphan', status: 'doing' }));
+
+  await api.runMaintenanceSweep();
+
+  assert.equal(api.store.get('t-orphan').status, 'todo', '无真实群的 doing 应回 todo');
+  for (const d of effectDisposers) d();
+});
+
+test('missing 群视为孤儿：群已丢失的 doing 移回 todo', async () => {
+  const calls = [];
+  const roomStates = new Map([['g-missing', { status: 'missing' }]]);
+  const { api, effectDisposers } = setup({ roomStates, dispatchCalls: calls });
+  api.store.tasks.push(makeTask({ id: 't-missing', status: 'doing', groupId: 'g-missing', group: { id: 'g-missing' } }));
+  api.store.tasks.push(makeTask({ id: 't-todo', status: 'todo' }));
+
+  await api.runMaintenanceSweep();
+
+  assert.equal(api.store.get('t-missing').status, 'todo', '群已丢失的 doing 应回 todo');
+  assert.equal(calls.length, 1, 'missing 不计在跑，停摆仍应唤醒');
+  for (const d of effectDisposers) d();
+});

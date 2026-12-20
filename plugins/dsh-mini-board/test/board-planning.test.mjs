@@ -108,7 +108,10 @@ test('store：旧数据缺 category 字段 → 加载归一为空串，不臆造
 test('广播归档：ID 校验——合法 uuid 通过，空 / 非法格式抛错', () => {
   const id = '12345678-1234-1234-1234-1234567890ab';
   assert.equal(validateBroadcastId(id), id);
-  for (const bad of ['', null, undefined, 'not-a-uuid', 12345678, '12345678-1234-1234-1234-1234567890abc']) {
+  for (const bad of ['', null, undefined, 'not-a-uuid', 12345678, '12345678-1234-1234-1234-1234567890abc',
+    // 36 个连字符 / 连字符位置错误 / 非法 hex，都不得仅凭长度通过
+    '------------------------------------', '12345678-1234-1234-1234z-1234567890ab',
+    '12345678-1234-1234-1234-1234567890ab-c', 'zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz']) {
     assert.throws(() => validateBroadcastId(bad), /广播 ID 缺失或格式非法/, 'bad=' + JSON.stringify(bad));
   }
 });
@@ -155,4 +158,27 @@ test('广播归档：审计条目记录身份 / 时间 / ID 列表 / 归档结�
   assert.equal(entry.archived, true);
   assert.equal(entry.already, false);
   assert.ok(typeof entry.archivedAt === 'string' && entry.archivedAt.includes('T'));
+});
+
+// =====================================================================
+// 三、群消失对账：plan 缓存区与占位群不得被自动置 done
+// =====================================================================
+
+test('对账：plan 任务与占位群任务不因群消失被自动归档；真实在跑群走既有置 done 路径', () => {
+  const store = tmpStore('mb-recon-');
+  const ago = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+  const nowIso = new Date().toISOString();
+  store.tasks.push(
+    { id: 't-plan', title: '缓存区需求', status: 'plan', groupId: 'g-plan', roles: {}, createdAt: ago },
+    { id: 't-ph', title: '占位群单', status: 'doing', groupId: 'ready_spec:xxx', roles: {}, createdAt: ago,
+      group: { status: 'ready_spec', id: 'ready_spec:xxx' } },
+    { id: 't-active', title: '在跑群单', status: 'doing', groupId: 'g-active', groupSeenAt: nowIso, roles: {}, createdAt: ago },
+  );
+  // 空 rooms 视为所有群都已不存在；graceMs=0 让龄期条件直接满足，聚焦排除规则。
+  const result = store.reconcileArchivedGroups({}, { graceMs: 0, nowMs: Date.now() });
+  const byId = Object.fromEntries(store.tasks.map((t) => [t.id, t]));
+  assert.equal(byId['t-plan'].status, 'plan', 'plan 缓存区任务不得被群消失对账置 done');
+  assert.equal(byId['t-ph'].status, 'doing', '占位群任务不得被群消失对账置 done');
+  assert.equal(byId['t-active'].status, 'done', '真实群且已超期的在跑单走既有置 done 路径');
+  assert.ok(result.changes.some((c) => c.id === 't-active' && c.type === 'group-archived'));
 });

@@ -13,8 +13,9 @@
  * @module broadcast-archive
  */
 
-// 广播 ID 为宿主 openBroadcastStore 生成的 randomUUID（36 字符，含连字符）。
-const BROADCAST_ID_RE = /^[0-9a-f-]{36}$/;
+// 广播 ID 为宿主 openBroadcastStore 生成的 randomUUID（RFC 4122 分段：8-4-4-4-12）。
+// 分段固定连字符位置且每段限 hex，避免「36 个连字符」之类仅靠长度的伪 UUID 通过。
+const BROADCAST_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
  * 允许调用归档工具的本机 Bot 名（工具层冗余防线，忽略大小写匹配）。

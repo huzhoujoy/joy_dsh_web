@@ -659,3 +659,68 @@ test('跳群接力目标就绪后只打开一次，服务缺失或过期保留�
   assert.equal(expired.storage.getItem(ROOM_KEY), null);
   assert.ok(expired.boardEntry());
 });
+
+test('GET /api/tasks 按 category 过滤，未传返回全部', async () => {
+  const dataFile = tmpDataFile();
+  const api = apply(makeCtx(), { dataFile });
+  api.store.create({ title: 'dsh 任务', category: 'dsh' });
+  api.store.create({ title: '自定义类别任务', category: 'my-custom' });
+  api.store.create({ title: '未分类任务' });
+
+  const get = async (qs) => {
+    const res = mockRes();
+    await api.handlePluginRequest(mockReq('GET', '/plugins/dsh-mini-board/api/tasks' + qs), res);
+    return JSON.parse(res.body);
+  };
+
+  const all = await get('');
+  assert.equal(all.tasks.length, 3);
+
+  const byDsh = await get('?category=dsh');
+  assert.deepEqual(byDsh.tasks.map((t) => t.category), ['dsh']);
+
+  const byCustom = await get('?category=my-custom');
+  assert.deepEqual(byCustom.tasks.map((t) => t.category), ['my-custom']);
+
+  const byMissing = await get('?category=nonexistent');
+  assert.equal(byMissing.tasks.length, 0);
+});
+
+test('POST /api/tasks：非法 status → 400，不落库', async () => {
+  const dataFile = tmpDataFile();
+  const api = apply(makeCtx(), { dataFile });
+  const res = mockRes();
+  await api.handlePluginRequest(
+    mockReq('POST', '/plugins/dsh-mini-board/api/tasks', { title: '非法状态', status: 'pending' }),
+    res,
+  );
+  assert.equal(res.statusCode, 400);
+  assert.equal(api.store.list().length, 0);
+});
+
+test('POST /api/tasks：plan 与 autoDispatch/autoCreateGroup 互斥 → 409，零落库', async () => {
+  const dataFile = tmpDataFile();
+  const api = apply(makeCtx(), { dataFile });
+  for (const body of [
+    { title: 'plan+派发', status: 'plan', autoDispatch: true },
+    { title: 'plan+建群', status: 'plan', autoCreateGroup: true },
+  ]) {
+    const res = mockRes();
+    await api.handlePluginRequest(mockReq('POST', '/plugins/dsh-mini-board/api/tasks', body), res);
+    assert.equal(res.statusCode, 409, body.title);
+  }
+  assert.equal(api.store.list().length, 0, '互斥拒绝不得落盘任何任务');
+});
+
+test('POST /api/tasks/:id/dispatch：plan 缓存区任务拒绝派发 → 409', async () => {
+  const dataFile = tmpDataFile();
+  const api = apply(makeCtx(), { dataFile });
+  const planTask = api.store.create({ title: 'plan 任务', status: 'plan' });
+  const res = mockRes();
+  await api.handlePluginRequest(
+    mockReq('POST', '/plugins/dsh-mini-board/api/tasks/' + planTask.id + '/dispatch', {}),
+    res,
+  );
+  assert.equal(res.statusCode, 409);
+  assert.equal(api.store.get(planTask.id).status, 'plan', '拒绝派发不得改 plan 状态');
+});
