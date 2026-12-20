@@ -380,10 +380,10 @@ index 44aa258..4bba2cb 100644
    ctx.effect(() => installSocketTosGuard(), 'ds-bot: socket type of service')
 diff --git a/src/host/broadcast-inbox.js b/src/host/broadcast-inbox.js
 new file mode 100644
-index 0000000..1f3afc7
+index 0000000..eecf7a4
 --- /dev/null
 +++ b/src/host/broadcast-inbox.js
-@@ -0,0 +1,239 @@
+@@ -0,0 +1,247 @@
 +import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
 +import { closeSync, lstatSync, mkdirSync, openSync, realpathSync } from 'node:fs'
 +import { createServer } from 'node:http'
@@ -398,14 +398,22 @@ index 0000000..1f3afc7
 +const SOURCES = ['homworkV2', 'homworkV2Us']
 +const LIMITS = { event_id: 128, title: 120, markdown: 16_000, occurred_at: 64 }
 +const DEFAULT_ARCHIVE_DAYS = 7
++const MAX_ARCHIVE_DAYS = 3650
 +const hasControl = value => Array.from(value).some(char => char.charCodeAt(0) < 32 || char === '\x7f')
 +const digest = value => createHash('sha256').update(value).digest()
 +const reject = (status, code) => Object.assign(new Error(code), { status, code })
 +
-+// 归档保留天数：仅接受正整数，非法/缺失回退默认 7 天。
++// 归档保留天数：仅接受十进制正整数（整数字符串或安全整数 number）；
++// 拒绝布尔/数组/对象/小数/负数/零/科学计数法与超大数，非法/缺失回退默认 7 天。
 +export function parseArchiveDays(value) {
-+  const days = Number(value)
-+  return Number.isInteger(days) && days > 0 ? days : DEFAULT_ARCHIVE_DAYS
++  if (typeof value !== 'string' && typeof value !== 'number') return DEFAULT_ARCHIVE_DAYS
++  const text = typeof value === 'string' ? value.trim() : String(value)
++  if (!/^\d+$/.test(text)) return DEFAULT_ARCHIVE_DAYS
++  const days = Number(text)
++  if (!Number.isSafeInteger(days) || days <= 0 || days > MAX_ARCHIVE_DAYS) return DEFAULT_ARCHIVE_DAYS
++  const retentionMs = days * DAY
++  if (!Number.isFinite(retentionMs) || retentionMs <= 0) return DEFAULT_ARCHIVE_DAYS
++  return days
 +}
 +
 +function validDate(value) {

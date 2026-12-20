@@ -41,8 +41,12 @@ body 与 IIFE 三种形态，**遗漏了**旧补丁曾生成的历史包装格�
   + `sendMiniBoardFirstMessage`，内部裸调局部原 `sendUser`；保留上游 `sendUserSerialized`
   入站去重串行化）。
 - 播报归档保留期：`broadcast-inbox.js` 归档满保留期后**直接物理删除整条**（不留空壳），
-  保留天数由 env `DSH_BROADCAST_ARCHIVE_DAYS` 控制，仅接受正整数，非法/缺失回退默认 **7 天**；
+  保留天数由 env `DSH_BROADCAST_ARCHIVE_DAYS` 控制。解析仅接受十进制正整数（整数字符串或安全
+  整数 number），布尔/数组/对象/小数/负数/零/科学计数法/超大数一律回退默认 **7 天**，上限 3650 天；
   未归档条目不参与清理。原两阶段（90 天 purge 脱敏 + 90 天 forget 物理删）已退役。
+  - 清理仅在 `DSH_BROADCAST_CLEANUP=1` 时每小时执行，启动时不立即跑，只读上下文跳过，异常只告警。
+  - **已知边界**：去重记录与正文同行存储；整行删除后，同一 `source + event_id` 再次投递会被当作
+    新播报（未读数 +1），不再判重。过期归档删除后无法从收件箱恢复，清理不保留逐条删除审计。
 - `groups.js` hunk1：`latest.role === 'tool' && latest.isError === true` 时在流内给出 relay
   报错提示（14 未内置）。
 - `client.js`：CopyButton 改走 `writeClipboard` + `actions?.reportError` 兜底；`.bt-side-top`
