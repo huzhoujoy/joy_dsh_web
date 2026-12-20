@@ -668,10 +668,12 @@ export class TaskStore {
       if (task.groupArchived === true) continue;
       const seen = typeof task.groupSeenAt === 'string' && task.groupSeenAt.trim() !== '';
       if (!seen) {
-        const misses = this._groupMisses.get(task.id) ?? 0;
+        // 锁外收集尚未计入本轮缺失，按预期值（旧累计 +1）判定，与锁内落盘计数口径
+        // 一致；否则核验时点会被推迟一轮（第 2 次缺失才达 minMisses，却拖到第 3 轮）。
+        const expectedMisses = (this._groupMisses.get(task.id) ?? 0) + 1;
         const baseMs = Date.parse(String(task.group?.createdAt ?? task.createdAt ?? ''));
         const aged = Number.isFinite(baseMs) ? nowMs - baseMs >= graceMs : false;
-        if (!(aged && misses >= minMisses)) continue;
+        if (!(aged && expectedMisses >= minMisses)) continue;
       }
       out.push({ taskId: task.id, groupId });
     }

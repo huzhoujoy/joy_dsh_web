@@ -212,3 +212,25 @@ test('名册查询悬挂不得占用看板写锁：悬挂期间无关建单仍�
   await sweepP;
   for (const d of effectDisposers) d();
 });
+
+test('未观测过且已过宽限期的群：第 2 次缺失即经名册核验归档（核验时点不推迟一轮）', async () => {
+  const calls = [];
+  const roomStates = new Map(); // 第 1 轮未命中 → 抛错(unknown)；第 2 轮置 missing
+  const { api, effectDisposers } = setup({ roomStates, dispatchCalls: calls });
+  const old = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+  api.store.tasks.push(makeTask({
+    id: 't-lag', status: 'doing', groupId: 'g-lag', group: { id: 'g-lag' },
+    createdAt: old, // 已过 5 分钟宽限期；无 groupSeenAt（从未被快照观测到）
+  }));
+
+  // 第 1 轮：名册 unknown（不回收、不归档）；本轮缺失计数 0→1，未达连续 2 次。
+  await api.runMaintenanceSweep();
+  assert.equal(api.store.get('t-lag').status, 'doing', '第 1 次缺失未达连续次数，保留 doing');
+
+  // 第 2 轮：名册确认 missing；候选应按「旧累计 +1」预期达 2 次，本轮即核验归档，
+  // 而不是拖到第 3 轮。
+  roomStates.set('g-lag', { status: 'missing' });
+  await api.runMaintenanceSweep();
+  assert.equal(api.store.get('t-lag').status, 'done', '第 2 次缺失即核验归档');
+  for (const d of effectDisposers) d();
+});
