@@ -15,6 +15,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { EventEmitter } from 'node:events';
 import { pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
@@ -29,16 +30,22 @@ function tmpDir(prefix) {
  * @param {object} opts
  * @param {Map<string,object>} opts.roomStates groupId -> getRoomState 结果；缺省抛错(unknown)
  * @param {boolean} [opts.roomThrow] getRoomState 始终抛错
+ * @param {boolean} [opts.roomHang] getRoomState 返回悬挂 Promise（不 resolve），resolver 存 hangResolver
+ * @param {{resolve?: Function}} [opts.hangResolver] 悬挂 Promise 的 resolver 容器
  * @param {Array} [opts.dispatchCalls] 派发调用收集数组
  */
-function setup({ roomStates, roomThrow = false, dispatchCalls = [] } = {}) {
+function setup({ roomStates, roomThrow = false, roomHang = false, hangResolver = null, dispatchCalls = [] } = {}) {
   const dir = tmpDir('mb-stall-');
   const dataFile = path.join(dir, 'tasks.json');
   const statusFile = path.join(dir, 'human-status.json');
   fs.writeFileSync(statusFile, JSON.stringify({ mode: 'crazy' }));
+  // 隔离宿主 state.json：rooms 为空对象（不含任何测试群），供解散对账收集候选；绝不读真实 ~/.dsh。
+  fs.mkdirSync(path.join(dir, 'bot'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'bot', 'state.json'), JSON.stringify({ rooms: {}, bots: {} }));
 
   const roster = {
     async getRoomState(groupId) {
+      if (roomHang) return new Promise((resolve) => { if (hangResolver) hangResolver.resolve = resolve; });
       if (roomThrow) throw new Error('roster unavailable');
       const state = roomStates?.get(groupId);
       if (!state) throw new Error('unknown room ' + groupId);
@@ -59,6 +66,7 @@ function setup({ roomStates, roomThrow = false, dispatchCalls = [] } = {}) {
         listBots: async () => [],
         dispatch: async (input) => { dispatchCalls.push(input); },
       },
+      dshHomePath: () => dir,
     }),
     effect: (fn) => { const d = fn(); if (typeof d === 'function') effectDisposers.push(d); return d; },
     logger: { debug: (m) => notes.push(['debug', m]), info: (m) => notes.push(['info', m]), warn: (m) => notes.push(['warn', m]) },
@@ -73,6 +81,21 @@ function makeTask(over) {
     id: 't1', title: '任务一', description: '', status: 'todo',
     createdAt: new Date().toISOString(), roles: { owner: [], rd: [], qa: [] }, assignee: '',
   }, over || {});
+}
+
+function mockRes() {
+  const res = { statusCode: null, body: '' };
+  res.writeHead = (code) => { res.statusCode = code; };
+  res.end = (chunk) => { res.body = chunk == null ? '' : String(chunk); };
+  return res;
+}
+
+function mockReq(method, url, body) {
+  const req = new EventEmitter();
+  req.method = method;
+  req.url = url;
+  if (body !== undefined) req.body = body;
+  return req;
 }
 
 test('active 真实群不计停摆：存在在跑 doing 时不唤醒主管', async () => {
@@ -156,5 +179,36 @@ test('active:null 表示无法确认 → unknown，整轮跳过唤醒与回收',
 
   assert.equal(calls.length, 0, 'active:null 无法确认，不得误判在跑或触发唤醒');
   assert.equal(api.store.get('t-null').status, 'doing', 'unknown 不得回收 doing');
+  for (const d of effectDisposers) d();
+});
+
+test('名册查询悬挂不得占用看板写锁：悬挂期间无关建单仍可落盘', async () => {
+  const calls = [];
+  const hangResolver = { resolve: null };
+  const { api, effectDisposers } = setup({ dispatchCalls: calls, roomHang: true, hangResolver });
+  const nowIso = new Date().toISOString();
+  api.store.tasks.push(makeTask({
+    id: 't-hang', status: 'doing', groupId: 'g-hang', group: { id: 'g-hang' }, groupSeenAt: nowIso,
+  }));
+
+  // 启动巡检：① 锁外收集候选并进入名册查询悬挂（不占看板写锁）。
+  const sweepP = api.runMaintenanceSweep();
+  // 让出事件循环，使巡检进入悬挂的名册查询。
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  // 并发发起无关 todo 建单：若名册查询仍占板写锁，此调用会排队阻塞；重构后应直接落盘 201。
+  const res = mockRes();
+  const handled = await api.handlePluginRequest(
+    mockReq('POST', '/plugins/dsh-mini-board/api/tasks', { title: '悬挂期间建单' }),
+    res,
+  );
+  assert.equal(handled, true);
+  assert.equal(res.statusCode, 201, '名册查询悬挂期间无关建单不得被板写锁阻塞');
+  assert.ok(api.store.list().some((t) => t.title === '悬挂期间建单'), '无关建单应已落盘');
+
+  // 释放悬挂名册查询（返回 unknown），让巡检收尾，避免悬挂 Promise 泄漏。
+  hangResolver.resolve({ status: 'unknown' });
+  await sweepP;
   for (const d of effectDisposers) d();
 });

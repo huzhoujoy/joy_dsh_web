@@ -61,7 +61,7 @@ test('解散群：已观测到群存在 → 群消失后自动置 done 并写 do
   assert.equal(store.get(task.id).status, 'todo');
   assert.notEqual(store.get(task.id).groupSeenAt, '');
 
-  const gone = await store.reconcileArchivedGroups({}, { verifyMissing: async () => true });
+  const gone = await store.reconcileArchivedGroups({}, { confirmedMissing: new Set(['grp-1']) });
   assert.equal(gone.changed, true);
   const after = store.get(task.id);
   assert.equal(after.status, 'done');
@@ -91,7 +91,7 @@ test('解散群：未观测到但已超 5 分钟且连续 2 次缺失 → 自动
   assert.equal(first.changed, false);
   assert.equal(store.get('t_oldgrp').status, 'doing');
 
-  const second = await store.reconcileArchivedGroups({}, { verifyMissing: async () => true });
+  const second = await store.reconcileArchivedGroups({}, { confirmedMissing: new Set(['grp-old']) });
   assert.equal(second.changed, true);
   assert.equal(store.get('t_oldgrp').status, 'done');
   assert.notEqual(store.get('t_oldgrp').doneAt, '');

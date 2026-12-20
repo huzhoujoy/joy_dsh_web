@@ -508,12 +508,14 @@ export function apply(ctx, userConfig = {}) {
   // 经宿主权威名册判定群活动状态（t_7b9d4194 停摆巡检口径）：
   //   active 在跑 / idle 群已停摆 / missing 群已不存在 / unknown 状态无法确认。
   // unknown 一律保守处理：本轮不据此唤醒、也不据此回收。
-  // 严格布尔开关：undefined/null → false；true/false 原样；其余类型（字符串/数字/对象等）
-  // 显式 400，避免「前置严格校验、触发分支按真值」两处口径不一致。
+  // 严格布尔开关：undefined/null → false（视同未提供）；true/false 原样；其余类型
+  // （字符串/数字/对象/数组等）显式 400 mini-board/invalid，避免「前置严格校验、
+  // 触发分支按真值」两处口径不一致。
   function strictFlag(value, field) {
     if (value === undefined || value === null) return false;
     if (typeof value === 'boolean') return value;
-    throw httpError('invalid boolean for ' + field + ': ' + String(value), 400, 'mini-board/invalid');
+    const kind = Array.isArray(value) ? 'array' : typeof value;
+    throw httpError(`invalid boolean for ${field}: expected true/false, got ${kind}`, 400, 'mini-board/invalid');
   }
 
   async function resolveRoomActive(groupId) {
@@ -927,11 +929,17 @@ export function apply(ctx, userConfig = {}) {
     sweepDone = (async () => {
     try {
       // ① 解散对账：快照缺失只给候选资格，落 done 前经权威名册确认群真缺失。
+      // 名册/宿主调用一律在看板写锁外完成（host call 不得进 withBoardGate，否则
+      // 名册查询悬挂会占住板写锁、阻塞无关建单落盘）；锁内只重验最新状态并落盘。
       try {
         const rooms = readHostRooms();
         if (rooms !== null) {
+          const confirmedMissing = new Set();
+          for (const { groupId } of store.collectMissingCandidates(rooms)) {
+            if ((await resolveRoomActive(groupId)) === 'missing') confirmedMissing.add(groupId);
+          }
           const reconciled = await withBoardGate(() => store.reconcileArchivedGroups(rooms, {
-            verifyMissing: async (groupId) => (await resolveRoomActive(groupId)) === 'missing',
+            confirmedMissing,
           }));
           const archived = reconciled.changes.filter((change) => change.type === 'group-archived').map((change) => change.id);
           if (archived.length > 0) note('info', '群已解散，相关任务自动置 done：' + archived.join(', '));
@@ -1825,13 +1833,13 @@ export function apply(ctx, userConfig = {}) {
                   description:
                     'Set true to dispatch the new task to the assignee immediately. Requires a dispatch target ' +
                     '(assignee, or owner/rd as fallback via the store.create rule); otherwise an explicit error is ' +
-                    'returned before anything is saved.',
+                    'returned before anything is saved. Omit or pass false to skip dispatching.',
                 },
                 autoCreateGroup: {
                   type: 'boolean',
                   description:
                     'Set true to create a group chat for the new task. Takes precedence over autoDispatch ' +
-                    '(same as POST /api/tasks).',
+                    '(same as POST /api/tasks). Omit or pass false to skip group creation.',
                 },
                 groupName: {
                   type: 'string',

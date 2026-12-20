@@ -80,7 +80,7 @@ test('D2：解散自动 done 后手动拖回 doing，巡检不再弹回 done', a
   store.update(task.id, { groupId: 'grp-1' });
 
   await store.reconcileArchivedGroups({ 'grp-1': { id: 'grp-1' } });
-  await store.reconcileArchivedGroups({}, { verifyMissing: async () => true });
+  await store.reconcileArchivedGroups({}, { confirmedMissing: new Set(['grp-1']) });
   assert.equal(store.get(task.id).status, 'done');
   assert.equal(store.get(task.id).groupArchived, true);
 
@@ -96,7 +96,7 @@ test('D2：改绑新群后恢复解散监测', async () => {
   const task = store.create({ title: 'L' });
   store.update(task.id, { groupId: 'grp-1' });
   await store.reconcileArchivedGroups({ 'grp-1': { id: 'grp-1' } });
-  await store.reconcileArchivedGroups({}, { verifyMissing: async () => true });
+  await store.reconcileArchivedGroups({}, { confirmedMissing: new Set(['grp-1']) });
   assert.equal(store.get(task.id).status, 'done');
 
   store.update(task.id, { groupId: 'grp-2' });
@@ -107,7 +107,7 @@ test('D2：改绑新群后恢复解散监测', async () => {
   store.update(task.id, { status: 'doing' });
   await store.reconcileArchivedGroups({ 'grp-2': { id: 'grp-2' } });
   assert.notEqual(store.get(task.id).groupSeenAt, '');
-  await store.reconcileArchivedGroups({}, { verifyMissing: async () => true });
+  await store.reconcileArchivedGroups({}, { confirmedMissing: new Set(['grp-2']) });
   assert.equal(store.get(task.id).status, 'done');
   assert.equal(store.get(task.id).groupArchived, true);
 });

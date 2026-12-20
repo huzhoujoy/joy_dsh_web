@@ -631,34 +631,74 @@ export class TaskStore {
   }
 
   /**
-   * 解散群对账（2026-12-14，用户批准方案 1；2026-12-20 补权威名册确认）。
+   * 本地候选缺失群收集（纯读，可在看板写锁外调用）。
    *
    * 宿主 DS Bot 解散群时会把群记录从 <DSH_HOME>/bot/state.json 的 rooms 字典里
    * 删除（ds-bot/src/host/roster.js deleteRoomInner → delete state.rooms[room.id]），
    * 因此"rooms 里查不到该 groupId"即代表群已解散。本方法只消费宿主给的只读
-   * roomsMap，绝不写宿主文件。
+   * roomsMap，绝不写宿主文件，也不修改内存缺失计数。
    *
-   * fail-safe：roomsMap 不是纯对象（null / 数组 / 字符串）→ 什么都不做。
+   * fail-safe：roomsMap 不是纯对象（null / 数组 / 字符串）→ 返回空数组。
    * 误判防护：未观测到过该群存在时，要求"距建群/创建已超 5 分钟宽限期"且
    * "连续 2 次探测缺失"才进入候选，避免群刚建、宿主尚未落盘的竞态。
    *
-   * 权威确认（2026-12-20）：快照缺失只给候选资格，落 done 前必须经
-   * `opts.verifyMissing(groupId)` 经权威名册确认群真缺失；回调缺失（roster 不可用）、
-   * 抛错、状态无法确认（unknown）或群仍在，一律本轮不提前归档，保留快照计数下轮再查，
-   * 绝不凭 state.json 快照单方面把未完成的 doing 置 done。
+   * 与 reconcileArchivedGroups 配套：本方法在锁外筛出候选，调用方再逐个经权威
+   * 名册确认；锁内落盘前由 reconcile 重验任务最新状态与群绑定。
    *
    * @param {Record<string, unknown>|null} roomsMap 宿主 state.json 的 rooms 字典（只读）
-   * @param {{nowMs?: number, graceMs?: number, minMisses?: number, verifyMissing?: (groupId: string) => Promise<boolean>}} opts
+   * @param {{nowMs?: number, graceMs?: number, minMisses?: number}} opts
+   * @returns {Array<{taskId: string, groupId: string}>}
+   */
+  collectMissingCandidates(roomsMap, opts = {}) {
+    const out = [];
+    if (roomsMap === null || typeof roomsMap !== 'object' || Array.isArray(roomsMap)) return out;
+    const nowMs = Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
+    const graceMs = Number.isFinite(opts.graceMs) ? opts.graceMs : GROUP_GRACE_MS;
+    const minMisses = Number.isInteger(opts.minMisses) && opts.minMisses > 0 ? opts.minMisses : 2;
+
+    for (const task of this.tasks) {
+      const groupId = typeof task.groupId === 'string' ? task.groupId.trim() : '';
+      if (groupId === '') continue;
+      // 占位群（ready_spec/dispatched_cli）与无群任务不参与「群消失置 done」对账；
+      // plan 缓存区任务即使关联的历史群已不存在，也不自动归档为 done（待手动推进）。
+      if (!hasRealGroup(task)) continue;
+      if (task.status === 'plan') continue;
+      if (Object.prototype.hasOwnProperty.call(roomsMap, groupId)) continue;
+      if (task.status === 'done') continue;
+      if (task.groupArchived === true) continue;
+      const seen = typeof task.groupSeenAt === 'string' && task.groupSeenAt.trim() !== '';
+      if (!seen) {
+        const misses = this._groupMisses.get(task.id) ?? 0;
+        const baseMs = Date.parse(String(task.group?.createdAt ?? task.createdAt ?? ''));
+        const aged = Number.isFinite(baseMs) ? nowMs - baseMs >= graceMs : false;
+        if (!(aged && misses >= minMisses)) continue;
+      }
+      out.push({ taskId: task.id, groupId });
+    }
+    return out;
+  }
+
+  /**
+   * 解散群对账落盘（同步，必须在看板写锁内调用；不再发起任何宿主/名册调用）。
+   *
+   * 权威名册确认结果由调用方在锁外取得并经 `opts.confirmedMissing`（Set<groupId>）
+   * 传入：只有集合内的候选群才允许置 done。未提供集合（roster 不可用）、群仍在、
+   * 状态无法确认（unknown）或抛错，一律本轮不归档，保留快照计数下轮再查，绝不凭
+   * state.json 快照单方面把未完成的 doing 置 done。锁内重读任务最新状态与群绑定，
+   * 避免锁外收集到锁内落盘期间任务被换绑/完成导致误归档。
+   *
+   * @param {Record<string, unknown>|null} roomsMap 宿主 state.json 的 rooms 字典（只读）
+   * @param {{nowMs?: number, graceMs?: number, minMisses?: number, confirmedMissing?: Set<string>}} opts
    * @returns {{changed: boolean, changes: Array<{id: string, type: string}>}}
    */
-  async reconcileArchivedGroups(roomsMap, opts = {}) {
+  reconcileArchivedGroups(roomsMap, opts = {}) {
     const result = { changed: false, changes: [] };
     if (roomsMap === null || typeof roomsMap !== 'object' || Array.isArray(roomsMap)) return result;
     const nowMs = Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
     const nowIso = new Date(nowMs).toISOString();
     const graceMs = Number.isFinite(opts.graceMs) ? opts.graceMs : GROUP_GRACE_MS;
     const minMisses = Number.isInteger(opts.minMisses) && opts.minMisses > 0 ? opts.minMisses : 2;
-    const verifyMissing = typeof opts.verifyMissing === 'function' ? opts.verifyMissing : null;
+    const confirmedMissing = opts.confirmedMissing instanceof Set ? opts.confirmedMissing : null;
 
     for (const task of this.tasks) {
       const groupId = typeof task.groupId === 'string' ? task.groupId.trim() : '';
@@ -690,16 +730,8 @@ export class TaskStore {
         const aged = Number.isFinite(baseMs) ? nowMs - baseMs >= graceMs : false;
         if (!(aged && misses >= minMisses)) continue;
       }
-      // 权威名册确认：快照缺失仅为候选资格；roster 不可用 / unknown / 群仍在 → 本轮不归档。
-      let confirmedMissing = false;
-      if (verifyMissing) {
-        try {
-          confirmedMissing = await verifyMissing(groupId) === true;
-        } catch {
-          confirmedMissing = false;
-        }
-      }
-      if (!confirmedMissing) continue;
+      // 权威名册确认结果（锁外取得）；未确认缺失（集合缺失 / 群仍在 / unknown）→ 不归档。
+      if (!confirmedMissing || !confirmedMissing.has(groupId)) continue;
       task.status = 'done';
       task.doneAt = nowIso;
       task.updatedAt = nowIso;

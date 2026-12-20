@@ -725,7 +725,7 @@ test('POST /api/tasks/:id/dispatch：plan 缓存区任务拒绝派发 → 409', 
   assert.equal(api.store.get(planTask.id).status, 'plan', '拒绝派发不得改 plan 状态');
 });
 
-test('POST /api/tasks：autoDispatch/autoCreateGroup 非布尔值 → 400，零落库', async () => {
+test('POST /api/tasks：autoDispatch/autoCreateGroup 非布尔值 → 400，零落库且带 invalid 错误码', async () => {
   const dataFile = tmpDataFile();
   const api = apply(makeCtx(), { dataFile });
   for (const body of [
@@ -736,9 +736,28 @@ test('POST /api/tasks：autoDispatch/autoCreateGroup 非布尔值 → 400，零�
     const res = mockRes();
     await api.handlePluginRequest(mockReq('POST', '/plugins/dsh-mini-board/api/tasks', body), res);
     assert.equal(res.statusCode, 400, body.title);
+    const payload = JSON.parse(res.body);
+    assert.equal(payload.code, 'mini-board/invalid', body.title + ' 必须透传 invalid 错误码');
   }
   assert.equal(api.store.list().length, 0, '非法布尔参数不得落库');
   assert.deepEqual(JSON.parse(fs.readFileSync(dataFile, 'utf8')), []);
+});
+
+test('POST /api/tasks：null 开关视同未提供（false），无派发/建群副作用', async () => {
+  const dataFile = tmpDataFile();
+  const dispatchCalls = [];
+  const ctx = makeCtx({ dsh: { listBots: async () => [{ id: 'b1', name: 'minimax' }], dispatch: async (s) => dispatchCalls.push(s) } });
+  const api = apply(ctx, { dataFile });
+  const res = mockRes();
+  await api.handlePluginRequest(
+    mockReq('POST', '/plugins/dsh-mini-board/api/tasks', { title: 'null 开关', assignee: 'minimax', autoDispatch: null, autoCreateGroup: null }),
+    res,
+  );
+  assert.equal(res.statusCode, 201);
+  assert.equal(dispatchCalls.length, 0, 'null 不得触发派发');
+  const task = api.store.list()[0];
+  assert.equal(task.group, null);
+  assert.equal(task.groupId, null);
 });
 
 test('POST /api/tasks：合法布尔开关与触发分支口径一致（true 触发、false 不触发）', async () => {
