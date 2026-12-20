@@ -164,7 +164,7 @@ test('广播归档：审计条目记录身份 / 时间 / ID 列表 / 归档结�
 // 三、群消失对账：plan 缓存区与占位群不得被自动置 done
 // =====================================================================
 
-test('对账：plan 任务与占位群任务不因群消失被自动归档；真实在跑群走既有置 done 路径', () => {
+test('对账：plan 任务与占位群任务不因群消失被自动归档；真实在跑群走既有置 done 路径', async () => {
   const store = tmpStore('mb-recon-');
   const ago = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
   const nowIso = new Date().toISOString();
@@ -175,10 +175,43 @@ test('对账：plan 任务与占位群任务不因群消失被自动归档；真
     { id: 't-active', title: '在跑群单', status: 'doing', groupId: 'g-active', groupSeenAt: nowIso, roles: {}, createdAt: ago },
   );
   // 空 rooms 视为所有群都已不存在；graceMs=0 让龄期条件直接满足，聚焦排除规则。
-  const result = store.reconcileArchivedGroups({}, { graceMs: 0, nowMs: Date.now() });
+  const result = await store.reconcileArchivedGroups({}, { graceMs: 0, nowMs: Date.now(), verifyMissing: async () => true });
   const byId = Object.fromEntries(store.tasks.map((t) => [t.id, t]));
   assert.equal(byId['t-plan'].status, 'plan', 'plan 缓存区任务不得被群消失对账置 done');
   assert.equal(byId['t-ph'].status, 'doing', '占位群任务不得被群消失对账置 done');
   assert.equal(byId['t-active'].status, 'done', '真实群且已超期的在跑单走既有置 done 路径');
   assert.ok(result.changes.some((c) => c.id === 't-active' && c.type === 'group-archived'));
+});
+
+test('对账：权威名册未确认群缺失（present/unknown/抛错/无 roster）→ doing 不提前归档', async () => {
+  const store = tmpStore('mb-recon-guard-');
+  const ago = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+  const nowIso = new Date().toISOString();
+  const pushDoing = (id) => store.tasks.push(
+    { id, title: '在跑群单', status: 'doing', groupId: id, groupSeenAt: nowIso, roles: {}, createdAt: ago },
+  );
+  pushDoing('g-present');
+  pushDoing('g-unknown');
+  pushDoing('g-throw');
+  pushDoing('g-noroster');
+
+  const result = await store.reconcileArchivedGroups({}, {
+    graceMs: 0,
+    nowMs: Date.now(),
+    verifyMissing: async (groupId) => {
+      if (groupId === 'g-present') return false; // 群仍在
+      if (groupId === 'g-unknown') return false; // 无法确认
+      if (groupId === 'g-throw') throw new Error('roster unavailable');
+      return false;
+    },
+  });
+  assert.equal(result.changed, false);
+  for (const id of ['g-present', 'g-unknown', 'g-throw', 'g-noroster']) {
+    assert.equal(store.get(id).status, 'doing', id + ' 未经权威确认不得置 done');
+  }
+
+  // 无 verifyMissing（roster 不可用）→ fail-safe 同样不归档。
+  const again = await store.reconcileArchivedGroups({}, { graceMs: 0, nowMs: Date.now() });
+  assert.equal(again.changed, false);
+  assert.equal(store.get('g-present').status, 'doing');
 });

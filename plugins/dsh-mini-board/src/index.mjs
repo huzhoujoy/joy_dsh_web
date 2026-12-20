@@ -508,6 +508,14 @@ export function apply(ctx, userConfig = {}) {
   // 经宿主权威名册判定群活动状态（t_7b9d4194 停摆巡检口径）：
   //   active 在跑 / idle 群已停摆 / missing 群已不存在 / unknown 状态无法确认。
   // unknown 一律保守处理：本轮不据此唤醒、也不据此回收。
+  // 严格布尔开关：undefined/null → false；true/false 原样；其余类型（字符串/数字/对象等）
+  // 显式 400，避免「前置严格校验、触发分支按真值」两处口径不一致。
+  function strictFlag(value, field) {
+    if (value === undefined || value === null) return false;
+    if (typeof value === 'boolean') return value;
+    throw httpError('invalid boolean for ' + field + ': ' + String(value), 400, 'mini-board/invalid');
+  }
+
   async function resolveRoomActive(groupId) {
     const roster = rosterService;
     if (!roster || typeof roster.getRoomState !== 'function') return 'unknown';
@@ -515,10 +523,13 @@ export function apply(ctx, userConfig = {}) {
       const result = await roster.getRoomState(groupId);
       if (!result || typeof result !== 'object') return 'unknown';
       if (result.status === 'missing') return 'missing';
-      if (result.status !== 'present') return 'unknown';
-      const active = result.room && typeof result.room.active === 'boolean'
-        ? result.room.active : true;
-      return active ? 'active' : 'idle';
+      if (result.status !== 'present') return 'unknown'; // deleting / 其他非终态：不提前判定
+      // 宿主契约：active 仅在可验证时为 true/false，null 表示「无法确认」；
+      // 非布尔值一律按 unknown 处理，绝不再缺省 true 误判为在跑。
+      const raw = result.room && typeof result.room === 'object' ? result.room.active : undefined;
+      if (raw === true) return 'active';
+      if (raw === false) return 'idle';
+      return 'unknown';
     } catch {
       return 'unknown';
     }
@@ -915,11 +926,13 @@ export function apply(ctx, userConfig = {}) {
     sweeping = true;
     sweepDone = (async () => {
     try {
-      // ① 解散对账（行为与既有版本一致）。
+      // ① 解散对账：快照缺失只给候选资格，落 done 前经权威名册确认群真缺失。
       try {
         const rooms = readHostRooms();
         if (rooms !== null) {
-          const reconciled = await withBoardGate(() => store.reconcileArchivedGroups(rooms));
+          const reconciled = await withBoardGate(() => store.reconcileArchivedGroups(rooms, {
+            verifyMissing: async (groupId) => (await resolveRoomActive(groupId)) === 'missing',
+          }));
           const archived = reconciled.changes.filter((change) => change.type === 'group-archived').map((change) => change.id);
           if (archived.length > 0) note('info', '群已解散，相关任务自动置 done：' + archived.join(', '));
         }
@@ -1098,9 +1111,16 @@ export function apply(ctx, userConfig = {}) {
                   // 权威名册判为丢失，不能仅凭 hasRealGroup 否决回收。
                   if (fresh.groupId && fresh.groupId !== orphan.groupId) return;
                   checkDoing({ taskId: orphan.id, consumeReservation: false }); // 同单在途预留去重
-                  store.update(orphan.id, { status: 'todo' });
+                  // 回收回 todo 必须同时解绑旧群：否则 todo 仍带旧 groupId，自动准入只选
+                  // 无真实群绑定的 todo，任务看似已回收、实际无法补位。
+                  store.update(orphan.id, {
+                    status: 'todo',
+                    group: null,
+                    groupId: null,
+                    groupMovePending: null,
+                  });
                 });
-                note('info', '孤儿 doing 任务无关联真实群，已移回 todo：' + orphan.id);
+                note('info', '孤儿 doing 任务无关联真实群，已解绑并移回 todo：' + orphan.id);
               } catch (err) {
                 note('warn', '孤儿 doing 回收失败（任务 ' + orphan.id + '）：' + (err instanceof Error ? err.message : String(err)));
               }
@@ -1464,8 +1484,9 @@ export function apply(ctx, userConfig = {}) {
         if (requestedStatus !== '' && !VALID_STATUSES.includes(requestedStatus)) {
           throw httpError('invalid status: ' + requestedStatus + ' (allowed: ' + VALID_STATUSES.join(' | ') + ')', 400, 'mini-board/invalid');
         }
-        const wantsDispatch = body.autoDispatch === true;
-        const wantsGroup = body.autoCreateGroup === true;
+        // 开关严格布尔：前置校验与触发分支共用同一布尔值，非法类型直接 400。
+        const wantsDispatch = strictFlag(body.autoDispatch, 'autoDispatch');
+        const wantsGroup = strictFlag(body.autoCreateGroup, 'autoCreateGroup');
         // t_91a1f5c4：plan 缓存区任务不能在落盘前自动派发/建群——互斥校验在创建前完成。
         if (requestedStatus === 'plan' && (wantsDispatch || wantsGroup)) {
           throw httpError('plan 缓存区任务不能自动派发或建群，请先移入 todo', 409, 'mini-board/conflict');
@@ -1483,13 +1504,13 @@ export function apply(ctx, userConfig = {}) {
           status: wantsGroup && requestedStatus === 'doing' ? 'todo' : requestedStatus,
           source: body.source || 'localhost-api',
         });
-        if (body.autoCreateGroup) {
+        if (wantsGroup) {
           task = await createGroupForTask(task, { groupName: body.groupName });
-        } else if (body.autoDispatch && task.assignee) {
+        } else if (wantsDispatch && task.assignee) {
           task = await dispatchToBot(task);
         }
         // 阶段二 B-2：人工建单成功 → 持久化「上次分配」并唤醒调度器。
-        if (!body.autoCreateGroup) await rememberManualAssignee(task);
+        if (!wantsGroup) await rememberManualAssignee(task);
         wakeCrazyDispatcher();
         sendJson(res, 201, { task });
         return true;
@@ -1839,8 +1860,18 @@ export function apply(ctx, userConfig = {}) {
                       });
                     }
                   }
+                  // 开关严格布尔：与 HTTP POST 同口径，前置校验与触发分支共用同一布尔值；
+                  // 非布尔类型（字符串/数字/对象）显式报错，绝不静默按真值或假值处理。
+                  let wantsDispatch;
+                  let wantsGroup;
+                  try {
+                    wantsDispatch = strictFlag(args.autoDispatch, 'autoDispatch');
+                    wantsGroup = strictFlag(args.autoCreateGroup, 'autoCreateGroup');
+                  } catch (e) {
+                    return JSON.stringify({ error: e.message, code: e.code || 'mini-board/invalid' });
+                  }
                   // t_91a1f5c4：plan 缓存区任务不能自动派发/建群——落盘前互斥校验。
-                  if (status === 'plan' && (args.autoDispatch === true || args.autoCreateGroup === true)) {
+                  if (status === 'plan' && (wantsDispatch || wantsGroup)) {
                     return JSON.stringify({ error: 'plan 缓存区任务不能 autoDispatch/autoCreateGroup，请先手动移入 todo' });
                   }
 
@@ -1877,29 +1908,29 @@ export function apply(ctx, userConfig = {}) {
                   // 全部为空时在落库之前显式报错——HTTP 路径「无 assignee 静默跳过派发」
                   // 的行为在 host 工具上一律不允许。
                   const effectiveAssignee = assignee || roles.owner[0] || roles.rd[0];
-                  if (args.autoDispatch === true && !effectiveAssignee) {
+                  if (wantsDispatch && !effectiveAssignee) {
                     return JSON.stringify({ error: 'autoDispatch requires assignee' });
                   }
 
                   let task = await createBoardTask({
                     title, description, assignee, roles,
                     category: args.category,
-                    status: args.autoCreateGroup === true && status === 'doing' ? 'todo' : status,
+                    status: wantsGroup && status === 'doing' ? 'todo' : status,
                     source: 'host-tool',
                   });
 
                   // 副作用与 POST /api/tasks 完全一致：autoCreateGroup 优先于 autoDispatch，
                   // 二者不同时生效；createGroupForTask 自身的名册校验失败会抛错 → 下方 catch。
-                  if (args.autoCreateGroup === true) {
+                  if (wantsGroup) {
                     const groupName = args.groupName !== undefined && args.groupName !== null && String(args.groupName).trim() !== ''
                       ? String(args.groupName).trim()
                       : undefined;
                     task = await createGroupForTask(task, groupName !== undefined ? { groupName } : {});
-                  } else if (args.autoDispatch === true) {
+                  } else if (wantsDispatch) {
                     task = await dispatchToBot(task);
                   }
                   // 阶段二 B-2：人工建单成功 → 持久化「上次分配」并唤醒调度器。
-                  if (args.autoCreateGroup !== true) await rememberManualAssignee(task);
+                  if (!wantsGroup) await rememberManualAssignee(task);
                   wakeCrazyDispatcher();
                   return JSON.stringify({ task }, null, 2);
                 } catch (e) {

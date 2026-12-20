@@ -128,7 +128,7 @@ test('孤儿 doing（无真实群）锁内重验后移回 todo', async () => {
   for (const d of effectDisposers) d();
 });
 
-test('missing 群视为孤儿：群已丢失的 doing 移回 todo', async () => {
+test('missing 群视为孤儿：群已丢失的 doing 移回 todo 并解绑旧群', async () => {
   const calls = [];
   const roomStates = new Map([['g-missing', { status: 'missing' }]]);
   const { api, effectDisposers } = setup({ roomStates, dispatchCalls: calls });
@@ -137,7 +137,24 @@ test('missing 群视为孤儿：群已丢失的 doing 移回 todo', async () => 
 
   await api.runMaintenanceSweep();
 
-  assert.equal(api.store.get('t-missing').status, 'todo', '群已丢失的 doing 应回 todo');
+  const task = api.store.get('t-missing');
+  assert.equal(task.status, 'todo', '群已丢失的 doing 应回 todo');
+  assert.equal(task.groupId, null, '回收后必须解绑旧群，否则准入只选无群 todo 无法补位');
+  assert.equal(task.group, null);
   assert.equal(calls.length, 1, 'missing 不计在跑，停摆仍应唤醒');
+  for (const d of effectDisposers) d();
+});
+
+test('active:null 表示无法确认 → unknown，整轮跳过唤醒与回收', async () => {
+  const calls = [];
+  const roomStates = new Map([['g-null', { status: 'present', room: { active: null } }]]);
+  const { api, effectDisposers } = setup({ roomStates, dispatchCalls: calls });
+  api.store.tasks.push(makeTask({ id: 't-null', status: 'doing', groupId: 'g-null', group: { id: 'g-null' } }));
+  api.store.tasks.push(makeTask({ id: 't-todo', status: 'todo' }));
+
+  await api.runMaintenanceSweep();
+
+  assert.equal(calls.length, 0, 'active:null 无法确认，不得误判在跑或触发唤醒');
+  assert.equal(api.store.get('t-null').status, 'doing', 'unknown 不得回收 doing');
   for (const d of effectDisposers) d();
 });

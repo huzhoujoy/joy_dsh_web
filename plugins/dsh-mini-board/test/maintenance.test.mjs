@@ -51,17 +51,17 @@ function legacyTask(overrides) {
   }, overrides);
 }
 
-test('解散群：已观测到群存在 → 群消失后自动置 done 并写 doneAt', () => {
+test('解散群：已观测到群存在 → 群消失后自动置 done 并写 doneAt', async () => {
   const { store } = newStore();
   const task = store.create({ title: 'A', roles: { owner: ['antigravity'], rd: [], qa: [] } });
   store.update(task.id, { groupId: 'grp-1' });
 
-  const seen = store.reconcileArchivedGroups({ 'grp-1': { id: 'grp-1' } });
+  const seen = await store.reconcileArchivedGroups({ 'grp-1': { id: 'grp-1' } });
   assert.equal(seen.changes[0].type, 'group-seen');
   assert.equal(store.get(task.id).status, 'todo');
   assert.notEqual(store.get(task.id).groupSeenAt, '');
 
-  const gone = store.reconcileArchivedGroups({});
+  const gone = await store.reconcileArchivedGroups({}, { verifyMissing: async () => true });
   assert.equal(gone.changed, true);
   const after = store.get(task.id);
   assert.equal(after.status, 'done');
@@ -69,41 +69,41 @@ test('解散群：已观测到群存在 → 群消失后自动置 done 并写 do
   assert.ok(Date.parse(after.doneAt) <= Date.now());
 });
 
-test('解散群：刚建群未落盘（未观测到且未超 5 分钟）→ 不误判为 done', () => {
+test('解散群：刚建群未落盘（未观测到且未超 5 分钟）→ 不误判为 done', async () => {
   const { store } = newStore();
   const task = store.create({ title: 'B' });
   store.update(task.id, { groupId: 'grp-new' });
 
-  store.reconcileArchivedGroups({});
-  store.reconcileArchivedGroups({});
+  await store.reconcileArchivedGroups({});
+  await store.reconcileArchivedGroups({});
 
   assert.equal(store.get(task.id).status, 'todo');
   assert.equal(store.get(task.id).doneAt, '');
 });
 
-test('解散群：未观测到但已超 5 分钟且连续 2 次缺失 → 自动置 done', () => {
+test('解散群：未观测到但已超 5 分钟且连续 2 次缺失 → 自动置 done', async () => {
   const dir = tmpDir('mini-board-maint-');
   const file = path.join(dir, 'tasks.json');
   const old = new Date(Date.now() - 10 * MINUTE).toISOString();
   const store = writeStore(file, [legacyTask({ id: 't_oldgrp', groupId: 'grp-old', createdAt: old, updatedAt: old })]);
 
-  const first = store.reconcileArchivedGroups({});
+  const first = await store.reconcileArchivedGroups({});
   assert.equal(first.changed, false);
   assert.equal(store.get('t_oldgrp').status, 'doing');
 
-  const second = store.reconcileArchivedGroups({});
+  const second = await store.reconcileArchivedGroups({}, { verifyMissing: async () => true });
   assert.equal(second.changed, true);
   assert.equal(store.get('t_oldgrp').status, 'done');
   assert.notEqual(store.get('t_oldgrp').doneAt, '');
 });
 
-test('解散群：rooms 不可信（null / 数组 / 字符串 / 数字）→ 不做任何变更', () => {
+test('解散群：rooms 不可信（null / 数组 / 字符串 / 数字）→ 不做任何变更', async () => {
   const { store } = newStore();
   const task = store.create({ title: 'C' });
   store.update(task.id, { groupId: 'grp-x' });
 
   for (const bad of [null, [], 'x', 42, undefined]) {
-    const result = store.reconcileArchivedGroups(bad);
+    const result = await store.reconcileArchivedGroups(bad);
     assert.equal(result.changed, false);
     assert.deepEqual(result.changes, []);
   }
@@ -198,11 +198,11 @@ test('doneAt 状态不变量：移回 doing 必须清空、维持 done 不覆盖
   assert.notEqual(store.get(task.id).doneAt, '');
 });
 
-test('绑定换群：groupSeenAt 必须重置', () => {
+test('绑定换群：groupSeenAt 必须重置', async () => {
   const { store } = newStore();
   const task = store.create({ title: 'G' });
   store.update(task.id, { groupId: 'grp-a' });
-  store.reconcileArchivedGroups({ 'grp-a': { id: 'grp-a' } });
+  await store.reconcileArchivedGroups({ 'grp-a': { id: 'grp-a' } });
   assert.notEqual(store.get(task.id).groupSeenAt, '');
 
   store.update(task.id, { groupId: 'grp-b' });

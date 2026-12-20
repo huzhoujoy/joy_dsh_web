@@ -74,29 +74,29 @@ test('D1：函数型 dshHomePath 注入必须被调用取值', () => {
   assert.equal(resolveDshHome(undefined, undefined, '/users/me'), path.join('/users/me', '.dsh'));
 });
 
-test('D2：解散自动 done 后手动拖回 doing，巡检不再弹回 done', () => {
+test('D2：解散自动 done 后手动拖回 doing，巡检不再弹回 done', async () => {
   const { store } = newStore();
   const task = store.create({ title: 'K' });
   store.update(task.id, { groupId: 'grp-1' });
 
-  store.reconcileArchivedGroups({ 'grp-1': { id: 'grp-1' } });
-  store.reconcileArchivedGroups({});
+  await store.reconcileArchivedGroups({ 'grp-1': { id: 'grp-1' } });
+  await store.reconcileArchivedGroups({}, { verifyMissing: async () => true });
   assert.equal(store.get(task.id).status, 'done');
   assert.equal(store.get(task.id).groupArchived, true);
 
   store.update(task.id, { status: 'doing' });
-  const again = store.reconcileArchivedGroups({});
+  const again = await store.reconcileArchivedGroups({});
   assert.equal(again.changed, false);
   assert.equal(store.get(task.id).status, 'doing');
   assert.equal(store.get(task.id).doneAt, '');
 });
 
-test('D2：改绑新群后恢复解散监测', () => {
+test('D2：改绑新群后恢复解散监测', async () => {
   const { store } = newStore();
   const task = store.create({ title: 'L' });
   store.update(task.id, { groupId: 'grp-1' });
-  store.reconcileArchivedGroups({ 'grp-1': { id: 'grp-1' } });
-  store.reconcileArchivedGroups({});
+  await store.reconcileArchivedGroups({ 'grp-1': { id: 'grp-1' } });
+  await store.reconcileArchivedGroups({}, { verifyMissing: async () => true });
   assert.equal(store.get(task.id).status, 'done');
 
   store.update(task.id, { groupId: 'grp-2' });
@@ -105,9 +105,9 @@ test('D2：改绑新群后恢复解散监测', () => {
 
   // 用户把任务拖回 doing 并改绑新群 → 新群重新纳入解散监测
   store.update(task.id, { status: 'doing' });
-  store.reconcileArchivedGroups({ 'grp-2': { id: 'grp-2' } });
+  await store.reconcileArchivedGroups({ 'grp-2': { id: 'grp-2' } });
   assert.notEqual(store.get(task.id).groupSeenAt, '');
-  store.reconcileArchivedGroups({});
+  await store.reconcileArchivedGroups({}, { verifyMissing: async () => true });
   assert.equal(store.get(task.id).status, 'done');
   assert.equal(store.get(task.id).groupArchived, true);
 });

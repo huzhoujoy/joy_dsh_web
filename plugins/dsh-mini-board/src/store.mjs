@@ -631,7 +631,7 @@ export class TaskStore {
   }
 
   /**
-   * 解散群对账（2026-12-14，用户批准方案 1）。
+   * 解散群对账（2026-12-14，用户批准方案 1；2026-12-20 补权威名册确认）。
    *
    * 宿主 DS Bot 解散群时会把群记录从 <DSH_HOME>/bot/state.json 的 rooms 字典里
    * 删除（ds-bot/src/host/roster.js deleteRoomInner → delete state.rooms[room.id]），
@@ -640,19 +640,25 @@ export class TaskStore {
    *
    * fail-safe：roomsMap 不是纯对象（null / 数组 / 字符串）→ 什么都不做。
    * 误判防护：未观测到过该群存在时，要求"距建群/创建已超 5 分钟宽限期"且
-   * "连续 2 次探测缺失"才判解散，避免群刚建、宿主尚未落盘的竞态。
+   * "连续 2 次探测缺失"才进入候选，避免群刚建、宿主尚未落盘的竞态。
+   *
+   * 权威确认（2026-12-20）：快照缺失只给候选资格，落 done 前必须经
+   * `opts.verifyMissing(groupId)` 经权威名册确认群真缺失；回调缺失（roster 不可用）、
+   * 抛错、状态无法确认（unknown）或群仍在，一律本轮不提前归档，保留快照计数下轮再查，
+   * 绝不凭 state.json 快照单方面把未完成的 doing 置 done。
    *
    * @param {Record<string, unknown>|null} roomsMap 宿主 state.json 的 rooms 字典（只读）
-   * @param {{nowMs?: number, graceMs?: number, minMisses?: number}} opts
+   * @param {{nowMs?: number, graceMs?: number, minMisses?: number, verifyMissing?: (groupId: string) => Promise<boolean>}} opts
    * @returns {{changed: boolean, changes: Array<{id: string, type: string}>}}
    */
-  reconcileArchivedGroups(roomsMap, opts = {}) {
+  async reconcileArchivedGroups(roomsMap, opts = {}) {
     const result = { changed: false, changes: [] };
     if (roomsMap === null || typeof roomsMap !== 'object' || Array.isArray(roomsMap)) return result;
     const nowMs = Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
     const nowIso = new Date(nowMs).toISOString();
     const graceMs = Number.isFinite(opts.graceMs) ? opts.graceMs : GROUP_GRACE_MS;
     const minMisses = Number.isInteger(opts.minMisses) && opts.minMisses > 0 ? opts.minMisses : 2;
+    const verifyMissing = typeof opts.verifyMissing === 'function' ? opts.verifyMissing : null;
 
     for (const task of this.tasks) {
       const groupId = typeof task.groupId === 'string' ? task.groupId.trim() : '';
@@ -684,6 +690,16 @@ export class TaskStore {
         const aged = Number.isFinite(baseMs) ? nowMs - baseMs >= graceMs : false;
         if (!(aged && misses >= minMisses)) continue;
       }
+      // 权威名册确认：快照缺失仅为候选资格；roster 不可用 / unknown / 群仍在 → 本轮不归档。
+      let confirmedMissing = false;
+      if (verifyMissing) {
+        try {
+          confirmedMissing = await verifyMissing(groupId) === true;
+        } catch {
+          confirmedMissing = false;
+        }
+      }
+      if (!confirmedMissing) continue;
       task.status = 'done';
       task.doneAt = nowIso;
       task.updatedAt = nowIso;
