@@ -1,6 +1,6 @@
-# patches/local — 本地补丁参考副本（未提交，等 joy 验收后下达提交指令）
+# patches/local — 本地补丁参考副本（已提交 cnb testing-main，仅作参考；活补丁以 `~/.dsh/profiles/web` 安装树为准）
 
-## ds-bot@0.4.14.patch — 0.4.14 隔离重基（2026-12-19，48 hunk / 12 文件，sha256 `4f8c5613…`）
+## ds-bot@0.4.14.patch — 0.4.14 隔离重基（2026-12-19 重基，2026-12-20 加固归档解析；48 hunk / 12 文件，sha256 `7cf814c4…`）
 
 从 0.4.13 活补丁（`e4b68702…`，51 hunk / 12 文件）在隔离目录对全新 npm `ds-bot@0.4.14`
 tarball 逐 hunk 重基；**未改运行时**（`~/.dsh/profiles/web` 安装树、活补丁、profile 绑定均未动，
@@ -67,10 +67,10 @@ body 与 IIFE 三种形态，**遗漏了**旧补丁曾生成的历史包装格�
   `six-role-pipeline` T5 历史兼容——缺 `plugins/dsh-mini-board/data/tasks.json`（gitignore
   生产数据文件，环境性 ENOENT，非代码缺陷，断言未放宽）。
 
-### 上线切换（需明确同意，非本次自动执行）
-profile `package.json` 依赖版本、`pnpm-workspace.yaml` `patchedDependencies` 绑定仍指向
-0.4.13；通过后才切到本补丁、`pnpm install`、重启 web 并核对安装态与线上页面。旧
-`ds-bot@0.4.13.patch` 保留不动。
+### 上线切换（2026-12-20 已完成）
+profile `pnpm-workspace.yaml` `patchedDependencies` 已绑定 `ds-bot@0.4.14:
+patches/ds-bot@0.4.14.patch`，运行时安装树版本 0.4.14，`pnpm install` 重打补丁并
+重启 web 后核对安装态与线上页面通过；旧 `ds-bot@0.4.13.patch` 保留不动。
 
 ## ds-bot@0.4.13.patch — 0.4.13 重基（2026-12-19 同步活补丁，51 hunk / 12 文件）
 
