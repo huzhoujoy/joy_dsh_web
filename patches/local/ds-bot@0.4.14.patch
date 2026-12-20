@@ -383,7 +383,7 @@ new file mode 100644
 index 0000000..1f3afc7
 --- /dev/null
 +++ b/src/host/broadcast-inbox.js
-@@ -0,0 +1,235 @@
+@@ -0,0 +1,239 @@
 +import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
 +import { closeSync, lstatSync, mkdirSync, openSync, realpathSync } from 'node:fs'
 +import { createServer } from 'node:http'
@@ -397,9 +397,16 @@ index 0000000..1f3afc7
 +const DAY = 86_400_000
 +const SOURCES = ['homworkV2', 'homworkV2Us']
 +const LIMITS = { event_id: 128, title: 120, markdown: 16_000, occurred_at: 64 }
++const DEFAULT_ARCHIVE_DAYS = 7
 +const hasControl = value => Array.from(value).some(char => char.charCodeAt(0) < 32 || char === '\x7f')
 +const digest = value => createHash('sha256').update(value).digest()
 +const reject = (status, code) => Object.assign(new Error(code), { status, code })
++
++// 归档保留天数：仅接受正整数，非法/缺失回退默认 7 天。
++export function parseArchiveDays(value) {
++  const days = Number(value)
++  return Number.isInteger(days) && days > 0 ? days : DEFAULT_ARCHIVE_DAYS
++}
 +
 +function validDate(value) {
 +  const parts = /^(\d{4}-\d{2}-\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(value)
@@ -471,11 +478,8 @@ index 0000000..1f3afc7
 +    UPDATE broadcasts SET read_at = coalesce(read_at, ?), archived_at = coalesce(archived_at, ?)
 +    WHERE id = ? AND markdown IS NOT NULL
 +  `)
-+  const purge = db.prepare(`
-+    UPDATE broadcasts SET title = NULL, markdown = NULL, occurred_at = NULL, purged_at = ?
-+    WHERE archived_at <= ? AND purged_at IS NULL
-+  `)
-+  const forget = db.prepare('DELETE FROM broadcasts WHERE purged_at <= ?')
++  // 归档满保留期后直接物理删除整条记录（不留空壳）。
++  const removeArchived = db.prepare('DELETE FROM broadcasts WHERE archived_at IS NOT NULL AND archived_at <= ?')
 +  return {
 +    receive(source, body, now = Date.now()) {
 +      validate(body)
@@ -493,9 +497,8 @@ index 0000000..1f3afc7
 +    details(id) { return details.get(id) ?? null },
 +    read(id, now) { return markRead.run(now, id).changes > 0 },
 +    archive(id, now) { return archive.run(now, now, id).changes > 0 },
-+    cleanup(now, archiveDays = 90, dedupDays = 90) {
-+      purge.run(now, now - archiveDays * DAY)
-+      forget.run(now - dedupDays * DAY)
++    cleanup(now, archiveDays = DEFAULT_ARCHIVE_DAYS) {
++      removeArchived.run(now - archiveDays * DAY)
 +    },
 +    close: () => db.close(),
 +  }
@@ -556,6 +559,7 @@ index 0000000..1f3afc7
 +  if (process.env.DSH_BROADCAST_ENABLED !== '1') return
 +  const botId = process.env.DSH_BROADCAST_REPORT_BOT_ID
 +  const port = Number(process.env.DSH_BROADCAST_PORT ?? '18328')
++  const archiveDays = parseArchiveDays(process.env.DSH_BROADCAST_ARCHIVE_DAYS)
 +  const hashes = [process.env.DSH_BROADCAST_A_SHA256, process.env.DSH_BROADCAST_US_SHA256]
 +  if (!botId || !Number.isInteger(port) || port < 1024 || port > 65535
 +    || !hashes.every(hash => typeof hash === 'string' && /^[0-9a-f]{64}$/i.test(hash))
@@ -605,7 +609,7 @@ index 0000000..1f3afc7
 +    server.on('error', () => warn('ds-bot: broadcast loopback listener unavailable'))
 +    server.listen(port, '127.0.0.1')
 +    const cleanup = () => {
-+      try { if (isAvailable()) store.cleanup(Date.now()) } catch { warn('ds-bot: broadcast retention failed') }
++      try { if (isAvailable()) store.cleanup(Date.now(), archiveDays) } catch { warn('ds-bot: broadcast retention failed') }
 +    }
 +    const timer = process.env.DSH_BROADCAST_CLEANUP === '1' ? setInterval(cleanup, 60 * 60 * 1000) : undefined
 +    timer?.unref()
