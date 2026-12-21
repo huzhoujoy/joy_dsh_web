@@ -234,3 +234,36 @@ test('未观测过且已过宽限期的群：第 2 次缺失即经名册核验�
   assert.equal(api.store.get('t-lag').status, 'done', '第 2 次缺失即核验归档');
   for (const d of effectDisposers) d();
 });
+
+test('存在在途派发预留时，停摆不唤醒主管（等待调度器补位）', async () => {
+  const calls = [];
+  const roomStates = new Map([['g-idle', { status: 'present', room: { active: false } }]]);
+  const { api, effectDisposers, dir } = setup({ roomStates, dispatchCalls: calls });
+  // 落一条在途预留（磁盘持久化）：唤醒前复核发现在途派发，本轮不唤醒主管。
+  fs.writeFileSync(
+    path.join(dir, 'crazy-reservations.json'),
+    JSON.stringify([{ taskId: 't-idle', botId: 'Chief', status: 'creating' }]),
+  );
+  api.store.tasks.push(makeTask({ id: 't-idle', status: 'doing', groupId: 'g-idle', group: { id: 'g-idle' } }));
+  api.store.tasks.push(makeTask({ id: 't-todo', status: 'todo' }));
+
+  await api.runMaintenanceSweep();
+
+  assert.equal(calls.length, 0, '在途预留未清前不得唤醒主管');
+  for (const d of effectDisposers) d();
+});
+
+test('在途预留快照损坏时，保守不唤醒并告警', async () => {
+  const calls = [];
+  const roomStates = new Map([['g-idle', { status: 'present', room: { active: false } }]]);
+  const { api, effectDisposers, dir } = setup({ roomStates, dispatchCalls: calls });
+  // 损坏快照：reservationStore.read() 抛错 → 保守不唤醒（绝不把损坏当空预留误派发）。
+  fs.writeFileSync(path.join(dir, 'crazy-reservations.json'), '{ broken json');
+  api.store.tasks.push(makeTask({ id: 't-idle', status: 'doing', groupId: 'g-idle', group: { id: 'g-idle' } }));
+  api.store.tasks.push(makeTask({ id: 't-todo', status: 'todo' }));
+
+  await api.runMaintenanceSweep();
+
+  assert.equal(calls.length, 0, '预留快照损坏不得误唤醒');
+  for (const d of effectDisposers) d();
+});

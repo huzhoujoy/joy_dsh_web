@@ -80,6 +80,10 @@ const DEFAULT_BOTS = ['Chief', 'antigravity', 'codex', 'minimax-pro', 'minimax']
 // 维护巡检节奏（2026-12-14）：每 5 分钟一次；读接口兜底触发的最短间隔 3s，避免高频读打爆磁盘。
 const SWEEP_INTERVAL_MS = 5 * 60 * 1000;
 const SWEEP_THROTTLE_MS = 3 * 1000;
+// 停摆唤醒启动宽限：进程恢复后前 N 轮 / 时间窗内名册尚未就绪的群按 unknown 保守处理。
+// 宽限内不主动唤醒（unknown 不据此判 active、也不据此回收），到期复查；宽限外维持既有保守口径。
+const STALL_GRACE_MAX_RUNS = 2;
+const STALL_GRACE_MS = 2 * SWEEP_INTERVAL_MS;
 
 export const name = 'dsh-mini-board';
 // 空声明 = 不硬依赖任何宿主服务；能力获取全部走 ctx.inject 懒注入（见上）。
@@ -234,6 +238,12 @@ export function apply(ctx, userConfig = {}) {
       parts.push(key + '=' + (typeof value === 'string' ? value.slice(0, 200) : String(value)));
     }
     crazyStdoutWrite(String(event.type ?? 'event'), parts.join(' '));
+  }
+
+  // ---- 停摆巡检 stdout 日志（与 crazy 通道同口径，绕过 ctx.logger 黑洞） ----
+  // 巡检轮次稀疏，不做 50ms 限频；只携带任务 ID / 群 ID / 判定类别，严禁打印任务正文。
+  function sweepStdoutWrite(prefix, text) {
+    try { process.stdout.write('[dsh-mini-board][sweep] ' + prefix + ' ' + text + '\n'); } catch { /* best effort */ }
   }
 
   // P0 修复（2026-12-13）：Cordis 严格 ctx Proxy 在未注入 dsh 服务时，直接读取
@@ -714,6 +724,9 @@ export function apply(ctx, userConfig = {}) {
   // 进行中的巡检 promise（含启动首轮）：调用方可 await 等待在途轮次完成，
   // 避免「启动轮未结束 → 显式触发被 sweeping 锁静默吞掉」的竞态。
   let sweepDone = Promise.resolve();
+  // 启动时序：进程恢复时刻 + 已跑巡检轮次，用于停摆 unknown 宽限判断（时间窗 + 轮次上限双约束）。
+  const bootAt = Date.now();
+  let sweepRunCount = 0;
 
   // ---- 群同步与自动解散（2026-12-14，任务 t_ecebf9be）----
 
@@ -926,6 +939,7 @@ export function apply(ctx, userConfig = {}) {
   async function runMaintenanceSweep() {
     if (sweeping) return sweepDone;
     sweeping = true;
+    sweepRunCount += 1;
     sweepDone = (async () => {
     try {
       // ① 解散对账：快照缺失只给候选资格，落 done 前经权威名册确认群真缺失。
@@ -1095,6 +1109,9 @@ export function apply(ctx, userConfig = {}) {
           const doingTasks = store.tasks.filter((t) => t.status === 'doing');
           const roomState = new Map(); // taskId -> active/idle/missing/orphan/unknown
           let inconclusive = false;
+          // 启动宽限：进程恢复后前 N 轮 / 时间窗内名册尚未就绪；宽限内不主动唤醒，到期复查。
+          const inGrace = (Date.now() - bootAt < STALL_GRACE_MS) && (sweepRunCount <= STALL_GRACE_MAX_RUNS);
+          sweepStdoutWrite('crazy-enter', 'doing=' + doingTasks.length + (inGrace ? ' [启动宽限内]' : ' [宽限外]'));
           for (const task of doingTasks) {
             if (!hasRealGroup(task)) { roomState.set(task.id, 'orphan'); continue; }
             const state = await resolveRoomActive(task.groupId);
@@ -1102,7 +1119,9 @@ export function apply(ctx, userConfig = {}) {
             if (state === 'unknown') { inconclusive = true; break; }
           }
           if (inconclusive) {
+            const graceTag = inGrace ? '启动宽限内' : '宽限外';
             note('warn', '停摆巡检：群活动状态无法确认，本轮跳过唤醒与孤儿回收');
+            sweepStdoutWrite('inconclusive', graceTag + ' doing=' + doingTasks.length + ' 状态无法确认，跳过唤醒与回收');
           } else {
             // a) 孤儿回收：无真实群或群已丢失。锁内重验存在性 / 状态 / 真实群 / 在途预留，
             //    避免与并发准入、预留驱动、手动改态相互覆盖。
@@ -1136,7 +1155,21 @@ export function apply(ctx, userConfig = {}) {
             // b) 停摆判定：在跑 = 宿主确认 active；idle/missing/orphan 都不计在跑。
             const activeDoing = doingTasks.filter((t) => roomState.get(t.id) === 'active');
             const unfinished = store.tasks.filter((t) => t.status === 'todo' || t.status === 'doing');
-            if (activeDoing.length === 0 && unfinished.length > 0) {
+            // 唤醒前复核：无活跃 doing（activeDoing=0）、无在途派发（磁盘预留为空）、无恢复中工作
+            // （宿主 active 即 live work；idle/missing/orphan 代表无 live work）。任一不满足则本轮不唤醒。
+            let pendingReservations = [];
+            let reservationReadFailed = false;
+            try {
+              pendingReservations = reservationStore.read();
+            } catch (err) {
+              reservationReadFailed = true;
+              note('warn', '停摆巡检：在途预留读取失败，本轮保守不唤醒：' + (err instanceof Error ? err.message : String(err)));
+              sweepStdoutWrite('reservation-read-fail', '在途预留读取失败，保守不唤醒');
+            }
+            sweepStdoutWrite('stall-state', 'activeDoing=' + activeDoing.length + ' unfinished=' + unfinished.length + ' pendingReservation=' + pendingReservations.length + (reservationReadFailed ? ' [预留读取失败]' : ''));
+            if (reservationReadFailed || pendingReservations.length > 0) {
+              sweepStdoutWrite('pending-reservation', '在途派发或预留读取未决，等待调度器补位，本轮不唤醒主管');
+            } else if (activeDoing.length === 0 && unfinished.length > 0) {
               const now = Date.now();
               if (now - lastStallWakeAt >= STALL_WAKE_COOLDOWN_MS) {
                 const dsh = getDshService();
@@ -1151,12 +1184,15 @@ export function apply(ctx, userConfig = {}) {
                       + '。请检查各群进展，推动未完成任务继续推进。';
                     await dsh.dispatch({ bot: 'antigravity', prompt, taskId: 'stall-wake' });
                     note('info', '全员停摆，已唤醒 antigravity 跟进（未完成 ' + unfinished.length + ' 个）');
+                    sweepStdoutWrite('stall-wake', '已唤醒 antigravity（未完成 ' + unfinished.length + ' 个）');
                   } catch (err) {
                     lastStallWakeAt = 0; // 派发失败不锁死冷却，下轮巡检可重试
                     note('warn', '停摆唤醒派发失败，冷却已回滚（未完成 ' + unfinished.length + ' 个）：' + (err instanceof Error ? err.message : String(err)));
+                    sweepStdoutWrite('stall-wake-fail', '派发失败，冷却回滚：' + (err instanceof Error ? err.message : String(err)));
                   }
                 } else {
                   note('warn', '停摆唤醒：宿主派发不可用，本轮跳过（未完成 ' + unfinished.length + ' 个）');
+                  sweepStdoutWrite('dispatch-unavailable', '宿主派发不可用，本轮跳过（未完成 ' + unfinished.length + ' 个）');
                 }
               }
             }
