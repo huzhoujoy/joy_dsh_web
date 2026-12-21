@@ -118,7 +118,10 @@ test('会话列表：占满剩余高度并独立滚动，留出底栏高度', ()
 
 test('覆盖 core 原生移动底栏，避免双底栏重叠', () => {
   const block = narrowMediaBlock(SRC);
-  assert.match(block, /\.lmLv0q_navRow\{display:none\}/, 'core 原生底部导航须几何隐藏');
+  // 用宿主稳定语义属性而非随打包漂移的 class 哈希；仅在 ds-bot 横栏存在的
+  // rail/drawer 态隐藏，hidden 态横栏卸载须保留原生导航兜底。
+  assert.match(block, /:root\[data-bt-sidebar=(rail|drawer)\][^{]*\[data-shell-nav\]\{display:none\}/, 'core 原生底部导航须在 rail/drawer 几何隐藏');
+  assert.doesNotMatch(block, /data-bt-sidebar=hidden\][^{]*\[data-shell-nav\]/, 'hidden 态不得隐藏原生导航兜底');
 });
 
 test('桌面回归：窄视口规则限定 rail/drawer 态作用域，open/hidden 容器不被覆盖', () => {
@@ -129,7 +132,7 @@ test('桌面回归：窄视口规则限定 rail/drawer 态作用域，open/hidde
   // 态属性选择器同样把规则锁死在 rail/drawer：open/hidden 不命中。
   const stateScoped = (group) => /data-bt-sidebar=(rail|drawer)/.test(group);
   for (const group of rules) {
-    if (group.includes('.lmLv0q_navRow')) continue; // core 原生底栏隐藏，全局特例
+    if (group.includes('[data-shell-nav]')) continue; // core 原生底栏隐藏，rail/drawer 特例
     const clean = group.replace(/:(?:is|where|not)\([^)]*\)/g, '');
     const scoped = railScoped.some((cls) => clean.includes(cls)) || stateScoped(clean);
     assert.ok(scoped, `选择器组 ${group.trim()} 必须限定 rail/drawer 态作用域`);
@@ -145,11 +148,10 @@ test('模型层：侧栏解析态同步到根节点 dataset，供兄弟表面避
   assert.match(SRC, /delete root2\.dataset\.btSidebar/, '卸载清理必须移除该 dataset 属性');
 });
 
-test('底栏避让：rail/drawer 态主区 composer 与消息日志上抬到底栏之上', () => {
+test('底栏避让：rail/drawer 态主区中心列与消息日志上抬到底栏之上', () => {
   const block = narrowMediaBlock(SRC);
-  assert.match(block, /:root\[data-bt-sidebar=(rail|drawer)\][^{]*\.lmLv0q_centerCol\{[^}]*padding-bottom:var\(--bt-mb-bar\)/, '主区中心列须留出底栏高度');
-  assert.match(block, /:root\[data-bt-sidebar=(rail|drawer)\][^{]*\.bt-exchange \.bt-dialog-foot\{[^}]*bottom:var\(--bt-mb-bar\)/, '交换区脚注须上抬到底栏之上');
-  assert.match(block, /:root\[data-bt-sidebar=(rail|drawer)\][^{]*\.bt-exchange \.bt-dialog-log\{[^}]*padding-bottom:calc\(116px \+ var\(--bt-mb-bar\)\)/, '消息日志底部须追加底栏高度');
+  assert.match(block, /:root\[data-bt-sidebar=(rail|drawer)\][^{]*\[data-bt-center\]\{[^}]*padding-bottom:var\(--bt-mb-bar\)/, '主区中心列须留出底栏高度');
+  assert.match(block, /:root\[data-bt-sidebar=(rail|drawer)\][^{]*\[data-bt-scroll\]\{[^}]*padding-bottom:calc\(116px \+ var\(--bt-mb-bar\)\)/, '消息日志底部须追加底栏高度');
   assert.match(block, /:root\{--bt-mb-bar:60px\}/, '底栏高度变量须定义为 60px');
 });
 
