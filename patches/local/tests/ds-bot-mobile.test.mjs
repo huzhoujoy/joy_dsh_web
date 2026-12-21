@@ -113,7 +113,7 @@ test('会话列表：占满剩余高度并独立滚动，留出底栏高度', ()
   assert.match(block, /\.bt-rail \.bt-list\{[^}]*flex:1 1 auto/, '列表必须占满剩余高度');
   assert.match(block, /\.bt-rail \.bt-list\{[^}]*min-height:0/, '列表必须可收缩参与滚动');
   assert.match(block, /\.bt-rail \.bt-list\{[^}]*overflow-y:auto/, '列表必须纵向独立滚动');
-  assert.match(block, /\.bt-rail \.bt-list\{[^}]*padding-bottom:72px/, '列表底部须留出全宽底栏高度');
+  assert.match(block, /\.bt-rail \.bt-list\{[^}]*padding-bottom:calc\(72px \+ env\(safe-area-inset-bottom,0px\)\)/, '列表底部须留出底栏高度并计入 iPhone 安全区');
 });
 
 test('覆盖 core 原生移动底栏，避免双底栏重叠', () => {
@@ -148,11 +148,14 @@ test('模型层：侧栏解析态同步到根节点 dataset，供兄弟表面避
   assert.match(SRC, /delete root2\.dataset\.btSidebar/, '卸载清理必须移除该 dataset 属性');
 });
 
-test('底栏避让：rail/drawer 态主区中心列与消息日志上抬到底栏之上', () => {
+test('底栏避让：仅 rail 态主区中心列与消息日志上抬到底栏之上', () => {
   const block = narrowMediaBlock(SRC);
-  assert.match(block, /:root\[data-bt-sidebar=(rail|drawer)\][^{]*\[data-bt-center\]\{[^}]*padding-bottom:var\(--bt-mb-bar\)/, '主区中心列须留出底栏高度');
-  assert.match(block, /:root\[data-bt-sidebar=(rail|drawer)\][^{]*\[data-bt-scroll\]\{[^}]*padding-bottom:calc\(116px \+ var\(--bt-mb-bar\)\)/, '消息日志底部须追加底栏高度');
-  assert.match(block, /:root\{--bt-mb-bar:60px\}/, '底栏高度变量须定义为 60px');
+  // fixed 全宽横栏只在 rail 存在；drawer 是遮罩抽屉盖住中心列，无需避让；
+  // hidden 卸载侧栏。避让规则不得落到 drawer/hidden 态。
+  assert.match(block, /:root\[data-bt-sidebar=rail\][^{]*\[data-bt-center\]\{[^}]*padding-bottom:var\(--bt-mb-bar\)/, '主区中心列须留出底栏高度');
+  assert.match(block, /:root\[data-bt-sidebar=rail\][^{]*\[data-bt-scroll\]\{[^}]*padding-bottom:calc\(116px \+ var\(--bt-mb-bar\)\)/, '消息日志底部须追加底栏高度');
+  assert.doesNotMatch(block, /data-bt-sidebar=drawer\][^{]*\[data-bt-(center|scroll)\]/, 'drawer 遮罩抽屉态不得追加中心列/消息体避让间距');
+  assert.match(block, /:root\{--bt-mb-bar:calc\(61px \+ env\(safe-area-inset-bottom,0px\)\)\}/, '底栏高度变量须计入 iPhone 安全区');
 });
 
 test('底栏仅做几何提升，不运行时搬移 React 管理的原生节点', () => {

@@ -1,5 +1,5 @@
 diff --git a/client.js b/client.js
-index 1495fac..de9ada0 100644
+index 1495fac..11dd3f0 100644
 --- a/client.js
 +++ b/client.js
 @@ -30921,13 +30921,15 @@ function restoreTabs(value) {
@@ -90,13 +90,13 @@ index 1495fac..de9ada0 100644
 +   own, and lay the secondary rail entries out in a wrapped horizontal row.
 +   Rules are scoped to .bt-rail so the wide open column (.bt-side) is untouched. */
 +@media (max-width:767px){
-+:root{--bt-mb-bar:60px}
++:root{--bt-mb-bar:calc(61px + env(safe-area-inset-bottom,0px))}
 +.bt-rail .bt-row{width:44px;height:44px;min-height:44px;border-radius:14px}
 +.bt-rail-top .bt-round,.bt-leftcol-foot-rail>:is(.bt-round,.bt-account),.bt-leftcol-foot-rail .bt-you{width:44px;height:44px;flex:none}
 +.bt-rail-top .bt-round svg,.bt-leftcol-foot-rail>:is(.bt-round,.bt-account) svg{width:18px;height:18px}
 +.bt-rail .bt-agent{width:44px}
 +.bt-rail .bt-agent-ava{width:32px;height:32px}
-+.bt-rail .bt-list{flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:clip;align-items:center;padding-bottom:72px}
++.bt-rail .bt-list{flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:clip;align-items:center;padding-bottom:calc(72px + env(safe-area-inset-bottom,0px))}
 +.bt-rail .bt-mark{min-width:0}
 +/* Horizontal shrink/clip is mobile-only: on wide screens the side column and
 +   session rows keep their pristine box geometry (see review P2-2). */
@@ -107,16 +107,16 @@ index 1495fac..de9ada0 100644
 +   is the only bottom chrome. Geometry only — no React node is moved at
 +   runtime. */
 +.bt-rail .bt-leftcol-foot-rail{position:fixed;left:0;right:0;bottom:0;width:100%;flex-direction:row;flex-wrap:nowrap;justify-content:space-around;align-items:center;gap:6px;padding:8px 12px calc(8px + env(safe-area-inset-bottom,0px));box-sizing:border-box;background:var(--bt-sidebar);border-top:.5px solid var(--bt-line);z-index:26;flex:none}
-+/* Hide the host's native mobile tab row only when our own fixed bar is present
-+   (rail/drawer). hidden unmounts the column and its bar, so the native row must
-+   stay as the fallback navigation. Use the host semantic attribute, not the
-+   per-build class hash, which drifts between packaging runs. */
++/* Hide the host's native mobile tab row in rail/drawer so our own rail bar is
++   the only bottom chrome; hidden unmounts the column and its bar, so the native
++   row must stay as the fallback navigation. Use the host semantic attribute,
++   not the per-build class hash, which drifts between packaging runs. */
 +:root[data-bt-sidebar=rail] [data-shell-nav],:root[data-bt-sidebar=drawer] [data-shell-nav]{display:none}
-+/* The fixed bottom bar spans the full width, so the chat composer and message
-+   log on the sibling surface must sit above it in rail/drawer states. hidden
-+   unmounts the column and has no bar, so it keeps the default footing. */
-+:root[data-bt-sidebar=rail] [data-bt-center],:root[data-bt-sidebar=drawer] [data-bt-center]{padding-bottom:var(--bt-mb-bar)}
-+:root[data-bt-sidebar=rail] [data-bt-scroll],:root[data-bt-sidebar=drawer] [data-bt-scroll]{padding-bottom:calc(116px + var(--bt-mb-bar))}
++/* The fixed full-width bar only exists in rail. In drawer the wide sidebar is
++   a mask drawer covering the center column, so no center/scroll footing is
++   needed there; hidden unmounts the column and has no bar either. */
++:root[data-bt-sidebar=rail] [data-bt-center]{padding-bottom:var(--bt-mb-bar)}
++:root[data-bt-sidebar=rail] [data-bt-scroll]{padding-bottom:calc(116px + var(--bt-mb-bar))}
 +}
  /* One quiet style for every rail button: the avatars are the rail's subject. */
  .bt-rail-top>.bt-round,.bt-leftcol-foot-rail>:is(.bt-round,.bt-account){border:0;background:transparent;color:var(--bt-ink-2)}
