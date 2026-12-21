@@ -44,6 +44,8 @@ test('未运行在隔离 profile（默认 ~/.dsh）→ 不放行', () => {
   assert.equal(evaluateBypass({ env: makeEnv({ DSH_HOME: '/Users/mavis/.dsh' }), host: LOOPBACK_HOST }), false);
   // 默认 home 带尾斜杠 / 反斜杠规范化后仍视为默认 → 不放行
   assert.equal(evaluateBypass({ env: makeEnv({ DSH_HOME: '/Users/mavis/.dsh/' }), host: LOOPBACK_HOST }), false);
+  // 含 .. 解析后解析到默认 ~/.dsh → 仍视为默认 → 不放行
+  assert.equal(evaluateBypass({ env: makeEnv({ DSH_HOME: '/Users/mavis/.dsh/../.dsh' }), host: LOOPBACK_HOST }), false);
 });
 
 test('DSH_HOME 指向隔离目录（带尾斜杠）→ 视为隔离', () => {
@@ -54,6 +56,22 @@ test('非回环绑定地址 → 不放行', () => {
   assert.equal(evaluateBypass({ env: makeEnv(), host: '10.0.0.1' }), false);
   assert.equal(evaluateBypass({ env: makeEnv(), host: '192.168.1.1' }), false);
   assert.equal(evaluateBypass({ env: makeEnv(), host: '::ffff:10.0.0.1' }), false);
+});
+
+test('伪装成 IP 的域名 / 非法 IP 段 → 严格拒绝', () => {
+  assert.equal(isLoopbackBindHost('127.example.invalid'), false);
+  assert.equal(isLoopbackBindHost('127.1.2.999'), false);
+  assert.equal(isLoopbackBindHost('127.1'), false);
+  assert.equal(isLoopbackBindHost('127.0.0.1.1'), false);
+  assert.equal(isLoopbackBindHost('256.1.1.1'), false);
+  assert.equal(evaluateBypass({ env: makeEnv(), host: '127.example.invalid' }), false);
+  assert.equal(evaluateBypass({ env: makeEnv(), host: '127.1.2.999' }), false);
+});
+
+test('合法回环地址 → 放行', () => {
+  assert.equal(isLoopbackBindHost('127.0.0.255'), true);
+  assert.equal(isLoopbackBindHost('127.255.255.254'), true);
+  assert.equal(isLoopbackBindHost('::ffff:127.0.0.1'), true);
 });
 
 test('通配 / 缺失 / 非法绑定地址 → fail-closed', () => {
