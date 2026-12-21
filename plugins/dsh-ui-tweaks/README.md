@@ -16,6 +16,11 @@ DSH Web 页面精修插件（joy 2026-12-14 需求），纯客户端注入、零
    keepalive（check_dsh_web.sh，3s 巡检）自动拉起 -> 前端「正在重启，等待守护拉起…」+ 计时 +
    可取消 -> 轮询 /status（先见宕机、再见无 scheduled 的新进程签名，连续 2 次）-> 宽限 3s ->
    自动刷新页面 -> 新页面 toast「DS Bot 已重启完成」。
+3. 窄视口 rail 侧栏瘦身（手机 / 窄窗口 <768px）：宿主 rail 态顶/底圆形按钮 56px 竖向堆叠，
+   挤占会话列表纵向空间。把 rail 内按钮收小到 40px、底部次级入口由竖向堆叠改为横向两列排布，
+   会话列表占满中间剩余高度并独立纵向滚动。规则全部限定 `.bt-rail` 前缀并包在
+   `@media (max-width:767px)` 内，桌面 open 态（`.bt-side`，无 `.bt-rail`）选择器不命中、零影响；
+   不隐藏、不移除、不搬移任何宿主原生节点，不改宿主 RAIL_WIDTH / frameLayout 布局计算。
 
 ## 安全边界
 
@@ -27,6 +32,8 @@ DSH Web 页面精修插件（joy 2026-12-14 需求），纯客户端注入、零
 - 重启接口仅 POST + 同源鉴权（沿用宿主 required 规则，未登录 403）。
 - mini-board 侧栏不注入任何重启入口（红线见 dsh-mini-board/test/regression.test.mjs）；
   本插件重启入口仅出现在账户菜单。
+- 窄视口 CSS 仅以 `.bt-rail` 为前缀、包在 767px media 内；不 `removeChild`、不搬移 React 管理的
+  原生 DOM 节点，桌面 open 态几何（顶条 52px、列表宽度）保持不变。
 
 ## 安装
 

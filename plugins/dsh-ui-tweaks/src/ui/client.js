@@ -18,6 +18,12 @@
  *   观察到「先宕机、后以无 scheduled 的新进程签名恢复」连续 2 次 -> 宽限 3s -> location.reload() ->
  *   新页面加载见 sessionStorage 标记 -> 清除并 toast「已重启完成」。
  *
+ * 功能 3 —— 窄视口 rail 侧栏瘦身（手机/窄窗口 <768px）：
+ *   实测 390px 视口宿主落 rail 态（.bt-side.bt-rail），顶/底圆形按钮 56px 竖向堆叠，
+ *   会话/头像列表仅剩约 265px 高。窄视口下把 rail 内按钮收到 40px、底部次级入口横向两列，
+ *   列表占满中间剩余高度独立纵向滚动。规则全部限定 .bt-rail 前缀并包在 767px media 内，
+ *   桌面 open 态（.bt-side）不命中；不隐藏/不移除原生产节点，不改 RAIL_WIDTH。
+ *
  * React 安全红线（与 dsh-autonomous-btn 同款纪律）：
  *  - 菜单项幂等插入（data-uit-restart 标记），不 remove/不搬移任何原生产节点；
  *  - 关闭账户菜单用与「回复代理」同款手法：向 body 派发 mousedown 触发原生 useDismiss；
@@ -220,6 +226,21 @@ window.__ModuleLoader__.load({
         '@keyframes dsh-uit-fade{from{opacity:0}}',
         '@keyframes dsh-uit-rise{from{opacity:0;translate:0 10px;scale:.97}}',
         '.dsh-uit-toast{position:fixed;left:50%;bottom:32px;transform:translateX(-50%);z-index:100001;background:var(--bt-card,#fff);color:var(--bt-ink,#18181b);border:.5px solid var(--bt-line-2,rgba(0,0,0,.12));border-radius:10px;box-shadow:0 6px 24px rgba(0,0,0,.16);padding:8px 16px;font-size:13px;line-height:18px;animation:dsh-uit-fade .2s ease-out}',
+        // 功能 3 —— 窄视口 rail 侧栏瘦身（手机/窄窗口 <768px）。
+        // 仅命中 rail 态（.bt-rail），桌面 open 态（.bt-side，无 .bt-rail）不命中；
+        // 不隐藏、不移除任何原生产节点，不改 rail 宽度（RAIL_WIDTH 由宿主 frameLayout 驱动）。
+        '@media (max-width:767px){',
+        '  .bt-rail .bt-rail-top .bt-round,',
+        '  .bt-rail .bt-leftcol-foot-rail > :is(.bt-round,.bt-account){width:40px;height:40px;flex:none}',
+        '  .bt-rail .bt-rail-top .bt-round svg,',
+        '  .bt-rail .bt-leftcol-foot-rail > :is(.bt-round,.bt-account) svg{width:18px;height:18px}',
+        '  .bt-rail .bt-rail-top{gap:6px;padding-bottom:6px}',
+        '  /* 底部次级入口由竖向堆叠改为横向两列排布，把纵向高度让给列表 */',
+        '  .bt-rail .bt-leftcol-foot-rail{flex-direction:row;flex-wrap:wrap;justify-content:center;gap:6px}',
+        '  /* 列表占满中间剩余高度，独立纵向滚动，隐藏 rail 滚动条 */',
+        '  .bt-rail .bt-list{flex:1 1 auto;min-height:0;overflow-y:auto;scrollbar-width:none}',
+        '  .bt-rail .bt-list::-webkit-scrollbar{display:none}',
+        '}'
       ]
       const style = el('style', { id: STYLE_ID })
       style.textContent = rules.join('')
