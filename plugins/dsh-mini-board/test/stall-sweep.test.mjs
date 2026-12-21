@@ -598,3 +598,19 @@ test('卸载后挂起名册查询返回：不写盘、不回收、不派发主�
   assert.equal(task.groupId, 'g-uni', '卸载后不得清空群绑定');
   assert.equal(calls.length, 0, '卸载后不得派发主管唤醒');
 });
+
+test('卸载后回收循环中止：剩余孤儿 doing 不被回收到 todo', async () => {
+  const calls = [];
+  const { api, effectDisposers } = setup({ dispatchCalls: calls });
+  api.store.tasks.push(makeTask({ id: 't-o1', status: 'doing' }));
+  api.store.tasks.push(makeTask({ id: 't-o2', status: 'doing' }));
+
+  // 巡检到达回收阶段前插件已卸载：失效标志在循环头与板门锁回调内双重核对，
+  // 剩余孤儿不得再被回收写盘、不得派发唤醒。
+  for (const d of effectDisposers) d();
+  await api.runMaintenanceSweep();
+
+  assert.equal(api.store.get('t-o1').status, 'doing', '卸载后首个孤儿不得回收');
+  assert.equal(api.store.get('t-o2').status, 'doing', '卸载后剩余孤儿不得回收');
+  assert.equal(calls.length, 0, '卸载后不得派发主管唤醒');
+});

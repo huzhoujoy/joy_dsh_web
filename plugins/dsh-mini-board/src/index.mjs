@@ -1260,9 +1260,11 @@ export function apply(ctx, userConfig = {}) {
               return rec && !reboundIds.has(t.id) && (rec.state === 'orphan' || rec.state === 'missing');
             });
             for (const orphan of orphans) {
+              if (disposed) return; // 卸载后中止回收，剩余孤儿不再写盘
               const rec = roomState.get(orphan.id) || {};
               try {
                 await withBoardGate((checkDoing) => {
+                  if (disposed) return; // 等锁期间卸载：回调内再核，不写盘、不回收
                   const fresh = store.get(orphan.id);
                   if (!fresh || fresh.status !== 'doing') return; // 已被其他流程改走
                   // 等锁期间换绑 / 解绑 / 新绑：放弃回收（与阶段二同一比较口径）。
