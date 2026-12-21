@@ -246,6 +246,26 @@ export function apply(ctx, userConfig = {}) {
     try { process.stdout.write('[dsh-mini-board][sweep] ' + prefix + ' ' + text + '\n'); } catch { /* best effort */ }
   }
 
+  // 预留分类（停摆唤醒复核用），区分真实在途 / 退避 / 结果不明 / 隔离熔断，避免把全部磁盘
+  // 预留都当成活跃任务而永久切断兜底唤醒，也不盲目忽略确认不明的预留。
+  //  - pending：真实在途（reserved/creating/sending）、退避等待（nextRetryAt 未到期）、
+  //    结果不明（ensureAmbiguous）——保守抑制主管兜底唤醒，避免与补位/重试抢跑；
+  //  - isolated：隔离 / 熔断保持（quarantined / circuitBreakHold）——待人工或原键接管，
+  //    不静默阻断兜底唤醒，单独上送告警。
+  // 已释放、字段残缺、未知 phase 的预留不计入在途。
+  function classifyReservations(list, now) {
+    const pending = [];
+    const isolated = [];
+    for (const r of Array.isArray(list) ? list : []) {
+      if (!r || typeof r !== 'object') continue;
+      if (r.quarantined === true || r.circuitBreakHold === true) { isolated.push(r); continue; }
+      if (r.nextRetryAt > now || r.ensureAmbiguous === true) { pending.push(r); continue; }
+      const phase = r.phase || r.status; // 兼容历史持久化条目使用 status 字段
+      if (phase === 'reserved' || phase === 'creating' || phase === 'sending') pending.push(r);
+    }
+    return { pending, isolated };
+  }
+
   // P0 修复（2026-12-13）：Cordis 严格 ctx Proxy 在未注入 dsh 服务时，直接读取
   // dsh 属性会立即抛 cannot get property "dsh" without inject（现网建群 400 的
   // 直接根因）。因此绝不裸读：dsh 一律经 ctx.inject(['dsh'], …) 懒注入持有，
@@ -287,6 +307,8 @@ export function apply(ctx, userConfig = {}) {
   // 主管 antigravity，避免每轮巡检重复派发骚扰；记录上次唤醒时间戳（内存态，重启归零）。
   const STALL_WAKE_COOLDOWN_MS = 30 * 60 * 1000;
   let lastStallWakeAt = 0;
+  // 上一轮疯狂态判定结果：仅状态翻转时上送一条日志，避免每轮巡检刷屏。
+  let lastCrazyLogged = null;
   if (typeof ctx?.inject === 'function') {
     try {
       ctx.inject(['dsBotRoster'], (scope) => {
@@ -1105,27 +1127,43 @@ export function apply(ctx, userConfig = {}) {
       // 停摆与否以宿主权威名册的群活动状态为准（active/idle/missing/unknown），不靠看板快照推断；
       // 任一状态无法确认（unknown）→ 本轮整体跳过唤醒与回收。plan 缓存区不计入停摆未完成。
       try {
-        if (humanStatusWatcher.isCrazy()) {
+        const crazyNow = humanStatusWatcher.isCrazy();
+        if (lastCrazyLogged !== crazyNow) {
+          sweepStdoutWrite('crazy-state', crazyNow ? '进入疯狂态' : '退出疯狂态');
+          lastCrazyLogged = crazyNow;
+        }
+        if (crazyNow) {
           const doingTasks = store.tasks.filter((t) => t.status === 'doing');
           const roomState = new Map(); // taskId -> active/idle/missing/orphan/unknown
           let inconclusive = false;
           // 启动宽限：进程恢复后前 N 轮 / 时间窗内名册尚未就绪；宽限内不主动唤醒，到期复查。
-          const inGrace = (Date.now() - bootAt < STALL_GRACE_MS) && (sweepRunCount <= STALL_GRACE_MAX_RUNS);
-          sweepStdoutWrite('crazy-enter', 'doing=' + doingTasks.length + (inGrace ? ' [启动宽限内]' : ' [宽限外]'));
+          const bootNow = Date.now();
+          const inGrace = (bootNow - bootAt < STALL_GRACE_MS) && (sweepRunCount <= STALL_GRACE_MAX_RUNS);
+          sweepStdoutWrite('crazy-enter', 'doing=' + doingTasks.length + ' run=' + sweepRunCount + (inGrace ? ' [启动宽限内]' : ' [宽限外]'));
           for (const task of doingTasks) {
             if (!hasRealGroup(task)) { roomState.set(task.id, 'orphan'); continue; }
             const state = await resolveRoomActive(task.groupId);
             roomState.set(task.id, state);
             if (state === 'unknown') { inconclusive = true; break; }
           }
+          // 快照竞态复核：循环查名册期间可能新增 doing、换绑群或恢复中的工作。判定前重读最新
+          // 任务面，对本轮快照外新增的 doing 补查名册（宿主调用保持在看板写锁外，与既有口径一致）。
+          const latestDoing = store.tasks.filter((t) => t.status === 'doing');
+          for (const task of latestDoing) {
+            if (roomState.has(task.id)) continue;
+            if (!hasRealGroup(task)) { roomState.set(task.id, 'orphan'); continue; }
+            const state = await resolveRoomActive(task.groupId);
+            roomState.set(task.id, state);
+            if (state === 'unknown') inconclusive = true;
+          }
           if (inconclusive) {
-            const graceTag = inGrace ? '启动宽限内' : '宽限外';
+            const graceTag = inGrace ? '启动宽限内' : '宽限外：宽限已过仍无法确认，下一轮复查';
             note('warn', '停摆巡检：群活动状态无法确认，本轮跳过唤醒与孤儿回收');
-            sweepStdoutWrite('inconclusive', graceTag + ' doing=' + doingTasks.length + ' 状态无法确认，跳过唤醒与回收');
+            sweepStdoutWrite('inconclusive', graceTag + ' doing=' + latestDoing.length + ' 状态无法确认，跳过唤醒与回收');
           } else {
             // a) 孤儿回收：无真实群或群已丢失。锁内重验存在性 / 状态 / 真实群 / 在途预留，
             //    避免与并发准入、预留驱动、手动改态相互覆盖。
-            const orphans = doingTasks.filter((t) => {
+            const orphans = latestDoing.filter((t) => {
               const s = roomState.get(t.id);
               return s === 'orphan' || s === 'missing';
             });
@@ -1153,23 +1191,46 @@ export function apply(ctx, userConfig = {}) {
               }
             }
             // b) 停摆判定：在跑 = 宿主确认 active；idle/missing/orphan 都不计在跑。
-            const activeDoing = doingTasks.filter((t) => roomState.get(t.id) === 'active');
+            const activeDoing = latestDoing.filter((t) => roomState.get(t.id) === 'active');
             const unfinished = store.tasks.filter((t) => t.status === 'todo' || t.status === 'doing');
-            // 唤醒前复核：无活跃 doing（activeDoing=0）、无在途派发（磁盘预留为空）、无恢复中工作
-            // （宿主 active 即 live work；idle/missing/orphan 代表无 live work）。任一不满足则本轮不唤醒。
+            // 唤醒前复核：无活跃 doing（activeDoing=0）、无在途派发、无恢复中工作（宿主 active
+            // 即 live work；idle/missing/orphan 代表无 live work）。任一不满足则本轮不唤醒。
+            // 预留按权威状态分类：在途/退避/不明（pending）抑制唤醒；隔离/熔断（isolated）
+            // 不静默阻断兜底，单独告警。优先调度器内存权威态，不可用时降级磁盘条目同口径分类。
             let pendingReservations = [];
+            let isolatedReservations = [];
             let reservationReadFailed = false;
             try {
-              pendingReservations = reservationStore.read();
+              // 磁盘持久化镜像先读：损坏/非数组直接 fail-closed。内存权威态与磁盘按 taskId 合并，
+              // 内存优先；任一来源不可用不影响另一来源分类。
+              const diskReservations = reservationStore.read();
+              let memReservations = [];
+              if (typeof crazyDispatcher.getReservations === 'function') {
+                memReservations = crazyDispatcher.getReservations();
+              }
+              const byId = new Map();
+              for (const r of [...diskReservations, ...memReservations]) {
+                if (r && r.taskId) byId.set(r.taskId, r);
+              }
+              const classified = classifyReservations([...byId.values()], Date.now());
+              pendingReservations = classified.pending;
+              isolatedReservations = classified.isolated;
             } catch (err) {
               reservationReadFailed = true;
               note('warn', '停摆巡检：在途预留读取失败，本轮保守不唤醒：' + (err instanceof Error ? err.message : String(err)));
               sweepStdoutWrite('reservation-read-fail', '在途预留读取失败，保守不唤醒');
             }
-            sweepStdoutWrite('stall-state', 'activeDoing=' + activeDoing.length + ' unfinished=' + unfinished.length + ' pendingReservation=' + pendingReservations.length + (reservationReadFailed ? ' [预留读取失败]' : ''));
-            if (reservationReadFailed || pendingReservations.length > 0) {
-              sweepStdoutWrite('pending-reservation', '在途派发或预留读取未决，等待调度器补位，本轮不唤醒主管');
+            sweepStdoutWrite('stall-state', 'activeDoing=' + activeDoing.length + ' unfinished=' + unfinished.length
+              + ' pendingReservation=' + pendingReservations.length + ' isolatedReservation=' + isolatedReservations.length
+              + (reservationReadFailed ? ' [预留读取失败]' : ''));
+            if (reservationReadFailed) {
+              sweepStdoutWrite('pending-reservation', '预留读取未决，保守等待调度器补位，本轮不唤醒主管');
+            } else if (pendingReservations.length > 0) {
+              sweepStdoutWrite('pending-reservation', '在途派发/退避/结果不明预留 ' + pendingReservations.length + ' 条，等待调度器补位，本轮不唤醒主管');
             } else if (activeDoing.length === 0 && unfinished.length > 0) {
+              if (isolatedReservations.length > 0) {
+                sweepStdoutWrite('isolated-reservation', '隔离/熔断预留 ' + isolatedReservations.length + ' 条待人工/原键接管，纳入兜底跟进，不静默阻断');
+              }
               const now = Date.now();
               if (now - lastStallWakeAt >= STALL_WAKE_COOLDOWN_MS) {
                 const dsh = getDshService();
@@ -1194,12 +1255,16 @@ export function apply(ctx, userConfig = {}) {
                   note('warn', '停摆唤醒：宿主派发不可用，本轮跳过（未完成 ' + unfinished.length + ' 个）');
                   sweepStdoutWrite('dispatch-unavailable', '宿主派发不可用，本轮跳过（未完成 ' + unfinished.length + ' 个）');
                 }
+              } else {
+                const remainMs = Math.max(0, STALL_WAKE_COOLDOWN_MS - (now - lastStallWakeAt));
+                sweepStdoutWrite('cooldown-skip', '冷却中（剩余约 ' + Math.ceil(remainMs / 1000) + 's），本轮不唤醒主管');
               }
             }
           }
         }
       } catch (err) {
         note('warn', '停摆巡检阶段失败：' + (err instanceof Error ? err.message : String(err)));
+        sweepStdoutWrite('sweep-error', '停摆巡检阶段失败：' + (err instanceof Error ? err.message : String(err)));
       }
     } finally {
       sweeping = false;

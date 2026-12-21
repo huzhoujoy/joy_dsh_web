@@ -34,7 +34,7 @@ function tmpDir(prefix) {
  * @param {{resolve?: Function}} [opts.hangResolver] 悬挂 Promise 的 resolver 容器
  * @param {Array} [opts.dispatchCalls] 派发调用收集数组
  */
-function setup({ roomStates, roomThrow = false, roomHang = false, hangResolver = null, dispatchCalls = [] } = {}) {
+function setup({ roomStates, roomThrow = false, roomHang = false, hangResolver = null, dispatchCalls = [], onQuery = null } = {}) {
   const dir = tmpDir('mb-stall-');
   const dataFile = path.join(dir, 'tasks.json');
   const statusFile = path.join(dir, 'human-status.json');
@@ -45,6 +45,7 @@ function setup({ roomStates, roomThrow = false, roomHang = false, hangResolver =
 
   const roster = {
     async getRoomState(groupId) {
+      if (typeof onQuery === 'function') onQuery(groupId);
       if (roomHang) return new Promise((resolve) => { if (hangResolver) hangResolver.resolve = resolve; });
       if (roomThrow) throw new Error('roster unavailable');
       const state = roomStates?.get(groupId);
@@ -265,5 +266,63 @@ test('在途预留快照损坏时，保守不唤醒并告警', async () => {
   await api.runMaintenanceSweep();
 
   assert.equal(calls.length, 0, '预留快照损坏不得误唤醒');
+  for (const d of effectDisposers) d();
+});
+
+test('隔离/熔断预留不静默阻断兜底唤醒（单独上送告警）', async () => {
+  const calls = [];
+  const roomStates = new Map([['g-idle', { status: 'present', room: { active: false } }]]);
+  const { api, effectDisposers, dir } = setup({ roomStates, dispatchCalls: calls });
+  // 隔离与熔断保持条目：属待人工/原键接管，不计在途派发，不得永久抑制主管兜底唤醒。
+  fs.writeFileSync(path.join(dir, 'crazy-reservations.json'), JSON.stringify([
+    { taskId: 't-q', phase: 'creating', quarantined: true, quarantine: { code: 'quarantine' } },
+    { taskId: 't-b', phase: 'creating', circuitBreakHold: true },
+  ]));
+  api.store.tasks.push(makeTask({ id: 't-idle', status: 'doing', groupId: 'g-idle', group: { id: 'g-idle' } }));
+  api.store.tasks.push(makeTask({ id: 't-todo', status: 'todo' }));
+
+  await api.runMaintenanceSweep();
+
+  assert.equal(calls.length, 1, '隔离/熔断预留不得永久抑制主管兜底唤醒');
+  for (const d of effectDisposers) d();
+});
+
+test('退避等待与结果不明预留保守阻断唤醒', async () => {
+  const calls = [];
+  const roomStates = new Map([['g-idle', { status: 'present', room: { active: false } }]]);
+  const { api, effectDisposers, dir } = setup({ roomStates, dispatchCalls: calls });
+  fs.writeFileSync(path.join(dir, 'crazy-reservations.json'), JSON.stringify([
+    { taskId: 't-back', phase: 'reserved', nextRetryAt: Date.now() + 60_000 },
+    { taskId: 't-amb', phase: 'creating', ensureAmbiguous: true },
+  ]));
+  api.store.tasks.push(makeTask({ id: 't-idle', status: 'doing', groupId: 'g-idle', group: { id: 'g-idle' } }));
+  api.store.tasks.push(makeTask({ id: 't-todo', status: 'todo' }));
+
+  await api.runMaintenanceSweep();
+
+  assert.equal(calls.length, 0, '退避/不明预留应保守抑制唤醒');
+  for (const d of effectDisposers) d();
+});
+
+test('巡检期间新增 active doing 群：判定前重读复核，不误唤醒', async () => {
+  const calls = [];
+  const roomStates = new Map([
+    ['g-idle', { status: 'present', room: { active: false } }],
+    ['g-late', { status: 'present', room: { active: true } }],
+  ]);
+  const { api, effectDisposers } = setup({
+    roomStates, dispatchCalls: calls,
+    onQuery: () => {
+      // 首轮快照外：名册被查询时新加入一个在跑 doing（模拟巡检期间新增 / 恢复中工作）。
+      if (!api.store.get('t-late')) {
+        api.store.tasks.push(makeTask({ id: 't-late', status: 'doing', groupId: 'g-late', group: { id: 'g-late' } }));
+      }
+    },
+  });
+  api.store.tasks.push(makeTask({ id: 't-idle', status: 'doing', groupId: 'g-idle', group: { id: 'g-idle' } }));
+
+  await api.runMaintenanceSweep();
+
+  assert.equal(calls.length, 0, '快照外新增的 active doing 应被复核识别，不得误唤醒主管');
   for (const d of effectDisposers) d();
 });
