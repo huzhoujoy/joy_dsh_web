@@ -22,7 +22,7 @@ set -u
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
-ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
+ROOT=$(cd "$SCRIPT_DIR/.." && pwd -P)
 
 PORT="${DSH_WEB_PORT:-8328}"
 ACTION="restart"
@@ -34,7 +34,12 @@ while [ $# -gt 0 ]; do
   case "$1" in
     start|stop|restart|status) ACTION="$1" ;;
     --force) FORCE=1 ;;
-    --port) PORT="$2"; shift ;;
+    --port)
+      if [ $# -lt 2 ] || [ -z "$2" ]; then
+        echo "--port 缺少端口号" >&2
+        exit 2
+      fi
+      PORT="$2"; shift ;;
     --port=*) PORT="${1#--port=}" ;;
     --) shift; EXTRA_ARGS="$*"; break ;;
     -h|--help)
@@ -43,6 +48,13 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+
+case "$PORT" in
+  ''|*[!0-9]*)
+    echo "非法端口号: ${PORT}" >&2
+    exit 2
+    ;;
+esac
 
 DSH_HOME="${DSH_HOME:-$HOME/.dsh}"
 RUN_DIR="$DSH_HOME/run"
@@ -56,15 +68,29 @@ WEB_CMD_PAT='apps/cli/src/bin.ts web'
 
 log() { printf '[restart-web] %s\n' "$*"; }
 
+# 进程 cwd 是否位于本仓库根目录（或其子目录）下；按路径边界比较防止前缀碰撞。
+pid_in_root() {
+  pid="$1"
+  cwd=$(lsof -nP -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)
+  [ -n "$cwd" ] || return 1
+  cwd_real=$(cd "$cwd" 2>/dev/null && pwd -P) || return 1
+  case "$cwd_real" in
+    "$ROOT"|"$ROOT"/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 # 命令行是否属于本仓库 web 主进程（-ww 禁止 ps 截断，避免长命令误判）。
-# 仅认可 node 直接跑 bin.ts web；排除 sh/bash 包装的 start-web.sh 父进程。
+# 仅认可 node 直接跑本仓 bin.ts web；排除 sh/bash 包装与他仓实例（防止跨仓误杀）。
 is_web_pid() {
   pid="$1"
   [ -n "$pid" ] || return 1
   cmd=$(ps -ww -o command= -p "$pid" 2>/dev/null) || return 1
   case "$cmd" in
     *sh*start-web.sh*|*bash*start-web.sh*) return 1 ;;
-    *"$WEB_CMD_PAT"*) return 0 ;;
+    *"$ROOT/$WEB_CMD_PAT"*) return 0 ;;
+    *"/$WEB_CMD_PAT"*) return 1 ;;
+    *"$WEB_CMD_PAT"*) pid_in_root "$pid" ;;
     *) return 1 ;;
   esac
 }
@@ -165,15 +191,18 @@ start_web() {
   # shellcheck disable=SC2086
   nohup sh "$SCRIPT_DIR/start-web.sh" -- --no-open $EXTRA_ARGS >> "$logfile" 2>&1 &
 
-  # 健康轮询：端口监听且 HTTP 有响应（200/302/401/403/404 均视为服务已起，000 为未起）
+  # 健康轮询：端口监听且返回非 5xx 有效 HTTP 响应才视为就绪（000/空串/5xx 继续等待）。
   waited=0
+  last_code=""
   while [ "$waited" -lt "$HEALTH_TIMEOUT" ]; do
     sleep 1; waited=$((waited + 1))
     listener=$(port_listener)
     [ -z "$listener" ] && continue
     code=$(http_code)
+    last_code="$code"
     case "$code" in
       000|"") continue ;;
+      5[0-9][0-9]) continue ;;
       *)
         echo "$listener" > "$PID_FILE"
         log "就绪：PID ${listener}，HTTP ${code}（日志 ${logfile}）"
@@ -182,7 +211,11 @@ start_web() {
     esac
   done
 
-  log "健康检查 ${HEALTH_TIMEOUT}s 超时，详见 ${logfile}" >&2
+  if [ -n "$last_code" ]; then
+    log "健康检查 ${HEALTH_TIMEOUT}s 超时（最后 HTTP ${last_code}），详见 ${logfile}" >&2
+  else
+    log "健康检查 ${HEALTH_TIMEOUT}s 超时，详见 ${logfile}" >&2
+  fi
   return 1
 }
 
