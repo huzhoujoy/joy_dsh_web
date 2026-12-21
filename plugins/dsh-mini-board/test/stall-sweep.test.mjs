@@ -486,3 +486,63 @@ test('idle 群换绑 active 群：换绑中任务视为在跑，不误唤醒', a
   assert.equal(calls.length, 0, '换绑到活跃群的任务不得触发兜底唤醒');
   for (const d of effectDisposers) d();
 });
+
+test('任一孤儿重查 unknown：整轮跳过回收，其余孤儿不得被退回 todo', async () => {
+  const calls = [];
+  const roomStates = new Map([
+    ['g-a', { status: 'missing' }],
+    ['g-b', { status: 'missing' }],
+  ]);
+  let visitsA = 0;
+  const { api, effectDisposers } = setup({
+    roomStates, dispatchCalls: calls,
+    onQuery: (g) => {
+      if (g !== 'g-a') return;
+      visitsA++;
+      // 第二次（回收段锁外重查）g-a 已不可达 → unknown；g-b 仍 missing。
+      if (visitsA === 2) roomStates.delete('g-a');
+    },
+  });
+  api.store.tasks.push(makeTask({ id: 't-a', status: 'doing', groupId: 'g-a', group: { id: 'g-a' } }));
+  api.store.tasks.push(makeTask({ id: 't-b', status: 'doing', groupId: 'g-b', group: { id: 'g-b' } }));
+  api.store.tasks.push(makeTask({ id: 't-todo', status: 'todo' }));
+
+  await api.runMaintenanceSweep();
+
+  assert.equal(api.store.get('t-a').status, 'doing', 'g-a unknown 不得回收');
+  assert.equal(api.store.get('t-b').status, 'doing', 'g-b 同轮不得被回收：任一 unknown 整轮跳过回收');
+  assert.equal(calls.length, 0, 'unknown 整轮跳过，不得唤醒主管');
+  for (const d of effectDisposers) d();
+});
+
+test('第二次名册查询期间新增 active doing：未取得权威状态，保守跳过不唤醒', async () => {
+  const calls = [];
+  const roomStates = new Map([
+    ['g-idle', { status: 'present', room: { active: false } }],
+    ['g-missing', { status: 'missing' }],
+    ['g-late', { status: 'present', room: { active: true } }],
+  ]);
+  let visitsMissing = 0;
+  const { api, effectDisposers } = setup({
+    roomStates, dispatchCalls: calls,
+    onQuery: (g) => {
+      if (g !== 'g-missing') return;
+      visitsMissing++;
+      // 第二次（孤儿重查）期间新增一个在跑 doing，本轮快照与重查均未覆盖它的名册状态。
+      if (visitsMissing === 2 && !api.store.get('t-late')) {
+        api.store.tasks.push(makeTask({ id: 't-late', status: 'doing', groupId: 'g-late', group: { id: 'g-late' } }));
+      }
+    },
+  });
+  api.store.tasks.push(makeTask({ id: 't-idle', status: 'doing', groupId: 'g-idle', group: { id: 'g-idle' } }));
+  api.store.tasks.push(makeTask({ id: 't-orphan', status: 'doing', groupId: 'g-missing', group: { id: 'g-missing' } }));
+  api.store.tasks.push(makeTask({ id: 't-todo', status: 'todo' }));
+
+  await api.runMaintenanceSweep();
+
+  assert.equal(calls.length, 0, '最终 doing 集合存在未取得有效状态的任务，应保守跳过唤醒');
+  assert.equal(api.store.get('t-idle').status, 'doing', 'inconclusive 整轮跳过回收');
+  assert.equal(api.store.get('t-orphan').status, 'doing', 'inconclusive 整轮跳过回收');
+  assert.equal(api.store.get('t-late').status, 'doing', '查询期新增的在跑任务不得被回收');
+  for (const d of effectDisposers) d();
+});

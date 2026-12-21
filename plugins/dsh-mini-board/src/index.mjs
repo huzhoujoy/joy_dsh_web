@@ -1161,7 +1161,6 @@ export function apply(ctx, userConfig = {}) {
           lastCrazyLogged = crazyNow;
         }
         if (crazyNow) {
-          const doingTasks = store.tasks.filter((t) => t.status === 'doing');
           // taskId -> { state, groupId }：名册查询结果必须与查询当时绑定的 groupId 记录，
           // 回收前据此识别「查询期间换绑到新群」的竞态，避免把旧群的 missing 状态套用到新群。
           const roomState = new Map();
@@ -1169,66 +1168,69 @@ export function apply(ctx, userConfig = {}) {
           // 启动宽限：进程恢复后前 N 轮 / 时间窗内名册尚未就绪；宽限内不主动唤醒，到期复查。
           const bootNow = Date.now();
           const inGrace = (bootNow - bootAt < STALL_GRACE_MS) && (sweepRunCount <= STALL_GRACE_MAX_RUNS);
+          const doingTasks = store.tasks.filter((t) => t.status === 'doing');
           sweepStdoutWrite('crazy-enter', 'doing=' + doingTasks.length + ' run=' + sweepRunCount + (inGrace ? ' [启动宽限内]' : ' [宽限外]'));
-          for (const task of doingTasks) {
-            if (!hasRealGroup(task)) { roomState.set(task.id, { state: 'orphan', groupId: null }); continue; }
-            const state = await resolveRoomActive(task.groupId);
-            roomState.set(task.id, { state, groupId: task.groupId });
-            if (state === 'unknown') { inconclusive = true; break; }
-          }
-          // 快照竞态复核：循环查名册期间可能新增 doing、换绑群或恢复中的工作。判定前重读最新
-          // 任务面，对本轮快照外新增的 doing 补查名册（宿主调用保持在看板写锁外，与既有口径一致）。
-          const latestDoing = store.tasks.filter((t) => t.status === 'doing');
-          for (const task of latestDoing) {
-            if (roomState.has(task.id)) continue;
-            if (!hasRealGroup(task)) { roomState.set(task.id, { state: 'orphan', groupId: null }); continue; }
+
+          // 阶段一（查询，写锁外）：先查快照面，再补查快照外新增；orphan/missing 候选锁外重查一次
+          // 最新名册。本阶段只读名册与看板状态，不写回任何任务。
+          const ensureState = async (task) => {
+            if (roomState.has(task.id)) return;
+            if (!hasRealGroup(task)) { roomState.set(task.id, { state: 'orphan', groupId: null }); return; }
             const state = await resolveRoomActive(task.groupId);
             roomState.set(task.id, { state, groupId: task.groupId });
             if (state === 'unknown') inconclusive = true;
+          };
+          for (const task of doingTasks) await ensureState(task);
+          const latestDoing = store.tasks.filter((t) => t.status === 'doing');
+          for (const task of latestDoing) await ensureState(task);
+          // 孤儿候选锁外重查（第二次查询）：回写最新名册状态；任一 unknown → inconclusive，
+          // 汇总后统一进入阶段三判定，不在重查途中先回收其他任务。
+          for (const orphan of latestDoing) {
+            const rec = roomState.get(orphan.id);
+            if (!rec || !(rec.state === 'orphan' || rec.state === 'missing')) continue;
+            const preFresh = store.get(orphan.id);
+            if (!preFresh || preFresh.status !== 'doing') continue;
+            if (!hasRealGroup(preFresh)) continue; // 原本无真实群：保持 orphan，不查名册
+            if (rec.groupId && preFresh.groupId !== rec.groupId) continue; // 换绑：阶段二判定
+            const recheck = await resolveRoomActive(preFresh.groupId);
+            roomState.set(orphan.id, { state: recheck, groupId: preFresh.groupId });
+            if (recheck === 'unknown') inconclusive = true;
+          }
+
+          // 阶段二（一致性核对，写入前，写锁外）：重读最终任务面，逐个核对有效、一致的查询结果。
+          // 无记录（查询期间新增、未取得权威状态）→ 保守跳过整轮；群绑定与记录不一致 → 换绑中。
+          const finalDoing = store.tasks.filter((t) => t.status === 'doing');
+          const reboundIds = new Set();
+          for (const t of finalDoing) {
+            const rec = roomState.get(t.id);
+            if (!rec) { inconclusive = true; continue; }
+            if (!hasRealGroup(t)) {
+              if (rec.groupId) reboundIds.add(t.id); // 解绑中间态：旧群状态不套用
+              continue;
+            }
+            if (rec.groupId && t.groupId !== rec.groupId) reboundIds.add(t.id); // 换绑中
           }
           if (inconclusive) {
             const graceTag = inGrace ? '启动宽限内' : '宽限外：宽限已过仍无法确认，下一轮复查';
             note('warn', '停摆巡检：群活动状态无法确认，本轮跳过唤醒与孤儿回收');
-            sweepStdoutWrite('inconclusive', graceTag + ' doing=' + latestDoing.length + ' 状态无法确认，跳过唤醒与回收');
+            sweepStdoutWrite('inconclusive', graceTag + ' doing=' + finalDoing.length + ' 状态无法确认，跳过唤醒与回收');
           } else {
-            // a) 孤儿回收：无真实群或群已丢失。回收前在锁外重验最新任务面与群一致性，
-            //    避免把旧群的 missing 状态套用给查询期间换绑到的新群；锁内再二次核对，
-            //    防止与并发准入、预留驱动、手动改态相互覆盖。
-            const orphans = latestDoing.filter((t) => {
+            // 阶段三（写入 / 决策）：一致性已在阶段二核对通过。孤儿回收在板门锁内二次核对后执行；
+            // 换绑中任务不回收。锁内核对防御并发准入、预留驱动、手动改态相互覆盖。
+            const orphans = finalDoing.filter((t) => {
               const rec = roomState.get(t.id);
-              return rec && (rec.state === 'orphan' || rec.state === 'missing');
+              return rec && !reboundIds.has(t.id) && (rec.state === 'orphan' || rec.state === 'missing');
             });
-            // 换绑中（查询期间 groupId 与记录不一致）的任务：既不套用旧群状态回收，也不计入停摆。
-            const reboundIds = new Set();
             for (const orphan of orphans) {
               const rec = roomState.get(orphan.id) || {};
               try {
-                // 锁外预核：最新任务面已无此单 / 非 doing，放弃回收。
-                const preFresh = store.get(orphan.id);
-                if (!preFresh || preFresh.status !== 'doing') continue;
-                // 换绑竞态：查询期间任务已换绑到新群（groupId 与记录不一致），或被解绑到中间态
-                // （记录有 groupId、现在为空）——旧群状态不能套用，本轮不回收，交由下一轮复核。
-                if (!hasRealGroup(preFresh)) {
-                  if (rec.groupId) { reboundIds.add(orphan.id); continue; } // 中间态：放弃回收
-                  // 原本就无真实群的 orphan：继续走回收（既有契约）。
-                } else if (rec.groupId && preFresh.groupId !== rec.groupId) {
-                  reboundIds.add(orphan.id); continue; // 换绑新群：放弃回收
-                }
-                // 锁外重查最新群活动状态；原本就无真实群的 orphan 不再查名册（groupId 为空）。
-                if (hasRealGroup(preFresh)) {
-                  const recheck = await resolveRoomActive(preFresh.groupId);
-                  // 回写最新名册状态：最终停摆判定必须用重查结果，不能沿用查询时的旧 missing 状态。
-                  roomState.set(orphan.id, { state: recheck, groupId: preFresh.groupId });
-                  if (recheck === 'unknown') { inconclusive = true; continue; } // 无法确认：整轮跳过
-                  if (recheck === 'active' || recheck === 'idle') continue;     // 在跑 / 停摆群：不回收
-                }
                 await withBoardGate((checkDoing) => {
                   const fresh = store.get(orphan.id);
                   if (!fresh || fresh.status !== 'doing') return; // 已被其他流程改走
                   // 等锁期间再次换绑 / 解绑：放弃回收；原本无真实群的 orphan 除外。
                   if (!hasRealGroup(fresh)) {
                     if (rec.groupId) return;
-                  } else if (fresh.groupId !== preFresh.groupId) return;
+                  } else if (rec.groupId && fresh.groupId !== rec.groupId) return;
                   checkDoing({ taskId: orphan.id, consumeReservation: false }); // 同单在途预留去重
                   // 回收回 todo 必须同时解绑旧群：否则 todo 仍带旧 groupId，自动准入只选
                   // 无真实群绑定的 todo，任务看似已回收、实际无法补位。
@@ -1243,17 +1245,6 @@ export function apply(ctx, userConfig = {}) {
               } catch (err) {
                 note('warn', '孤儿 doing 回收失败（任务 ' + orphan.id + '）：' + (err instanceof Error ? err.message : String(err)));
               }
-            }
-            // 回收段重查后若仍有无法确认（unknown）的群：整轮跳过唤醒与回收，
-            // 不能沿用查询时的旧状态进入停摆判定。
-            if (inconclusive) {
-              sweepStdoutWrite('inconclusive', '重查后群状态无法确认，本轮跳过唤醒与回收');
-            } else {
-            // 换绑一致性复核：查询期间 groupId 与记录不一致（含 idle 群换绑）的任务，
-            // 旧群状态不能套用，视为换绑中、计入在跑，不据此判停摆。
-            for (const t of latestDoing) {
-              const rec = roomState.get(t.id);
-              if (rec && rec.groupId && t.groupId && t.groupId !== rec.groupId) reboundIds.add(t.id);
             }
             // b) 停摆判定：在跑 = 宿主确认 active；idle/missing/orphan 都不计在跑。
             // 基于最新任务面重算在跑集合：已回收回 todo 的任务剔除；换绑中任务视为在跑。
@@ -1332,7 +1323,6 @@ export function apply(ctx, userConfig = {}) {
                 const remainMs = Math.max(0, STALL_WAKE_COOLDOWN_MS - (now - lastStallWakeAt));
                 sweepStdoutWrite('cooldown-skip', '冷却中（剩余约 ' + Math.ceil(remainMs / 1000) + 's），本轮不唤醒主管');
               }
-            }
             }
           }
         }
