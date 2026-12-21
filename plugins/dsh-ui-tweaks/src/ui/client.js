@@ -229,11 +229,14 @@ window.__ModuleLoader__.load({
 
     // 本标签页唯一标识：软锁归属判定用，避免卸载/取消时清掉其他标签持有的锁。
     const TAB_ID = String(Math.random()) + ':' + Date.now()
+    // 每次重启操作的唯一标识：锁按操作归属，旧流程等待响应期间另一标签拿到的新锁，
+    // 旧流程不得删除；服务端原子互斥仍以后端守卫为准（前端软锁仅近似）。
+    let activeOpId = null
     // 重启前宿主进程签名（pid / bootAt）：恢复判定据此识别「确实换了新进程」，而非旧进程存活。
     let prevBoot = { pid: null, bootAt: null }
 
-    function flagSet(lang, boot) {
-      try { sessionStorage.setItem(FLAG_KEY, JSON.stringify({ at: Date.now(), lang: lang, prevBoot: boot || prevBoot })) } catch (e) { /* ignore */ }
+    function flagSet(lang, boot, op) {
+      try { sessionStorage.setItem(FLAG_KEY, JSON.stringify({ at: Date.now(), lang: lang, prevBoot: boot || prevBoot, opId: op || activeOpId })) } catch (e) { /* ignore */ }
     }
     // 残留标记超过等待上限视为过期：避免服务未真正重启时手动刷新误报「已重启完成」。
     function flagRead() { try { const raw = sessionStorage.getItem(FLAG_KEY); if (!raw) return null; const o = JSON.parse(raw); if (!o || typeof o.at !== 'number' || Date.now() - o.at > LOCK_MAX_MS) return null; return o } catch (e) { return null } }
@@ -248,20 +251,25 @@ window.__ModuleLoader__.load({
       try {
         const held = lockRead()
         if (held && held.tab !== TAB_ID) return false // 他人持有未过期
-        const mine = { at: Date.now(), tab: TAB_ID }
+        const op = String(Math.random()) + ':' + Date.now()
+        const mine = { at: Date.now(), tab: TAB_ID, opId: op }
         localStorage.setItem(LOCK_KEY, JSON.stringify(mine))
         const back = lockRead()
-        if (back && back.tab !== TAB_ID) { // 复核：竞争中被他人抢占，不持锁
+        if (back && back.opId !== op) { // 复核：竞争中被他人抢占，不持锁
           return false
         }
+        activeOpId = op
         return true
       } catch (e) { return false }
     }
-    // 仅释放归属本标签的锁；他人锁保持不动。
-    function lockRelease() {
+    // 仅释放归属本次操作（opId 匹配）的锁；他人 / 新操作的锁保持不动。
+    // op 为空时回退到本标签 tab 匹配（插件卸载兜底）。
+    function lockRelease(op) {
       try {
         const held = lockRead()
-        if (held && held.tab === TAB_ID) localStorage.removeItem(LOCK_KEY)
+        if (!held) return
+        const mine = op || activeOpId
+        if (mine ? held.opId === mine : held.tab === TAB_ID) localStorage.removeItem(LOCK_KEY)
       } catch (e) { /* ignore */ }
     }
 
@@ -608,9 +616,12 @@ window.__ModuleLoader__.load({
       const fresh = status.scheduled === null && isNewProcess(prev, status.lastBoot)
       if (fresh) {
         flagClear()
-        // 重启已确认完成：跨标签互斥锁使命结束，无条件清除。刷新后新标签的归属标识
-        // 与重启前旧锁可能不一致，归属释放会清不掉而残留至过期，故这里直接移除。
-        try { localStorage.removeItem(LOCK_KEY) } catch (e) { /* ignore */ }
+        // 重启已确认完成：仅释放归属本次重启操作（opId 匹配）的锁。刷新后若另一标签已拿到
+        // 新操作的锁（opId 不同），保留新锁，旧流程不得删除。
+        try {
+          const held = lockRead()
+          if (!held || !pending.opId || held.opId === pending.opId) localStorage.removeItem(LOCK_KEY)
+        } catch (e) { /* ignore */ }
         toast(S(pending.lang).done, 5000)
       }
       // 未换新进程：保留 pending 标记，下次刷新继续复核；不释放他人持有的锁。

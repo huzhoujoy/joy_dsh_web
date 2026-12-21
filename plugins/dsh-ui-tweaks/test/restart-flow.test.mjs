@@ -522,20 +522,38 @@ test('轮询首轮即新进程（未观察宕机）也判恢复，不误超时',
   assert.ok(!overlay || !/超时/.test(overlay.textContent), '不得误报等待超时');
 });
 
-test('刷新复核确认新进程后：清除残留软锁（含重启前旧标签持有的锁）', async () => {
+test('刷新复核确认新进程后：仅释放归属本次操作（opId 匹配）的锁', async () => {
   const prev = { pid: 40195, bootAt: '2026-12-21T01:33:33.758Z' };
   const freshStatus = { ok: true, status: { enabled: true, mode: 'kill', restartsInWindow: { allowed: true }, scheduled: null, lastBoot: { pid: 40210, bootAt: '2026-12-21T02:10:00.000Z' } } };
   const env = buildEnv({
     statusQueue: [freshStatus],
     restartResp: { ok: true }, cancelResp: { ok: true },
   });
-  // 重启前旧标签持有的软锁（刷新后新标签归属标识与之不符）。
-  env.window.localStorage.setItem(LOCK_KEY, JSON.stringify({ at: Date.now(), tab: 'pre-reload-tab' }));
-  env.window.sessionStorage.setItem(PENDING_KEY, JSON.stringify({ at: Date.now(), lang: 'zh', prevBoot: prev }));
+  // 本次重启操作的锁：opId 与 pending 标记一致（刷新后新标签归属 tab 可能不同，仍按 opId 释放）。
+  env.window.localStorage.setItem(LOCK_KEY, JSON.stringify({ at: Date.now(), tab: 'pre-reload-tab', opId: 'op-old' }));
+  env.window.sessionStorage.setItem(PENDING_KEY, JSON.stringify({ at: Date.now(), lang: 'zh', prevBoot: prev, opId: 'op-old' }));
   env.mod.apply({ effect: () => () => {} });
   await new Promise((r) => setImmediate(r));
   await new Promise((r) => setImmediate(r));
 
   assert.equal(env.window.sessionStorage.getItem(PENDING_KEY), null, '新进程到位后清 pending');
-  assert.equal(env.window.localStorage.getItem(LOCK_KEY), null, '恢复成功后无条件清除残留软锁，不等 180s 过期');
+  assert.equal(env.window.localStorage.getItem(LOCK_KEY), null, '归属本次操作的锁被释放，不等 180s 过期');
+});
+
+test('恢复成功不删除另一标签新操作持有的锁（opId 不同）', async () => {
+  const prev = { pid: 40195, bootAt: '2026-12-21T01:33:33.758Z' };
+  const freshStatus = { ok: true, status: { enabled: true, mode: 'kill', restartsInWindow: { allowed: true }, scheduled: null, lastBoot: { pid: 40210, bootAt: '2026-12-21T02:10:00.000Z' } } };
+  const env = buildEnv({
+    statusQueue: [freshStatus],
+    restartResp: { ok: true }, cancelResp: { ok: true },
+  });
+  // 旧流程等待响应期间，另一标签已拿到新操作的锁（opId 不同）。
+  env.window.localStorage.setItem(LOCK_KEY, JSON.stringify({ at: Date.now(), tab: 'other-new', opId: 'op-new' }));
+  env.window.sessionStorage.setItem(PENDING_KEY, JSON.stringify({ at: Date.now(), lang: 'zh', prevBoot: prev, opId: 'op-old' }));
+  env.mod.apply({ effect: () => () => {} });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  const lock = JSON.parse(env.window.localStorage.getItem(LOCK_KEY));
+  assert.equal(lock.opId, 'op-new', '旧流程不得删除另一标签新操作持有的锁');
 });
