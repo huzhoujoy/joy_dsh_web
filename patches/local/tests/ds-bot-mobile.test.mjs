@@ -1,6 +1,9 @@
 /**
  * ds-bot@0.4.15 宿主补丁 —— U2 移动端完整布局回归测试。
  *
+ * 直接对入库的补丁产物（ds-bot@0.4.15.patch）断言，不再解包 6.8MB 的宿主
+ * 构建产物进 Git：解析 client.js 段，取上下文行与新增行合成待测源码。
+ *
  * 覆盖（第七轮验收要求）：
  *  1. 模型层：rail 宽度按视口感知收窄（≤767px → 56px，桌面保留 88px）；
  *  2. 全宽底部导航：窄视口 rail 态次级入口栏提升为 fixed 全宽横栏，覆盖 core 原生底栏；
@@ -16,8 +19,31 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 
-const REFERENCE = path.resolve(import.meta.dirname, '..', 'ds-bot@0.4.15', 'reference', 'client.js');
-const SRC = fs.readFileSync(REFERENCE, 'utf8');
+const PATCH = path.resolve(import.meta.dirname, '..', 'ds-bot@0.4.15.patch');
+
+/** 从补丁里解出 client.js 段：上下文行 + 新增行，剔除删除行与 diff 元信息。 */
+function extractClientJs(patchText) {
+  const lines = patchText.split('\n');
+  const out = [];
+  let inClient = false;
+  let seenClient = false;
+  for (const line of lines) {
+    if (line.startsWith('diff --git ')) {
+      if (seenClient) break; // 进入下一个文件段即结束
+      inClient = line.includes('a/client.js') && line.includes('b/client.js');
+      if (inClient) seenClient = true;
+      continue;
+    }
+    if (!inClient) continue;
+    if (line.startsWith('--- ') || line.startsWith('+++ ') || line.startsWith('@@')) continue;
+    if (line.startsWith('-')) continue; // 删除行不属于新源码
+    out.push(line.startsWith('+') ? line.slice(1) : line.slice(1));
+  }
+  return out.join('\n');
+}
+
+const SRC = extractClientJs(fs.readFileSync(PATCH, 'utf8'));
+assert.ok(SRC.includes('railWidthFor'), '补丁 client.js 段必须包含模型层改动');
 
 /** 抽 767px media 块：从 media 行到其闭合的顶层 '}' 行。 */
 function narrowMediaBlock(src) {
@@ -88,19 +114,36 @@ test('覆盖 core 原生移动底栏，避免双底栏重叠', () => {
   assert.match(block, /\.lmLv0q_navRow\{display:none\}/, 'core 原生底部导航须几何隐藏');
 });
 
-test('桌面回归：窄视口规则选择器限定 rail 作用域，open 态容器不被覆盖', () => {
+test('桌面回归：窄视口规则限定 rail/drawer 态作用域，open/hidden 容器不被覆盖', () => {
   const block = narrowMediaBlock(SRC);
-  const rules = block.split('}').map((r) => r.split('{')[0]).filter((s) => /\./.test(s));
+  const rules = block.split('}').map((r) => r.split('{')[0]).filter((s) => /\./.test(s) || /data-bt-sidebar/.test(s));
   // rail 作用域内允许出现的 rail 态类名（顶条 / 底栏 / 列表 / 行 / 头像 / 内层账户）。
   const railScoped = ['.bt-rail', '.bt-rail-top', '.bt-leftcol-foot-rail', '.bt-row', '.bt-list', '.bt-agent', '.bt-agent-ava', '.bt-you'];
+  // 态属性选择器同样把规则锁死在 rail/drawer：open/hidden 不命中。
+  const stateScoped = (group) => /data-bt-sidebar=(rail|drawer)/.test(group);
   for (const group of rules) {
     if (group.includes('.lmLv0q_navRow')) continue; // core 原生底栏隐藏，全局特例
     const clean = group.replace(/:(?:is|where|not)\([^)]*\)/g, '');
-    const scoped = railScoped.some((cls) => clean.includes(cls));
-    assert.ok(scoped, `选择器组 ${group.trim()} 必须限定 rail 作用域`);
+    const scoped = railScoped.some((cls) => clean.includes(cls)) || stateScoped(clean);
+    assert.ok(scoped, `选择器组 ${group.trim()} 必须限定 rail/drawer 态作用域`);
   }
+  // 避让规则不得落到 hidden 态：hidden 卸载侧栏、没有固定底栏。
+  assert.doesNotMatch(block, /data-bt-sidebar=hidden/, 'hidden 态不得追加底栏避让间距');
   assert.doesNotMatch(block, /\.bt-side-top/, '不得覆盖桌面 open 态顶条 .bt-side-top');
   assert.doesNotMatch(block, /\.bt-leftcol-foot(?![-\w])/, '不得覆盖桌面 open 态底栏 .bt-leftcol-foot');
+});
+
+test('模型层：侧栏解析态同步到根节点 dataset，供兄弟表面避让底栏', () => {
+  assert.match(SRC, /root2\.dataset\.btSidebar\s*=\s*mode/, 'TeamSidebar 必须把解析态写到 documentElement');
+  assert.match(SRC, /delete root2\.dataset\.btSidebar/, '卸载清理必须移除该 dataset 属性');
+});
+
+test('底栏避让：rail/drawer 态主区 composer 与消息日志上抬到底栏之上', () => {
+  const block = narrowMediaBlock(SRC);
+  assert.match(block, /:root\[data-bt-sidebar=(rail|drawer)\][^{]*\.lmLv0q_centerCol\{[^}]*padding-bottom:var\(--bt-mb-bar\)/, '主区中心列须留出底栏高度');
+  assert.match(block, /:root\[data-bt-sidebar=(rail|drawer)\][^{]*\.bt-exchange \.bt-dialog-foot\{[^}]*bottom:var\(--bt-mb-bar\)/, '交换区脚注须上抬到底栏之上');
+  assert.match(block, /:root\[data-bt-sidebar=(rail|drawer)\][^{]*\.bt-exchange \.bt-dialog-log\{[^}]*padding-bottom:calc\(116px \+ var\(--bt-mb-bar\)\)/, '消息日志底部须追加底栏高度');
+  assert.match(block, /:root\{--bt-mb-bar:60px\}/, '底栏高度变量须定义为 60px');
 });
 
 test('底栏仅做几何提升，不运行时搬移 React 管理的原生节点', () => {
