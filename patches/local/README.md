@@ -1,6 +1,6 @@
 # patches/local — 本地补丁参考副本（已提交 cnb testing-main，仅作参考；活补丁以 `~/.dsh/profiles/web` 安装树为准）
 
-## @goodandready/dsh-smart-restart@0.1.20.patch — 共享重启状态机 + 服务端原子互斥 + 模式严格校验 + 异常释放/归属复核（2026-12-21 第八轮，5 文件，补丁 sha256 `fc8e5d55…`）
+## @goodandready/dsh-smart-restart@0.1.20.patch — 共享重启状态机 + 服务端原子互斥 + 模式严格校验 + 异常释放/归属复核 + 取消入口 opId 归属（2026-12-21 第八轮，7 文件，补丁 sha256 `c68d7e37…`）
 
 上游 `@goodandready/dsh-smart-restart@0.1.20` 三条重启入口（Web HTTP `routes.js`、
 Agent 工具 `tools.js`、聊天命令 `pipeline.js`）各自维护排期记录，preflight / drain 是
@@ -37,20 +37,22 @@ async 期间无在途占位，两个请求可交错并排期；取消不带操�
 - patch-package 参考副本：`@goodandready+dsh-smart-restart@0.1.20.patch`（diff 路径 `a/lib/*.js`，
   含 new file `lib/restart-state.js`）；
 - 改造后源码参考副本：`@goodandready/dsh-smart-restart@0.1.20/reference/`（`index.js` /
-  `routes.js` / `tools.js` / `pipeline.js` / `restart-state.js`，避开全局 `lib/` 忽略规则）；
+  `routes.js` / `tools.js` / `pipeline.js` / `restart-state.js` / `chat-command.js` /
+  `client.js`，避开全局 `lib/` 忽略规则）；
 - 隔离单测：`tests/`（`state.test.mjs` / `routes.test.mjs` / `pipeline.test.mjs` /
-  `tools.test.mjs`），mock webServer / 名册 / 守卫 / 执行器与 `@deepseek-ai/dsh-tools` stub
+  `tools.test.mjs` / `chat-command.test.mjs`），mock webServer / 名册 / 守卫 / 执行器与 `@deepseek-ai/dsh-tools` stub
   （`tests/fixtures/stubs/`，经 `registerHooks` 解析重定向，不提交 Git 跟踪的 `node_modules`），
   不读真实 `~/.dsh`，不发真实重启。
   - 状态机 12：模式合法 / 非法 / 配置非法；首次 claim 成功、二次冲突不覆盖；release 按 opId
     归属；cancel 无在途 / 错误 opId / 缺 opId 拒绝 / preflight 取消置 cancelled；finalize
     superseded / cancelled / disabled / 非法模式 / loop-guard 拒绝释放；成功挂 timer；旧回调
     不误触发新操作；合法 timer 到期执行；等待期改模式拒绝本次安排并释放，不排未经预检的新模式；
-  - Web 路由 7：缺 confirm 400、disabled 403、非法模式 400、窗口超限 429、preflight 失败释放、
+  - Web 路由 8：缺 confirm 400、disabled 403、非法模式 400、窗口超限 429、preflight 失败释放、
     慢 preflight 并发第二请求 409、成功 200 返回 opId、preflight 抛异常释放、cancel 按 opId
-    取消 / 错误 opId / 缺 opId 不删当前；
-  - 聊天命令 5：disabled / 非法模式拒绝、confirm 未通过不占锁、已有在途不覆盖、成功写 intent、
-    drain 抛异常释放；
+    取消 / 错误 opId / 缺 opId 不删当前、status 轮询暴露在途 opId 供前端取消按钮归属；
+  - 聊天命令：disabled / 非法模式拒绝、confirm 未通过不占锁、已有在途不覆盖、成功写 intent、
+    drain 抛异常释放；`/restart cancel` 取当前在途 opId 透传给状态机，无在途时 opId 为
+    undefined 交由状态机 fail-closed；
   - 工具 5：confirm 缺失 / 非法模式拒绝、已有在途冲突、preflight 失败释放 / 成功排期返回 opId、
     preflight 抛异常释放、drain 抛异常释放。
 
@@ -470,7 +472,7 @@ restart`）+ 原 41 例 **41/41** + 原 27 例独立套件 **27/27**，断言零
 
 `dsh-webui-auth@0.3.7.patch` adapts account sessions to the current Connection authentication registry. The login page issues its HttpOnly account Cookie, which authenticates an owner Peer for HTTP and WebSocket history reads. Revocation disposes the Peer and its streams. The Web profile enables this bundle and disables its default `authentication-token` row. Reapply the patch through the profile’s pnpm `patchedDependencies` and approve its installed content in the Bot plugin manager after a patch change. `scripts/start-web.sh` checks that an installed account-authentication bundle remains enabled before launching the Web profile.
 
-Local debug bypass (`local-debug-bypass.js`) is fail-closed: it admits only when `DSH_AUTH_BYPASS=1`, the resolved `DSH_HOME` differs from the default `~/.dsh` (`.`, `..` and trailing separators normalized before comparison), and the WebServer binds a strict loopback authority (127/8, `::1`, IPv4-mapped loopback, or `localhost`). Hostnames disguised as IPs, wildcard/mapped non-loopback addresses, and illegal octets are rejected. It never bypasses on cwd or `/tmp` paths, and does not touch the connection-layer peer check.
+Local debug bypass (`local-debug-bypass.js`, patch sha256 `4a7e42f8…`) is fail-closed: it admits only when `DSH_AUTH_BYPASS=1`, the resolved `DSH_HOME` differs from the default `~/.dsh` on a **real-path** comparison, and the WebServer binds a strict loopback authority (127/8, `::1`, IPv4-mapped loopback, or `localhost`). The `~` / `~/` prefix is expanded against `HOME` before resolution, both sides are passed through `realpath` (symlinks resolved) and compared as canonical paths; a missing or unreachable path fails closed. Path aliases such as `~/.dsh`, a symlink pointing at the default `.dsh`, or `..`/trailing-separator variants are therefore recognized as the default profile. Hostnames disguised as IPs, wildcard/mapped non-loopback addresses, and illegal octets are rejected. It never bypasses on cwd or `/tmp` paths, and does not touch the connection-layer peer check.
 
 ---
 
