@@ -64,6 +64,13 @@ function constVal(name) {
   return Number(m[1]);
 }
 
+/** 取桌面基础段：剔除 767px 媒体块，用于核对桌面几何未被收缩规则改动。 */
+function baseOutsideMedia(src) {
+  const media = narrowMediaBlock(src);
+  if (!media) return src;
+  return src.replace(media, "");
+}
+
 test('模型层：桌面 rail 88px 保留，移动端 56px，断点 767px', () => {
   assert.equal(constVal('RAIL_WIDTH'), 88, '桌面 rail 宽度必须保留 88px');
   assert.equal(constVal('RAIL_WIDTH_MOBILE'), 56, '移动端 rail 必须收窄到 56px');
@@ -154,12 +161,20 @@ test('底栏仅做几何提升，不运行时搬移 React 管理的原生节点'
   assert.ok(!/appendChild|removeChild|insertBefore/.test(footRule), '底栏规则不得包含节点迁移操作');
 });
 
-test('横向锁定：侧栏/列表/行可收缩，列表裁剪横向溢出', () => {
-  assert.match(SRC, /\.bt-side\{[^}]*min-width:0/, '侧栏容器必须可参与收缩');
-  assert.match(SRC, /\.bt-list\{[^}]*min-width:0/, '列表容器必须可参与收缩');
-  assert.match(SRC, /\.bt-list\{[^}]*overflow-x:clip/, '列表必须裁剪横向溢出、不产生横向滚动');
-  assert.match(SRC, /\.bt-row\{[^}]*min-width:0/, '会话行必须可收缩');
-  assert.match(SRC, /\.bt-rail \.bt-mark\{min-width:0\}/, 'rail 头像标记层必须可收缩');
+test('桌面回归：基础规则不引入收缩/裁剪，桌面列表几何保持 pristine', () => {
+  const base = baseOutsideMedia(SRC);
+  assert.ok(!/\.bt-side\{[^}]*min-width:0/.test(base), '桌面侧栏容器不得参与收缩');
+  assert.ok(!/\.bt-list\{[^}]*min-width:0/.test(base), '桌面列表容器不得参与收缩');
+  assert.ok(!/\.bt-row\{[^}]*min-width:0/.test(base), '桌面会话行不得参与收缩');
+  assert.ok(!/\.bt-list\{[^}]*overflow-x:clip/.test(base), '桌面列表不得裁剪横向溢出');
+});
+
+test('横向锁定：收缩/裁剪限定在窄视口媒体块', () => {
+  const media = narrowMediaBlock(SRC);
+  assert.ok(media, '必须存在 767px 移动端媒体块');
+  assert.match(media, /\.bt-side,\.bt-list,\.bt-row\{min-width:0\}/, '移动端侧栏/列表/行可参与收缩');
+  assert.match(media, /\.bt-list\{overflow-x:clip\}/, '移动端列表裁剪横向溢出、不产生横向滚动');
+  assert.match(media, /\.bt-rail \.bt-mark\{min-width:0\}/, 'rail 头像标记层必须可收缩');
 });
 
 test('播报历史：提供全选 / 取消全选按钮，作用于当前历史列表', () => {
@@ -168,4 +183,24 @@ test('播报历史：提供全选 / 取消全选按钮，作用于当前历史�
   assert.ok(SRC.includes('"取消全选"'), '全选后必须能取消全选');
   // 全选应基于当前已加载的历史行，而不是写死固定 id。
   assert.match(SRC, /const selectableRows = page\?\.rows \?\? \[\]/, '全选候选必须来自当前历史行');
+});
+
+test('播报全选：取消全选直接清空，不残留上一页/不可见 ID', () => {
+  // 取消分支直接清空整组选择，而不是按当前行逐项 delete。
+  assert.match(
+    SRC,
+    /if \(allSelected\) \{[\s\S]*?setSelected\(\/\* @__PURE__ \*\/ new Set\(\)\)/,
+    '取消全选必须清空全部选择'
+  );
+  // 历史重新拉取替换整页后，选择集合只保留当前可见行内的 id。
+  assert.match(SRC, /const visibleIds = new Set\(value\.rows\.map\(\(row\) => row\.id\)\)/, '刷新后须按可见行重建 id 集合');
+  assert.match(SRC, /if \(visibleIds\.has\(id\)\) next\.add\(id\)/, '刷新后须丢弃不可见的残留选择');
+});
+
+test('播报全选：分页加载进行中全选按钮禁用，避免半成品选择', () => {
+  assert.match(
+    SRC,
+    /disabled: selectableRows\.length === 0 \|\| archiving \|\| busy/,
+    '全选按钮须在归档中或分页加载进行中禁用'
+  );
 });
