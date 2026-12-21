@@ -1,6 +1,6 @@
 # patches/local — 本地补丁参考副本（已提交 cnb testing-main，仅作参考；活补丁以 `~/.dsh/profiles/web` 安装树为准）
 
-## @goodandready/dsh-smart-restart@0.1.20.patch — 共享重启状态机 + 服务端原子互斥 + 模式严格校验（2026-12-21 第七轮，5 文件，补丁 sha256 `7be027fd…`）
+## @goodandready/dsh-smart-restart@0.1.20.patch — 共享重启状态机 + 服务端原子互斥 + 模式严格校验 + 异常释放/归属复核（2026-12-21 第七轮，5 文件，补丁 sha256 `072433e1…`）
 
 上游 `@goodandready/dsh-smart-restart@0.1.20` 三条重启入口（Web HTTP `routes.js`、
 Agent 工具 `tools.js`、聊天命令 `pipeline.js`）各自维护排期记录，preflight / drain 是
@@ -17,13 +17,17 @@ async 期间无在途占位，两个请求可交错并排期；取消不带操�
   `{ opId, stage('preflight'|'scheduled'), cancelled, mode, unit, reason, delayMs, at, sessionId, source, timeoutId }`。
   - `claimRestartOp(meta)`：同步段原子占位（Node 单线程），已有在途 → `409` 冲突，不覆盖；
   - `releaseRestartOp(opId)`：仅 opId 匹配才释放；旧 opId 调用失败，不能删除新操作；
-  - `cancelPendingRestart(source, opId?)`：带 opId 仅取消匹配项，不匹配返回 `conflictOpId`；
+  - `cancelPendingRestart(source, opId)`：fail-closed——必须携带服务端下发的 opId，
+    缺 opId / 空串 / 不匹配一律拒绝并返回 `conflictOpId`，旧请求不得取消新操作；
     preflight 阶段取消置 `cancelled=true` 保留记录供异步回调释放；
   - `finalizeRestartOp(opId, record)`：异步 preflight / drain 返回后二次核对——opId 仍是当前
     操作、未取消、`enabled` 未关、模式合法、`loopGuard` 未超限，才挂 timer；任一不满足释放并返回原因；
   - timer 回调先核对当前 opId 与未取消，旧操作回调不得触发新操作的重启。
 - 三条入口在**所有 await 之前** claim，preflight 失败 / dryRun 释放，drain / 排期期间保持占位；
-  聊天命令不再无条件覆盖旧排期，冲突返回 `already pending`。
+  聊天命令不再无条件覆盖旧排期，冲突返回 `already pending`。preflight / drain 抛异常同样
+  释放自身操作（不把锁永久钉在 preflight，后续请求不再被 409 卡死）；插件卸载 `cleanup`
+  释放在途操作。`finalizeRestartOp` 以复核到的最新 `restartMode` 为准，等待期改配置不再
+  排旧模式；`record.mode` 仅作兜底。
 - 模式严格校验 `resolveRestartMode()`：合法仅 `kill` / `systemctl`（trim 小写）；
   未知 / 非法 / 空串拒绝；仅 `undefined` 回落配置；配置非法同样拒绝。`systemctl` 缺单元名拒绝。
   `performRestart` 兜底拒绝非法模式，不再落 SIGTERM。
@@ -35,15 +39,19 @@ async 期间无在途占位，两个请求可交错并排期；取消不带操�
   `routes.js` / `tools.js` / `pipeline.js` / `restart-state.js`，避开全局 `lib/` 忽略规则）；
 - 隔离单测：`tests/`（`state.test.mjs` / `routes.test.mjs` / `pipeline.test.mjs` /
   `tools.test.mjs`），mock webServer / 名册 / 守卫 / 执行器与 `@deepseek-ai/dsh-tools` stub
-  （`patches/local/node_modules/`，已在 `.gitignore` 加局部例外随测试提交），不读真实 `~/.dsh`，
-  不发真实重启。**22 pass / 0 fail**：
-  - 状态机 10：模式合法 / 非法 / 配置非法；首次 claim 成功、二次冲突不覆盖；release 按 opId 归属；
-    cancel 无在途 / 错误 opId 拒绝 / preflight 取消置 cancelled；finalize superseded / cancelled /
-    disabled / 非法模式 / loop-guard 拒绝释放；成功挂 timer；旧回调不误触发新操作；合法 timer 到期执行；
-  - Web 路由 5：缺 confirm 400、disabled 403、非法模式 400、窗口超限 429、preflight 失败释放、
-    慢 preflight 并发第二请求 409、成功 200 返回 opId、cancel 按 opId 取消 / 错误 opId 不删当前；
-  - 聊天命令 4：disabled / 非法模式拒绝、confirm 未通过不占锁、已有在途不覆盖、成功写 intent；
-  - 工具 3：confirm 缺失 / 非法模式拒绝、已有在途冲突、preflight 失败释放 / 成功排期返回 opId。
+  （`tests/fixtures/stubs/`，经 `registerHooks` 解析重定向，不提交 Git 跟踪的 `node_modules`），
+  不读真实 `~/.dsh`，不发真实重启。
+  - 状态机 12：模式合法 / 非法 / 配置非法；首次 claim 成功、二次冲突不覆盖；release 按 opId
+    归属；cancel 无在途 / 错误 opId / 缺 opId 拒绝 / preflight 取消置 cancelled；finalize
+    superseded / cancelled / disabled / 非法模式 / loop-guard 拒绝释放；成功挂 timer；旧回调
+    不误触发新操作；合法 timer 到期执行；等待期改配置最终取最新模式；
+  - Web 路由 7：缺 confirm 400、disabled 403、非法模式 400、窗口超限 429、preflight 失败释放、
+    慢 preflight 并发第二请求 409、成功 200 返回 opId、preflight 抛异常释放、cancel 按 opId
+    取消 / 错误 opId / 缺 opId 不删当前；
+  - 聊天命令 5：disabled / 非法模式拒绝、confirm 未通过不占锁、已有在途不覆盖、成功写 intent、
+    drain 抛异常释放；
+  - 工具 5：confirm 缺失 / 非法模式拒绝、已有在途冲突、preflight 失败释放 / 成功排期返回 opId、
+    preflight 抛异常释放、drain 抛异常释放。
 
 ### 隔离 profile 安装验证（临时目录，未触碰生产 profile）
 - `/tmp/sr7/profile` 解包全新 0.1.20 原始包，`pnpm-workspace.yaml` `patchedDependencies` 绑本补丁；
@@ -56,9 +64,9 @@ async 期间无在途占位，两个请求可交错并排期；取消不带操�
 补丁要真正生效需在生产 profile `pnpm-workspace.yaml` `patchedDependencies` 绑定本补丁、
 `pnpm install`、重启 web 并核对安装态；本轮纪律下未执行。
 
-## ds-bot@0.4.15.patch — 0.4.15 隔离重基（2026-12-21 U2 移动端布局增量，57 hunk / 12 文件，sha256 `412a7503…`）
+## ds-bot@0.4.15.patch — 0.4.15 隔离重基（2026-12-21 U2 移动端布局 + 第七轮底栏避让，58 hunk / 12 文件，sha256 `f6c30c76…`）
 
-> 2026-12-20 重基基线为 48 hunk / 12 文件，sha256 `817fb58b…`；2026-12-21 在其上叠加 U2 移动端布局（rail 视口感知收窄 56px + 窄轨 CSS 协同 + 全宽底部横栏收纳次级入口 + 列表独立滚动），重生成完整补丁至 57 hunk / 12 文件。
+> 2026-12-20 重基基线为 48 hunk / 12 文件，sha256 `817fb58b…`；2026-12-21 叠加 U2 移动端布局（rail 视口感知收窄 56px + 窄轨 CSS 协同 + 全宽底部横栏收纳次级入口 + 列表独立滚动）至 57 hunk；第七轮补底栏遮挡修复：TeamSidebar 把解析态（rail/drawer/open/hidden）同步到根节点 `data-bt-sidebar`，rail/drawer 态主区中心列、交换区脚注与消息日志上抬到固定底栏之上，hidden 态不留间距；重生成完整补丁至 58 hunk / 12 文件。
 
 从 0.4.14 活补丁（`7cf814c4…`，48 hunk / 12 文件）在隔离目录对全新 npm `ds-bot@0.4.15`
 tarball 逐 hunk 重基；**未改运行时**（`~/.dsh/profiles/web` 安装树、活补丁、profile 绑定均未动，
