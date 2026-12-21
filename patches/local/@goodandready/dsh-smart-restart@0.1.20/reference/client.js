@@ -214,7 +214,6 @@ window.__ModuleLoader__.load({
       const [actionMsg, setActionMsg] = React.useState('')
       const [actionBusy, setActionBusy] = React.useState(false)
       const [showHistory, setShowHistory] = React.useState(false)
-      const [serverOpId, setServerOpId] = React.useState(null)
 
       const snap = scope && typeof scope.getSnapshot === 'function' ? scope.getSnapshot() : null
       const status = (snap && snap.status) || (scope ? 'loading' : 'unavailable')
@@ -314,7 +313,6 @@ window.__ModuleLoader__.load({
           const json = await res.json()
           if (json.ok) {
             const opId = typeof json.opId === 'string' ? json.opId : null
-            setServerOpId(opId)
             setActionMsg(t('restartingIn').replace('{seconds}', String(restartDelay)))
             setShowConfirm(false)
             setServerStatus((prev) => ({
@@ -340,8 +338,11 @@ window.__ModuleLoader__.load({
         setActionBusy(true)
         try {
           if (typeof fetch !== 'function') return
+          // opId 单一来源：当前面板显示的排期（scheduled.opId）。旧排期若已被
+          // 其他入口取消、又产生新排期，轮询会把 scheduled 更新为新操作，避免
+          // 取消时携带残留的旧 opId。
           const scheduledOpId = serverStatus && serverStatus.scheduled && serverStatus.scheduled.opId
-          const activeOpId = serverOpId || scheduledOpId || null
+          const activeOpId = scheduledOpId || null
           const res = await fetch('/dsh-smart-restart/cancel', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -349,7 +350,6 @@ window.__ModuleLoader__.load({
           })
           const json = await res.json()
           if (json.ok && json.cancelled) {
-            setServerOpId(null)
             setActionMsg(t('restartCancelled'))
             setServerStatus((prev) => (prev ? { ...prev, scheduled: null } : null))
           } else {
