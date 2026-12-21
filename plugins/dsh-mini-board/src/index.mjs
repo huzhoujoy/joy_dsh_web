@@ -246,19 +246,47 @@ export function apply(ctx, userConfig = {}) {
     try { process.stdout.write('[dsh-mini-board][sweep] ' + prefix + ' ' + text + '\n'); } catch { /* best effort */ }
   }
 
+  // 预留条目合法性（与 crazy-dispatcher.normalizeReservation 同口径的轻量校验）：
+  // 非对象、taskId 空串/缺失、phase 非法 → 残缺快照条目。巡检遇到残缺条目按未决 fail-closed，
+  // 绝不静默跳过（否则调度器加载失败、巡检却误以为预留为空而放开兜底唤醒）。
+  const RESERVATION_PHASES = ['reserved', 'creating', 'sending'];
+  function isValidReservation(r) {
+    if (!r || typeof r !== 'object') return false;
+    if (r.taskId == null || String(r.taskId) === '') return false;
+    const phase = r.phase || r.status;
+    if (phase != null && phase !== '' && !RESERVATION_PHASES.includes(phase)) return false;
+    return true;
+  }
+
+  // 不确定隔离：已建群 / 建群中 / 结果不明 / unconfirmed —— 宿主确认链路异常，按熔断态保守抑制，
+  // 不能归为「待人工接管」而放开兜底唤醒。口径对齐 dispatcher.isQuarantineGroupCreatedOrUncertain。
+  function isUncertainQuarantine(r) {
+    return Boolean(r.groupId)
+      || r.phase === 'sending'
+      || r.ensureAmbiguous === true
+      || (r.quarantine && typeof r.quarantine === 'object' && r.quarantine.code === 'mini-board/unconfirmed');
+  }
+
   // 预留分类（停摆唤醒复核用），区分真实在途 / 退避 / 结果不明 / 隔离熔断，避免把全部磁盘
   // 预留都当成活跃任务而永久切断兜底唤醒，也不盲目忽略确认不明的预留。
   //  - pending：真实在途（reserved/creating/sending）、退避等待（nextRetryAt 未到期）、
-  //    结果不明（ensureAmbiguous）——保守抑制主管兜底唤醒，避免与补位/重试抢跑；
-  //  - isolated：隔离 / 熔断保持（quarantined / circuitBreakHold）——待人工或原键接管，
-  //    不静默阻断兜底唤醒，单独上送告警。
-  // 已释放、字段残缺、未知 phase 的预留不计入在途。
+  //    结果不明（ensureAmbiguous）、手动接管熔断保持中（circuitBreakHold）、不确定隔离
+  //    —— 保守抑制主管兜底唤醒，避免与补位/重试/接管抢跑；
+  //  - isolated：确证未建群、未发消息的自动隔离（quarantined 且非不确定）——待人工或原键
+  //    接管，不静默阻断兜底唤醒，单独上送告警。
+  // 调用方负责把残缺条目判为预留未决（fail-closed），不在本函数内静默丢弃。
   function classifyReservations(list, now) {
     const pending = [];
     const isolated = [];
     for (const r of Array.isArray(list) ? list : []) {
-      if (!r || typeof r !== 'object') continue;
-      if (r.quarantined === true || r.circuitBreakHold === true) { isolated.push(r); continue; }
+      if (!isValidReservation(r)) continue;
+      // 手动接管熔断保持：接管进行中，同键首发确认、看板回写并释放预留之前，保守抑制唤醒。
+      if (r.circuitBreakHold === true) { pending.push(r); continue; }
+      if (r.quarantined === true) {
+        if (isUncertainQuarantine(r)) pending.push(r);
+        else isolated.push(r);
+        continue;
+      }
       if (r.nextRetryAt > now || r.ensureAmbiguous === true) { pending.push(r); continue; }
       const phase = r.phase || r.status; // 兼容历史持久化条目使用 status 字段
       if (phase === 'reserved' || phase === 'creating' || phase === 'sending') pending.push(r);
@@ -1134,16 +1162,18 @@ export function apply(ctx, userConfig = {}) {
         }
         if (crazyNow) {
           const doingTasks = store.tasks.filter((t) => t.status === 'doing');
-          const roomState = new Map(); // taskId -> active/idle/missing/orphan/unknown
+          // taskId -> { state, groupId }：名册查询结果必须与查询当时绑定的 groupId 记录，
+          // 回收前据此识别「查询期间换绑到新群」的竞态，避免把旧群的 missing 状态套用到新群。
+          const roomState = new Map();
           let inconclusive = false;
           // 启动宽限：进程恢复后前 N 轮 / 时间窗内名册尚未就绪；宽限内不主动唤醒，到期复查。
           const bootNow = Date.now();
           const inGrace = (bootNow - bootAt < STALL_GRACE_MS) && (sweepRunCount <= STALL_GRACE_MAX_RUNS);
           sweepStdoutWrite('crazy-enter', 'doing=' + doingTasks.length + ' run=' + sweepRunCount + (inGrace ? ' [启动宽限内]' : ' [宽限外]'));
           for (const task of doingTasks) {
-            if (!hasRealGroup(task)) { roomState.set(task.id, 'orphan'); continue; }
+            if (!hasRealGroup(task)) { roomState.set(task.id, { state: 'orphan', groupId: null }); continue; }
             const state = await resolveRoomActive(task.groupId);
-            roomState.set(task.id, state);
+            roomState.set(task.id, { state, groupId: task.groupId });
             if (state === 'unknown') { inconclusive = true; break; }
           }
           // 快照竞态复核：循环查名册期间可能新增 doing、换绑群或恢复中的工作。判定前重读最新
@@ -1151,9 +1181,9 @@ export function apply(ctx, userConfig = {}) {
           const latestDoing = store.tasks.filter((t) => t.status === 'doing');
           for (const task of latestDoing) {
             if (roomState.has(task.id)) continue;
-            if (!hasRealGroup(task)) { roomState.set(task.id, 'orphan'); continue; }
+            if (!hasRealGroup(task)) { roomState.set(task.id, { state: 'orphan', groupId: null }); continue; }
             const state = await resolveRoomActive(task.groupId);
-            roomState.set(task.id, state);
+            roomState.set(task.id, { state, groupId: task.groupId });
             if (state === 'unknown') inconclusive = true;
           }
           if (inconclusive) {
@@ -1161,20 +1191,42 @@ export function apply(ctx, userConfig = {}) {
             note('warn', '停摆巡检：群活动状态无法确认，本轮跳过唤醒与孤儿回收');
             sweepStdoutWrite('inconclusive', graceTag + ' doing=' + latestDoing.length + ' 状态无法确认，跳过唤醒与回收');
           } else {
-            // a) 孤儿回收：无真实群或群已丢失。锁内重验存在性 / 状态 / 真实群 / 在途预留，
-            //    避免与并发准入、预留驱动、手动改态相互覆盖。
+            // a) 孤儿回收：无真实群或群已丢失。回收前在锁外重验最新任务面与群一致性，
+            //    避免把旧群的 missing 状态套用给查询期间换绑到的新群；锁内再二次核对，
+            //    防止与并发准入、预留驱动、手动改态相互覆盖。
             const orphans = latestDoing.filter((t) => {
-              const s = roomState.get(t.id);
-              return s === 'orphan' || s === 'missing';
+              const rec = roomState.get(t.id);
+              return rec && (rec.state === 'orphan' || rec.state === 'missing');
             });
+            // 换绑中（查询期间 groupId 与记录不一致）的任务：既不套用旧群状态回收，也不计入停摆。
+            const reboundIds = new Set();
             for (const orphan of orphans) {
+              const rec = roomState.get(orphan.id) || {};
               try {
+                // 锁外预核：最新任务面已无此单 / 非 doing，放弃回收。
+                const preFresh = store.get(orphan.id);
+                if (!preFresh || preFresh.status !== 'doing') continue;
+                // 换绑竞态：查询期间任务已换绑到新群（groupId 与记录不一致），或被解绑到中间态
+                // （记录有 groupId、现在为空）——旧群状态不能套用，本轮不回收，交由下一轮复核。
+                if (!hasRealGroup(preFresh)) {
+                  if (rec.groupId) { reboundIds.add(orphan.id); continue; } // 中间态：放弃回收
+                  // 原本就无真实群的 orphan：继续走回收（既有契约）。
+                } else if (rec.groupId && preFresh.groupId !== rec.groupId) {
+                  reboundIds.add(orphan.id); continue; // 换绑新群：放弃回收
+                }
+                // 锁外重查最新群活动状态：仍 missing/orphan 才回收；active/idle/unknown 一律不回收。
+                // 原本就无真实群的 orphan 不再查名册（groupId 为空），直接进入回收。
+                if (hasRealGroup(preFresh)) {
+                  const recheck = await resolveRoomActive(preFresh.groupId);
+                  if (recheck === 'active' || recheck === 'idle' || recheck === 'unknown') continue;
+                }
                 await withBoardGate((checkDoing) => {
                   const fresh = store.get(orphan.id);
                   if (!fresh || fresh.status !== 'doing') return; // 已被其他流程改走
-                  // 等锁期间若换绑了新群（groupId 变化）则不再回收；missing 群已由上文
-                  // 权威名册判为丢失，不能仅凭 hasRealGroup 否决回收。
-                  if (fresh.groupId && fresh.groupId !== orphan.groupId) return;
+                  // 等锁期间再次换绑 / 解绑：放弃回收；原本无真实群的 orphan 除外。
+                  if (!hasRealGroup(fresh)) {
+                    if (rec.groupId) return;
+                  } else if (fresh.groupId !== preFresh.groupId) return;
                   checkDoing({ taskId: orphan.id, consumeReservation: false }); // 同单在途预留去重
                   // 回收回 todo 必须同时解绑旧群：否则 todo 仍带旧 groupId，自动准入只选
                   // 无真实群绑定的 todo，任务看似已回收、实际无法补位。
@@ -1191,7 +1243,8 @@ export function apply(ctx, userConfig = {}) {
               }
             }
             // b) 停摆判定：在跑 = 宿主确认 active；idle/missing/orphan 都不计在跑。
-            const activeDoing = latestDoing.filter((t) => roomState.get(t.id) === 'active');
+            const activeDoing = latestDoing.filter((t) => reboundIds.has(t.id)
+              || (roomState.get(t.id) && roomState.get(t.id).state === 'active'));
             const unfinished = store.tasks.filter((t) => t.status === 'todo' || t.status === 'doing');
             // 唤醒前复核：无活跃 doing（activeDoing=0）、无在途派发、无恢复中工作（宿主 active
             // 即 live work；idle/missing/orphan 代表无 live work）。任一不满足则本轮不唤醒。
@@ -1209,16 +1262,22 @@ export function apply(ctx, userConfig = {}) {
                 memReservations = crazyDispatcher.getReservations();
               }
               const byId = new Map();
+              let malformed = 0;
               for (const r of [...diskReservations, ...memReservations]) {
-                if (r && r.taskId) byId.set(r.taskId, r);
+                if (!isValidReservation(r)) { malformed++; continue; }
+                byId.set(r.taskId, r);
               }
+              // 残缺 / 非法预留条目：调度器可能已整体判加载失败、内存预留为空。此处不得静默
+              // 跳过把磁盘误当「无在途」，按预留未决 fail-closed，本轮保守不唤醒。
+              if (malformed > 0) reservationReadFailed = true;
               const classified = classifyReservations([...byId.values()], Date.now());
               pendingReservations = classified.pending;
               isolatedReservations = classified.isolated;
             } catch (err) {
               reservationReadFailed = true;
-              note('warn', '停摆巡检：在途预留读取失败，本轮保守不唤醒：' + (err instanceof Error ? err.message : String(err)));
-              sweepStdoutWrite('reservation-read-fail', '在途预留读取失败，保守不唤醒');
+              const detail = err instanceof Error ? err.message : String(err);
+              note('warn', '停摆巡检：在途预留读取失败，本轮保守不唤醒：' + detail);
+              sweepStdoutWrite('reservation-read-fail', '在途预留读取失败，保守不唤醒：' + detail);
             }
             sweepStdoutWrite('stall-state', 'activeDoing=' + activeDoing.length + ' unfinished=' + unfinished.length
               + ' pendingReservation=' + pendingReservations.length + ' isolatedReservation=' + isolatedReservations.length
@@ -1263,8 +1322,12 @@ export function apply(ctx, userConfig = {}) {
           }
         }
       } catch (err) {
-        note('warn', '停摆巡检阶段失败：' + (err instanceof Error ? err.message : String(err)));
-        sweepStdoutWrite('sweep-error', '停摆巡检阶段失败：' + (err instanceof Error ? err.message : String(err)));
+        const detail = err instanceof Error ? err.message : String(err);
+        const mode = (typeof humanStatusWatcher.readMode === 'function') ? humanStatusWatcher.readMode() : 'unknown';
+        const problem = err && err.name ? err.name : 'Error';
+        note('warn', '停摆巡检阶段失败：' + detail);
+        // 观测字段：当前模式 + 错误类别（不含任务正文 / 密钥）。
+        sweepStdoutWrite('sweep-error', '停摆巡检阶段失败 mode=' + mode + ' problem=' + problem + '：' + detail);
       }
     } finally {
       sweeping = false;
