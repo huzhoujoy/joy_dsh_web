@@ -412,3 +412,77 @@ test('巡检期间新增 active doing 群：判定前重读复核，不误唤醒
   assert.equal(calls.length, 0, '快照外新增的 active doing 应被复核识别，不得误唤醒主管');
   for (const d of effectDisposers) d();
 });
+
+test('重查名册 missing→active：最新在跑状态参与判定，不误唤醒', async () => {
+  const calls = [];
+  const roomStates = new Map([['g-m', { status: 'missing' }]]);
+  let visits = 0;
+  const { api, effectDisposers } = setup({
+    roomStates, dispatchCalls: calls,
+    onQuery: (g) => {
+      if (g !== 'g-m') return;
+      visits++;
+      // 第二次（回收段锁外重查）名册已变为 active。
+      if (visits === 2) roomStates.set('g-m', { status: 'present', room: { active: true } });
+    },
+  });
+  api.store.tasks.push(makeTask({ id: 't-m', status: 'doing', groupId: 'g-m', group: { id: 'g-m' } }));
+  api.store.tasks.push(makeTask({ id: 't-todo', status: 'todo' }));
+
+  await api.runMaintenanceSweep();
+
+  assert.equal(api.store.get('t-m').status, 'doing', '重查为 active 不得回收');
+  assert.equal(calls.length, 0, '重查在跑的任务不得触发兜底唤醒');
+  for (const d of effectDisposers) d();
+});
+
+test('重查名册 missing→unknown：整轮跳过唤醒与回收', async () => {
+  const calls = [];
+  const roomStates = new Map([['g-m', { status: 'missing' }]]);
+  let visits = 0;
+  const { api, effectDisposers } = setup({
+    roomStates, dispatchCalls: calls,
+    onQuery: (g) => {
+      if (g !== 'g-m') return;
+      visits++;
+      if (visits === 2) roomStates.delete('g-m'); // 重查未命中 → unknown
+    },
+  });
+  api.store.tasks.push(makeTask({ id: 't-m', status: 'doing', groupId: 'g-m', group: { id: 'g-m' } }));
+  api.store.tasks.push(makeTask({ id: 't-todo', status: 'todo' }));
+
+  await api.runMaintenanceSweep();
+
+  assert.equal(api.store.get('t-m').status, 'doing', 'unknown 不得回收 doing');
+  assert.equal(calls.length, 0, 'unknown 整轮跳过，不得唤醒');
+  for (const d of effectDisposers) d();
+});
+
+test('idle 群换绑 active 群：换绑中任务视为在跑，不误唤醒', async () => {
+  const calls = [];
+  const roomStates = new Map([
+    ['g-idle', { status: 'present', room: { active: false } }],
+    ['g-active', { status: 'present', room: { active: true } }],
+  ]);
+  const { api, effectDisposers } = setup({
+    roomStates, dispatchCalls: calls,
+    onQuery: (g) => {
+      if (g === 'g-idle') {
+        const t = api.store.get('t-i');
+        if (t && t.groupId === 'g-idle') {
+          api.store.update('t-i', { groupId: 'g-active', group: { id: 'g-active' } });
+        }
+      }
+    },
+  });
+  api.store.tasks.push(makeTask({ id: 't-i', status: 'doing', groupId: 'g-idle', group: { id: 'g-idle' } }));
+  api.store.tasks.push(makeTask({ id: 't-todo', status: 'todo' }));
+
+  await api.runMaintenanceSweep();
+
+  const task = api.store.get('t-i');
+  assert.equal(task.status, 'doing', '换绑任务不得被退回 todo');
+  assert.equal(task.groupId, 'g-active', '应保留新群绑定');
+  assert.equal(calls.length, 0, '换绑到活跃群的任务不得触发兜底唤醒');
+  for (const d of effectDisposers) d();
+});

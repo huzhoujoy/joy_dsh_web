@@ -1214,11 +1214,13 @@ export function apply(ctx, userConfig = {}) {
                 } else if (rec.groupId && preFresh.groupId !== rec.groupId) {
                   reboundIds.add(orphan.id); continue; // 换绑新群：放弃回收
                 }
-                // 锁外重查最新群活动状态：仍 missing/orphan 才回收；active/idle/unknown 一律不回收。
-                // 原本就无真实群的 orphan 不再查名册（groupId 为空），直接进入回收。
+                // 锁外重查最新群活动状态；原本就无真实群的 orphan 不再查名册（groupId 为空）。
                 if (hasRealGroup(preFresh)) {
                   const recheck = await resolveRoomActive(preFresh.groupId);
-                  if (recheck === 'active' || recheck === 'idle' || recheck === 'unknown') continue;
+                  // 回写最新名册状态：最终停摆判定必须用重查结果，不能沿用查询时的旧 missing 状态。
+                  roomState.set(orphan.id, { state: recheck, groupId: preFresh.groupId });
+                  if (recheck === 'unknown') { inconclusive = true; continue; } // 无法确认：整轮跳过
+                  if (recheck === 'active' || recheck === 'idle') continue;     // 在跑 / 停摆群：不回收
                 }
                 await withBoardGate((checkDoing) => {
                   const fresh = store.get(orphan.id);
@@ -1242,9 +1244,21 @@ export function apply(ctx, userConfig = {}) {
                 note('warn', '孤儿 doing 回收失败（任务 ' + orphan.id + '）：' + (err instanceof Error ? err.message : String(err)));
               }
             }
+            // 回收段重查后若仍有无法确认（unknown）的群：整轮跳过唤醒与回收，
+            // 不能沿用查询时的旧状态进入停摆判定。
+            if (inconclusive) {
+              sweepStdoutWrite('inconclusive', '重查后群状态无法确认，本轮跳过唤醒与回收');
+            } else {
+            // 换绑一致性复核：查询期间 groupId 与记录不一致（含 idle 群换绑）的任务，
+            // 旧群状态不能套用，视为换绑中、计入在跑，不据此判停摆。
+            for (const t of latestDoing) {
+              const rec = roomState.get(t.id);
+              if (rec && rec.groupId && t.groupId && t.groupId !== rec.groupId) reboundIds.add(t.id);
+            }
             // b) 停摆判定：在跑 = 宿主确认 active；idle/missing/orphan 都不计在跑。
-            const activeDoing = latestDoing.filter((t) => reboundIds.has(t.id)
-              || (roomState.get(t.id) && roomState.get(t.id).state === 'active'));
+            // 基于最新任务面重算在跑集合：已回收回 todo 的任务剔除；换绑中任务视为在跑。
+            const activeDoing = store.tasks.filter((t) => t.status === 'doing' && (reboundIds.has(t.id)
+              || (roomState.get(t.id) && roomState.get(t.id).state === 'active')));
             const unfinished = store.tasks.filter((t) => t.status === 'todo' || t.status === 'doing');
             // 唤醒前复核：无活跃 doing（activeDoing=0）、无在途派发、无恢复中工作（宿主 active
             // 即 live work；idle/missing/orphan 代表无 live work）。任一不满足则本轮不唤醒。
@@ -1318,6 +1332,7 @@ export function apply(ctx, userConfig = {}) {
                 const remainMs = Math.max(0, STALL_WAKE_COOLDOWN_MS - (now - lastStallWakeAt));
                 sweepStdoutWrite('cooldown-skip', '冷却中（剩余约 ' + Math.ceil(remainMs / 1000) + 's），本轮不唤醒主管');
               }
+            }
             }
           }
         }
