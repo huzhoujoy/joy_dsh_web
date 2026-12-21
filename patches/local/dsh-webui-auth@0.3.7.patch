@@ -1,5 +1,5 @@
 diff --git a/index.js b/index.js
-index 13b1717..02d292a 100644
+index 13b1717..9ac6c55 100644
 --- a/index.js
 +++ b/index.js
 @@ -170,7 +170,7 @@
@@ -11,7 +11,11 @@ index 13b1717..02d292a 100644
  import { readFileSync, writeFileSync, appendFileSync, accessSync, mkdirSync, unlinkSync, constants as fsConstants } from "node:fs";
  import { fileURLToPath } from "node:url";
  import { resolve as resolvePath } from "node:path";
-@@ -181,7 +181,7 @@ import { desktopAdapter } from './lib/desktop-adapter.js';
+@@ -178,10 +178,11 @@ import { promisify } from "node:util";
+ // 宿主适配层（DSH Desktop 的 dsh-desktop-* 标记透传）。
+ // 整体摘除：删掉本行 + 网关里两处标着「宿主适配层」的代码块 + lib/desktop-adapter.js。
+ import { desktopAdapter } from './lib/desktop-adapter.js';
++import { evaluateBypass } from './local-debug-bypass.js';
  
  export const name = 'dsh-webui-auth'
  
@@ -20,7 +24,7 @@ index 13b1717..02d292a 100644
  
  // ---------------- 密码哈希：scrypt（与上游相同的参数与存储格式） ----------------
  
-@@ -540,7 +540,7 @@ async function readJsonBody(req, res) {
+@@ -540,7 +541,7 @@ async function readJsonBody(req, res) {
  }
  
  function cookieOf(req, name) {
@@ -29,7 +33,7 @@ index 13b1717..02d292a 100644
    if (!raw) return null
    for (const part of raw.split(';')) {
      const eq = part.indexOf('=')
-@@ -582,8 +582,9 @@ function clearSessionCookie() {
+@@ -582,8 +583,9 @@ function clearSessionCookie() {
   * - 文件损坏（个别行解析失败）跳过该行，不影响其余会话。
   */
  class PersistentSessions {
@@ -40,7 +44,7 @@ index 13b1717..02d292a 100644
      this.ok = true // 持久化通道健康标志（写失败置 false，不影响认证本身）
    }
  
-@@ -637,6 +638,7 @@ class PersistentSessions {
+@@ -637,6 +639,7 @@ class PersistentSessions {
    has(token) { return this.live.has(token) }
    delete(token) {
      this.live.delete(token)
@@ -48,7 +52,7 @@ index 13b1717..02d292a 100644
      this.append({ op: 'remove', token })
    }
    set(token, sess) {
-@@ -649,13 +651,16 @@ class PersistentSessions {
+@@ -649,13 +652,16 @@ class PersistentSessions {
      for (const k of [...this.live.keys()]) {
        if (k !== keepToken) {
          this.live.delete(k)
@@ -65,7 +69,7 @@ index 13b1717..02d292a 100644
      this.append({ op: 'clear', token: '*' })
    }
  }
-@@ -909,9 +914,12 @@ function coreAdmitsHost(ctx, req) {
+@@ -909,9 +915,12 @@ function coreAdmitsHost(ctx, req) {
  function coreLaunchToken(ctx) {
    try {
      const connection = ctx.get('connection')
@@ -80,7 +84,7 @@ index 13b1717..02d292a 100644
      const entries = [...url.searchParams.entries()]
      if (entries.length === 1) return { name: entries[0][0], value: entries[0][1] }
      const value = url.searchParams.get('token')
-@@ -1043,6 +1051,13 @@ function installRouteGate(ctx, admit, log) {
+@@ -1043,6 +1052,13 @@ function installRouteGate(ctx, admit, log) {
    let undone = false
  
    const wrapHttp = (route, opts) => {
@@ -94,7 +98,7 @@ index 13b1717..02d292a 100644
      const original = route.handler
      const loopbackDeputy = !!(opts && opts.loopbackDeputy)
      // alpha.2 起核心自带 Connection 浏览器认证（BrowserAuth + trusted-host fence）：
-@@ -1054,8 +1069,8 @@ function installRouteGate(ctx, admit, log) {
+@@ -1054,8 +1070,8 @@ function installRouteGate(ctx, admit, log) {
        const connection = ctx.get('connection')
        coreHasRequestGate = !!(connection && typeof connection.requestRejection === 'function')
      } catch (e) { coreHasRequestGate = false }
@@ -105,7 +109,7 @@ index 13b1717..02d292a 100644
        if (!admit(req)) {
          res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8' })
          res.end('unauthorized')
-@@ -1078,15 +1093,15 @@ function installRouteGate(ctx, admit, log) {
+@@ -1078,15 +1094,15 @@ function installRouteGate(ctx, admit, log) {
          delete req.headers['sec-fetch-mode']
          delete req.headers['sec-fetch-dest']
        }
@@ -124,7 +128,7 @@ index 13b1717..02d292a 100644
        rejectUpgrade401(socket)
      }
      route.handler = wrapped
-@@ -1298,16 +1313,32 @@ function resolveRedirectScheme(ctx, req, host) {
+@@ -1298,16 +1314,32 @@ function resolveRedirectScheme(ctx, req, host) {
    return 'http'
  }
  
@@ -159,7 +163,7 @@ index 13b1717..02d292a 100644
    } catch (e) {
      return '/'
    }
-@@ -1325,7 +1356,25 @@ export async function apply(ctx) {
+@@ -1325,7 +1357,27 @@ export async function apply(ctx) {
    await refreshEnabled()
  
    // H3: 持久化会话（启动重放 + 压缩）
@@ -168,6 +172,8 @@ index 13b1717..02d292a 100644
 +  // disposes the Peer, which closes its Remote streams and cancels in-flight calls.
 +  const loginPeers = new Map()
 +  const closingPeers = new Set()
++  // 本地调试旁路席位的固定缓存键（与口令会话 token 隔离，不写入持久化会话）。
++  const DEBUG_PEER_KEY = '__debug_local__'
 +  function releasePeer(token) {
 +    const login = loginPeers.get(token)
 +    if (!login) return
@@ -186,7 +192,7 @@ index 13b1717..02d292a 100644
    sessions.load()
    sessions.compact()
  
-@@ -1353,7 +1402,7 @@ export async function apply(ctx) {
+@@ -1353,7 +1405,7 @@ export async function apply(ctx) {
    }
  
    function checkRequest(req) {
@@ -195,12 +201,37 @@ index 13b1717..02d292a 100644
      const token = cookieOf(req, COOKIE_NAME)
      if (!token) return false
      const s = sessions.get(token)
-@@ -1366,6 +1415,35 @@ export async function apply(ctx) {
+@@ -1366,6 +1418,60 @@ export async function apply(ctx) {
      return true
    }
  
++  // 本地调试旁路：启动期一次性核验三条件（显式开关 + 隔离 profile + 回环监听绑定），
++  // 逐请求复用结论。绑定地址属配置、不依赖逐请求读取——resource 路由拿到的 Fetch
++  // Request 不带底层 socket，无法逐请求读 remoteAddress。任一不满足即 fail-closed。
++  const bypassEnabled = evaluateBypass({ env: process.env, host: ctx.webServer && ctx.webServer.host })
++
 +  ctx.connection.authentication.register({
 +    authenticate(request) {
++      // 本地调试旁路：三条件联合满足时，复用同一套 owner peer 流程给回环请求一个稳定席位；
++      // 不改动 connection 层 peer 判定。
++      if (bypassEnabled) {
++        let login = loginPeers.get(DEBUG_PEER_KEY)
++        if (!login || login.peer.signal.aborted) {
++          const peer = ctx.connection.createPeer({ principal: { kind: 'owner' } })
++          login = {
++            peer,
++            device: { id: randomUUID(), kind: 'browser', secure: ctx.webServer.protocol === 'https:', loginAt: Date.now() },
++          }
++          loginPeers.set(DEBUG_PEER_KEY, login)
++          try {
++            ctx.get('deviceHub')?.bindLogin(peer, login.device)
++          } catch (error) {
++            releasePeer(DEBUG_PEER_KEY)
++            throw error
++          }
++        }
++        return login.peer
++      }
 +      if (!checkRequest(request)) return undefined
 +      const token = cookieOf(request, COOKIE_NAME)
 +      let login = loginPeers.get(token)
@@ -231,7 +262,31 @@ index 13b1717..02d292a 100644
    function createSession(username, ttl) {
      const token = randomBytes(24).toString('hex')
      const ttlMs = ttl > 0 ? ttl * 3600 * 1000 : SESSION_BROWSER_TTL_MS
-@@ -1457,6 +1535,7 @@ export async function apply(ctx) {
+@@ -1389,18 +1495,19 @@ export async function apply(ctx) {
+     return hostDirect(ctx, req)
+   }
+ 
+-  /** 准入：插件会话 或 宿主直连 —— 用于 /api、/plugins、WebSocket 与插件自身端点。 */
++  /** 准入：插件会话 或 宿主直连 或 本地调试旁路 —— 用于 /api、/plugins、WebSocket 与插件自身端点。 */
+   function admitted(req) {
+-    return checkRequest(req) || hostAdmitted(req)
++    return checkRequest(req) || hostAdmitted(req) || bypassEnabled
+   }
+ 
+   /**
+-   * 文档级准入：只认插件会话，外加核心自己的 token 交换。
++   * 文档级准入：只认插件会话，外加核心自己的 token 交换；本地调试旁路仅在
++   * 三条件联合满足时放行。
+    * 刻意**不**接受 hostAdmitted()：浏览器访问 WebUI 依旧会落到登录页，
+    * 口令闸门对"知道 token 的远端客户端"依然有效。
+    */
+   function admittedDocument(req) {
+-    return checkRequest(req) || coreTokenExchange(ctx, req)
++    return checkRequest(req) || coreTokenExchange(ctx, req) || bypassEnabled
+   }
+ 
+   // H2: 安装运行时路由闸门
+@@ -1457,6 +1564,7 @@ export async function apply(ctx) {
    ctx.effect(() => ctx.webServer.register({
      kind: 'exact',
      path: '/dsh-webui-auth/login',
@@ -239,7 +294,7 @@ index 13b1717..02d292a 100644
      handler: async (req, res) => {
        try {
          if (req.method === 'GET' || req.method === 'HEAD') {
-@@ -1533,6 +1612,7 @@ export async function apply(ctx) {
+@@ -1533,6 +1641,7 @@ export async function apply(ctx) {
    ctx.effect(() => ctx.webServer.register({
      kind: 'exact',
      path: '/dsh-webui-auth/setup',
@@ -247,7 +302,7 @@ index 13b1717..02d292a 100644
      handler: async (req, res) => {
        try {
          if (req.method !== 'POST') {
-@@ -1591,6 +1671,7 @@ export async function apply(ctx) {
+@@ -1591,6 +1700,7 @@ export async function apply(ctx) {
    ctx.effect(() => ctx.webServer.register({
      kind: 'exact',
      path: '/dsh-webui-auth/logout',
@@ -255,7 +310,7 @@ index 13b1717..02d292a 100644
      handler: async (req, res) => {
        try {
          if (req.method !== 'POST') {
-@@ -1628,6 +1709,7 @@ export async function apply(ctx) {
+@@ -1628,6 +1738,7 @@ export async function apply(ctx) {
    ctx.effect(() => ctx.webServer.register({
      kind: 'exact',
      path: '/dsh-webui-auth/desktop-session',
@@ -263,7 +318,7 @@ index 13b1717..02d292a 100644
      handler: async (req, res) => {
        try {
          if (req.method !== 'POST') {
-@@ -1660,6 +1742,7 @@ export async function apply(ctx) {
+@@ -1660,6 +1771,7 @@ export async function apply(ctx) {
    ctx.effect(() => ctx.webServer.register({
      kind: 'exact',
      path: '/dsh-webui-auth/status',
@@ -271,7 +326,7 @@ index 13b1717..02d292a 100644
      handler: async (req, res) => {
        try {
          if (req.method !== 'GET' && req.method !== 'HEAD') {
-@@ -1697,6 +1780,7 @@ export async function apply(ctx) {
+@@ -1697,6 +1809,7 @@ export async function apply(ctx) {
    ctx.effect(() => ctx.webServer.register({
      kind: 'exact',
      path: '/dsh-webui-auth/audit',
@@ -279,7 +334,7 @@ index 13b1717..02d292a 100644
      handler: async (req, res) => {
        try {
          if (req.method !== 'GET' && req.method !== 'HEAD') {
-@@ -1723,6 +1807,7 @@ export async function apply(ctx) {
+@@ -1723,6 +1836,7 @@ export async function apply(ctx) {
    ctx.effect(() => ctx.webServer.register({
      kind: 'exact',
      path: '/dsh-webui-auth/configure',
@@ -287,7 +342,7 @@ index 13b1717..02d292a 100644
      handler: async (req, res) => {
        try {
          if (req.method !== 'POST') {
-@@ -1810,6 +1895,7 @@ export async function apply(ctx) {
+@@ -1810,6 +1924,7 @@ export async function apply(ctx) {
    ctx.effect(() => ctx.webServer.register({
      kind: 'exact',
      path: '/dsh-webui-auth/disable',
@@ -295,7 +350,7 @@ index 13b1717..02d292a 100644
      handler: async (req, res) => {
        try {
          if (req.method !== 'POST') {
-@@ -1847,12 +1933,160 @@ export async function apply(ctx) {
+@@ -1847,12 +1962,160 @@ export async function apply(ctx) {
      },
    }), 'dsh-webui-auth: disable')
  
@@ -438,7 +493,7 @@ index 13b1717..02d292a 100644
 +      const root = url.pathname === '/'
 +      if (!root && ctx.webServer.match(url.pathname)) return next()
 +      desktopAdapter.remember(req, res)
-+      if (checkRequest(req)) {
++      if (checkRequest(req) || bypassEnabled) {
 +        if (desktopAdapter.restore(req, res)) return
 +        return next()
 +      }
@@ -702,15 +757,90 @@ index 0000000..349e7c6
 +    };
 +  }
 +})();
+diff --git a/local-debug-bypass.js b/local-debug-bypass.js
+new file mode 100644
+index 0000000..9210aac
+--- /dev/null
++++ b/local-debug-bypass.js
+@@ -0,0 +1,68 @@
++/**
++ * 本地调试旁路（local debug bypass）。
++ *
++ * 仅在以下三个条件**同时**满足时才放行，任一不满足即 fail-closed 不放行：
++ *
++ *   1. 显式环境变量开关打开：`DSH_AUTH_BYPASS=1`（true/on/yes 亦可）；
++ *   2. 当前运行在隔离 profile：`DSH_HOME` 已设置且解析后不等于默认 `~/.dsh`；
++ *   3. WebServer 监听在回环地址（127/8、`::1`、IPv4-mapped 回环或 `localhost`）。
++ *
++ * 三条件在插件**启动期**一次性核验（绑定地址属于配置，逐请求无法被代理改写），
++ * 逐请求复用这个结论。刻意**不**依据工作目录、cwd、`/tmp` 路径或任何其它路径特征
++ * 自动免除鉴权；也**不**在本模块内改动 connection 层 peer 判定。放行只发生在插件自身
++ * 闸门与认证策略判定内，供 webui-auth 复用现有 owner peer 流程。
++ */
++
++const BYPASS_ENV = 'DSH_AUTH_BYPASS'
++const ON_VALUES = new Set(['1', 'true', 'on', 'yes'])
++
++function normalizeDir(dir) {
++  return String(dir || '').replace(/\\/g, '/').replace(/\/+$/, '')
++}
++
++function defaultHomeDir(env) {
++  const home = env.HOME || env.USERPROFILE || '.'
++  return normalizeDir(home) + '/.dsh'
++}
++
++/** 显式开关是否打开。 */
++export function switchOn(env) {
++  const value = env[BYPASS_ENV]
++  return typeof value === 'string' && ON_VALUES.has(value.trim().toLowerCase())
++}
++
++/** 是否运行在隔离 profile（DSH_HOME 非默认 ~/.dsh）。 */
++export function isolatedHome(env) {
++  const raw = env.DSH_HOME
++  if (typeof raw !== 'string' || raw.trim() === '') return false
++  return normalizeDir(raw) !== defaultHomeDir(env)
++}
++
++/**
++ * 绑定地址是否为回环 authority。认 127/8、`::1`、IPv4-mapped 回环，以及主机名
++ * `localhost`；通配地址（0.0.0.0/::）、局域网与公网地址一律判 false。
++ */
++export function isLoopbackBindHost(host) {
++  if (typeof host !== 'string' || host.trim() === '') return false
++  const h = host.trim().toLowerCase()
++  if (h === 'localhost') return true
++  let addr = h.startsWith('::ffff:') ? h.slice('::ffff:'.length) : h
++  addr = addr.split('%')[0]
++  if (addr === '::1') return true
++  return addr.startsWith('127.')
++}
++
++/**
++ * 联合条件是否全部满足。启动期调用一次，结果由插件逐请求复用。
++ *
++ * @param {object} input
++ * @param {NodeJS.ProcessEnv} [input.env] - 环境变量；默认取 process.env
++ * @param {string|undefined} [input.host] - WebServer 绑定地址（webServer.host）
++ * @returns {boolean}
++ */
++export function evaluateBypass({ env, host } = {}) {
++  const vars = env || process.env
++  return switchOn(vars) && isolatedHome(vars) && isLoopbackBindHost(host)
++}
++
++export { BYPASS_ENV }
 diff --git a/package.json b/package.json
-index bbde452..6c3b259 100644
+index bbde452..c100ef3 100644
 --- a/package.json
 +++ b/package.json
-@@ -17,6 +17,7 @@
+@@ -17,6 +17,8 @@
      "index.js",
      "lib/client.js",
      "lib/desktop-adapter.js",
 +    "lib/auth-guard.js",
++    "local-debug-bypass.js",
      "cordis.patch.yml",
      "README.md",
      "README.en.md"

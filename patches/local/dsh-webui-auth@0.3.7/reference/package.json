@@ -1,0 +1,48 @@
+{
+  "name": "dsh-webui-auth",
+  "version": "0.3.7",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "test": "node test/host-bridge.test.mjs && node test/fallback-shape.test.mjs && node test/desktop-lock-client.test.mjs && node test/redirect-scheme.test.mjs && node test/desktop-marker-passthrough.test.mjs"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": {
+      "default": "./lib/client.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "lib/client.js",
+    "lib/desktop-adapter.js",
+    "lib/auth-guard.js",
+    "local-debug-bypass.js",
+    "cordis.patch.yml",
+    "README.md",
+    "README.en.md"
+  ],
+  "license": "MIT",
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "auth",
+    "login",
+    "gate"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-runtime",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-connection"
+      ]
+    }
+  },
+  "description": "Persistent WebUI authentication plugin for DeepSeek Harness: configure an account/password in Settings, then accessing the WebUI requires login. Zero dependencies."
+}
