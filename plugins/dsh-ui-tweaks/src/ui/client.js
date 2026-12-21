@@ -190,13 +190,23 @@ window.__ModuleLoader__.load({
       return null
     }
 
+    // pid 解析：仅接受有限数字（number 或可解析为有限数字的字符串）；非法 / 非数字串返回 null。
+    function pidOf(v) {
+      if (typeof v === 'number') return Number.isFinite(v) ? v : null
+      if (typeof v === 'string' && v.trim() !== '') {
+        const n = Number(v)
+        return Number.isFinite(n) ? n : null
+      }
+      return null
+    }
+
     // 进程签名比对：重启前记录的 pid 与当前 lastBoot.pid 不同才视为新进程；
-    // 任一侧缺 pid 不能判定（fail-closed），避免旧进程存活时误报「已重启完成」。
+    // 任一侧缺 pid / pid 非法不能判定（fail-closed），避免旧进程存活或脏数据误报「已重启完成」。
     function isNewProcess(prev, cur) {
-      const pp = prev && prev.pid
-      const cp = cur && cur.pid
+      const pp = pidOf(prev && prev.pid)
+      const cp = pidOf(cur && cur.pid)
       if (pp == null || cp == null) return false
-      return Number(pp) !== Number(cp)
+      return pp !== cp
     }
 
     function blockedReasonText(lang, reason) {
@@ -564,16 +574,11 @@ window.__ModuleLoader__.load({
           strictUp = Boolean(json && json.ok === true && st && st.scheduled === null && isNewProcess(prevBoot, st.lastBoot))
         } catch (e) { resolved = false }
         if (resolved) {
-          if (!wentDown) {
-            // 尚未观察到宕机：此刻的响应多半是旧进程，不计入恢复。
-            okStreak = 0
-          } else {
-            if (!anyUpAt) anyUpAt = Date.now()
-            okStreak = strictUp ? okStreak + 1 : 0
-            // 保守口径：仅严格判定（新进程 + 无排期）连续命中即恢复；不再以「任意可加载」兜底，
-            // 避免旧进程存活时误报重启完成。
-            if (okStreak >= POLL_OK_NEED) { await recover(); return }
-          }
+          if (!anyUpAt) anyUpAt = Date.now()
+          // 新进程签名（pid 变化 + 无排期）本身就是重启证据：即使未观察到宕机（重启快于首轮
+          // 轮询），也计入恢复累计；旧进程 / 仍有排期则清零。不做「任意可加载」兜底。
+          okStreak = strictUp ? okStreak + 1 : 0
+          if (okStreak >= POLL_OK_NEED) { await recover(); return }
         } else {
           wentDown = true
           okStreak = 0
@@ -603,7 +608,9 @@ window.__ModuleLoader__.load({
       const fresh = status.scheduled === null && isNewProcess(prev, status.lastBoot)
       if (fresh) {
         flagClear()
-        lockRelease()
+        // 重启已确认完成：跨标签互斥锁使命结束，无条件清除。刷新后新标签的归属标识
+        // 与重启前旧锁可能不一致，归属释放会清不掉而残留至过期，故这里直接移除。
+        try { localStorage.removeItem(LOCK_KEY) } catch (e) { /* ignore */ }
         toast(S(pending.lang).done, 5000)
       }
       // 未换新进程：保留 pending 标记，下次刷新继续复核；不释放他人持有的锁。

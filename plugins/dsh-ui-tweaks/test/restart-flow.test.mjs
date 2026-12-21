@@ -166,7 +166,7 @@ function buildEnv({ statusQueue, restartResp, cancelResp, sharedLocal = null }) 
     document,
     sessionStorage: memoryStorage(),
     localStorage: sharedLocal || memoryStorage(),
-    location: { href: '/' },
+    location: { href: '/', reloadCount: 0, reload() { this.reloadCount += 1 } },
     fetch,
     console,
     JSON,
@@ -187,7 +187,7 @@ function buildEnv({ statusQueue, restartResp, cancelResp, sharedLocal = null }) 
   const mod = captured.factory(() => ({ exports: {} }));
   mod.apply({ effect: () => () => {} });
 
-  return { window, mod, calls, document };
+  return { window, mod, calls, document, pendingTimers };
 }
 
 function makeMenu(labelText, lang) {
@@ -403,6 +403,12 @@ test('isNewProcess：pid 变化才判新进程；缺 pid / 相同 pid 不判', (
   assert.equal(isNewProcess(prev, { pid: null }), false, '当前缺 pid 不能判定');
   assert.equal(isNewProcess({ pid: null }, { pid: 40210 }), false, '重启前缺 pid 不能判定');
   assert.equal(isNewProcess({ pid: '40195' }, { pid: 40195 }), false, '字符串/数字 pid 归一后相同');
+  // 非法 / 脏 pid：fail-closed，不得误判新进程。
+  assert.equal(isNewProcess(prev, { pid: 'abc' }), false, '非数字字符串 pid 不能判定');
+  assert.equal(isNewProcess(prev, { pid: '12abc' }), false, '数字夹杂脏字符 pid 不能判定');
+  assert.equal(isNewProcess(prev, { pid: '' }), false, '空串 pid 不能判定');
+  assert.equal(isNewProcess(prev, { pid: NaN }), false, 'NaN pid 不能判定');
+  assert.equal(isNewProcess(prev, { pid: 40210.5 }), true, '小数 pid 正常比对');
 });
 
 test('双标签共享 localStorage：先占锁者发起重启，后者被拦截，只产生一次 POST', async () => {
@@ -485,4 +491,51 @@ test('锁归属清理：本标签卸载只释放自己的锁，保留他人持�
 
   const lock = JSON.parse(env.window.localStorage.getItem(LOCK_KEY));
   assert.equal(lock.tab, 'other', '他人持有的软锁不得被本标签卸载清除');
+});
+
+test('轮询首轮即新进程（未观察宕机）也判恢复，不误超时', async () => {
+  const oldBoot = { pid: 40195, bootAt: '2026-12-21T01:33:33.758Z' };
+  const freshBoot = { pid: 40210, bootAt: '2026-12-21T02:10:00.000Z' };
+  const mk = (boot) => ({ ok: true, status: { enabled: true, mode: 'kill', restartsInWindow: { allowed: true }, scheduled: null, lastBoot: boot } });
+  const env = buildEnv({
+    // 预检、复检为旧进程；两轮轮询均为新进程。
+    statusQueue: [mk(oldBoot), mk(oldBoot), mk(freshBoot), mk(freshBoot)],
+    restartResp: { ok: true }, cancelResp: { ok: true },
+  });
+  env.document._menus.push(makeMenu('登录 DS Bot', 'zh'));
+  env.mod.apply({ effect: () => () => {} });
+
+  env.document.querySelector('[data-uit-restart]').click();
+  await new Promise((r) => setImmediate(r));
+  const go = [...env.document.getElementById('dsh-uit-overlay').querySelectorAll('button')].find((b) => b.textContent === '确认重启');
+  go.click();
+  await new Promise((r) => setImmediate(r));
+
+  // 驱动挂起的轮询 / 恢复定时器，每轮读到新 pid，连续命中即恢复刷新。
+  for (const fn of env.pendingTimers) {
+    if (typeof fn === 'function') fn();
+    await new Promise((r) => setImmediate(r));
+  }
+
+  assert.ok(env.window.location.reloadCount > 0, '未观察宕机但已是新进程，应判恢复并刷新');
+  const overlay = env.document.getElementById('dsh-uit-overlay');
+  assert.ok(!overlay || !/超时/.test(overlay.textContent), '不得误报等待超时');
+});
+
+test('刷新复核确认新进程后：清除残留软锁（含重启前旧标签持有的锁）', async () => {
+  const prev = { pid: 40195, bootAt: '2026-12-21T01:33:33.758Z' };
+  const freshStatus = { ok: true, status: { enabled: true, mode: 'kill', restartsInWindow: { allowed: true }, scheduled: null, lastBoot: { pid: 40210, bootAt: '2026-12-21T02:10:00.000Z' } } };
+  const env = buildEnv({
+    statusQueue: [freshStatus],
+    restartResp: { ok: true }, cancelResp: { ok: true },
+  });
+  // 重启前旧标签持有的软锁（刷新后新标签归属标识与之不符）。
+  env.window.localStorage.setItem(LOCK_KEY, JSON.stringify({ at: Date.now(), tab: 'pre-reload-tab' }));
+  env.window.sessionStorage.setItem(PENDING_KEY, JSON.stringify({ at: Date.now(), lang: 'zh', prevBoot: prev }));
+  env.mod.apply({ effect: () => () => {} });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(env.window.sessionStorage.getItem(PENDING_KEY), null, '新进程到位后清 pending');
+  assert.equal(env.window.localStorage.getItem(LOCK_KEY), null, '恢复成功后无条件清除残留软锁，不等 180s 过期');
 });
