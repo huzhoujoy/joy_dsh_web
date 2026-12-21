@@ -232,6 +232,9 @@ window.__ModuleLoader__.load({
     // 每次重启操作的唯一标识：锁按操作归属，旧流程等待响应期间另一标签拿到的新锁，
     // 旧流程不得删除；服务端原子互斥仍以后端守卫为准（前端软锁仅近似）。
     let activeOpId = null
+    // 服务端在途重启操作的 opId（restart 响应回传）：取消请求必须据此归属，服务端
+    // fail-closed，缺 opId 或不匹配都会拒绝。与前端本地软锁标识 activeOpId 区分。
+    let serverOpId = null
     // 当前在途重启操作的 opId：取消 / 轮询 / 超时等异步回调据此释放锁，
     // 不回读可变全局，避免旧流程在新操作拿到锁后误删新锁。
     let currentOpId = null
@@ -239,7 +242,7 @@ window.__ModuleLoader__.load({
     let prevBoot = { pid: null, bootAt: null }
 
     function flagSet(lang, boot, op) {
-      try { sessionStorage.setItem(FLAG_KEY, JSON.stringify({ at: Date.now(), lang: lang, prevBoot: boot || prevBoot, opId: op || activeOpId })) } catch (e) { /* ignore */ }
+      try { sessionStorage.setItem(FLAG_KEY, JSON.stringify({ at: Date.now(), lang: lang, prevBoot: boot || prevBoot, opId: op || activeOpId, serverOpId: serverOpId })) } catch (e) { /* ignore */ }
     }
     // 残留标记超过等待上限视为过期：避免服务未真正重启时手动刷新误报「已重启完成」。
     function flagRead() { try { const raw = sessionStorage.getItem(FLAG_KEY); if (!raw) return null; const o = JSON.parse(raw); if (!o || typeof o.at !== 'number' || Date.now() - o.at > LOCK_MAX_MS) return null; return o } catch (e) { return null } }
@@ -479,7 +482,15 @@ window.__ModuleLoader__.load({
     async function cancelRestart() {
       const str = S(currentLang)
       try {
-        const res = await fetch(CANCEL_URL, { method: 'POST', credentials: 'same-origin' })
+        // 服务端取消接口 fail-closed：必须携带当前在途操作的服务端 opId；缺 opId 或
+        // 不匹配都会被拒绝。无本地记录的 serverOpId 时仍发送空体，由服务端拒绝而非
+        // 前端放行。
+        const res = await fetch(CANCEL_URL, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(serverOpId ? { opId: serverOpId } : {}),
+        })
         let json = null
         try { json = await res.json() } catch (e) { json = null }
         if (res.ok && json && json.ok === true && json.cancelled === true) {
@@ -488,6 +499,7 @@ window.__ModuleLoader__.load({
           flagClear()
           lockRelease(currentOpId)
           currentOpId = null
+          serverOpId = null
           busy = false
           toast(str.cancelOk)
         } else {
@@ -544,18 +556,22 @@ window.__ModuleLoader__.load({
         try { json = await res.json() } catch (e) { json = null }
         if (!active || gen !== pollGen) { busy = false; lockRelease(opId); return }
         if (res.ok && json && json.ok === true) {
+          // 保存服务端在途操作的 opId：取消请求据此归属，服务端 fail-closed 校验。
+          serverOpId = (typeof json.opId === 'string' && json.opId) || null
           // 重启指令已排期：写 pending 标记（携带重启前进程签名，供刷新后复检比对）。
           // 跨标签锁已在提交前占位，此处保留至轮询结束 / 取消 / 超时。
           flagSet(lang, prevBoot, opId)
           void pollUntilBack(gen, opId)
         } else {
           busy = false
+          serverOpId = null
           lockRelease(opId)
           const detail = (json && (json.error || json.message)) || ('HTTP ' + res.status)
           showError(S(lang).errTitle, [detail], S(lang).errClose)
         }
       } catch (err) {
         busy = false
+        serverOpId = null
         lockRelease(opId)
         const msg = (err && err.message) || String(err)
         showError(S(lang).errTitle, [S(lang).errConnect + msg], S(lang).errClose)
@@ -605,6 +621,7 @@ window.__ModuleLoader__.load({
         flagClear()
         lockRelease(opId)
         currentOpId = null
+        serverOpId = null
         showError(S(currentLang).timeoutTitle, S(currentLang).timeoutLines, S(currentLang).errClose)
       }
     }
@@ -617,12 +634,15 @@ window.__ModuleLoader__.load({
       try { pending = flagRead() } catch (e) { pending = null }
       if (!pending) return
       const prev = pending.prevBoot || { pid: null, bootAt: null }
+      // 刷新后恢复服务端在途操作 opId：后续取消请求仍可据此归属。
+      serverOpId = (typeof pending.serverOpId === 'string' && pending.serverOpId) || null
       let status = null
       try { status = await fetchStatus() } catch (e) { status = null }
       if (!status) return // 服务仍在拉起 / 不可达：保留标记，本轮不打扰
       const fresh = status.scheduled === null && isNewProcess(prev, status.lastBoot)
       if (fresh) {
         flagClear()
+        serverOpId = null
         // 重启已确认完成：仅释放归属本次重启操作（opId 匹配）的锁。刷新后若另一标签已拿到
         // 新操作的锁（opId 不同），保留新锁；旧 pending 缺 opId（历史记录）时也不删他人锁，
         // 一律靠锁过期机制清理，避免旧流程误删新操作持有的锁。
@@ -654,6 +674,7 @@ window.__ModuleLoader__.load({
             flagClear()
             lockRelease()
             currentOpId = null
+            serverOpId = null
             try { document.querySelectorAll('[data-uit-restart]').forEach((n) => n.remove()) } catch (e) { /* ignore */ }
           }, 'dsh-ui-tweaks: ui tweaks')
         }

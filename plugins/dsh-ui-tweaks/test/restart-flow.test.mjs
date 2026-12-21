@@ -576,3 +576,34 @@ test('旧 pending 缺 opId：确认新进程也不删除他人新操作持有的
   const lock = JSON.parse(env.window.localStorage.getItem(LOCK_KEY));
   assert.equal(lock.opId, 'op-new', '缺 opId 的旧 pending 不得误删他人新操作锁，靠过期机制清理');
 });
+
+test('取消重启：POST 携带服务端在途操作 opId，归属当前重启操作', async () => {
+  const okStatus = { enabled: true, mode: 'kill', restartsInWindow: { allowed: true }, scheduled: null };
+  const env = buildEnv({
+    statusQueue: [{ ok: true, status: okStatus }, { ok: true, status: okStatus }],
+    restartResp: { ok: true, scheduled: true, opId: 'srv-op-123' },
+    cancelResp: { ok: true, cancelled: true },
+  });
+  env.document._menus.push(makeMenu('登录 DS Bot', 'zh'));
+  env.mod.apply({ effect: () => () => {} });
+
+  env.document.querySelector('[data-uit-restart]').click();
+  await new Promise((r) => setImmediate(r));
+  const go = [...env.document.getElementById('dsh-uit-overlay').querySelectorAll('button')].find((b) => b.textContent === '确认重启');
+  go.click();
+  await new Promise((r) => setImmediate(r));
+
+  // 服务端 opId 写入 pending 标记，供刷新后取消归属。
+  const pending = JSON.parse(env.window.sessionStorage.getItem(PENDING_KEY));
+  assert.equal(pending.serverOpId, 'srv-op-123', 'pending 标记持久化服务端 opId');
+
+  const cancel = [...env.document.getElementById('dsh-uit-overlay').querySelectorAll('button')].find((b) => b.textContent === '取消重启');
+  assert.ok(cancel, 'pending 浮层出现取消按钮');
+  cancel.click();
+  await new Promise((r) => setImmediate(r));
+
+  const cancelCall = env.calls.find((c) => c.url === CANCEL_URL);
+  assert.ok(cancelCall, '应 POST cancel');
+  const body = JSON.parse(cancelCall.opts.body || '{}');
+  assert.equal(body.opId, 'srv-op-123', '取消请求必须携带服务端在途 opId');
+});
