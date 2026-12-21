@@ -56,7 +56,9 @@ async 期间无在途占位，两个请求可交错并排期；取消不带操�
 补丁要真正生效需在生产 profile `pnpm-workspace.yaml` `patchedDependencies` 绑定本补丁、
 `pnpm install`、重启 web 并核对安装态；本轮纪律下未执行。
 
-## ds-bot@0.4.15.patch — 0.4.15 隔离重基（2026-12-20 重基，48 hunk / 12 文件，sha256 `817fb58b…`）
+## ds-bot@0.4.15.patch — 0.4.15 隔离重基（2026-12-21 U2 移动端布局增量，57 hunk / 12 文件，sha256 `412a7503…`）
+
+> 2026-12-20 重基基线为 48 hunk / 12 文件，sha256 `817fb58b…`；2026-12-21 在其上叠加 U2 移动端布局（rail 视口感知收窄 56px + 窄轨 CSS 协同 + 全宽底部横栏收纳次级入口 + 列表独立滚动），重生成完整补丁至 57 hunk / 12 文件。
 
 从 0.4.14 活补丁（`7cf814c4…`，48 hunk / 12 文件）在隔离目录对全新 npm `ds-bot@0.4.15`
 tarball 逐 hunk 重基；**未改运行时**（`~/.dsh/profiles/web` 安装树、活补丁、profile 绑定均未动，

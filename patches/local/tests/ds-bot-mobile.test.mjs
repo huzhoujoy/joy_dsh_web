@@ -1,0 +1,112 @@
+/**
+ * ds-bot@0.4.15 宿主补丁 —— U2 移动端完整布局回归测试。
+ *
+ * 覆盖（第七轮验收要求）：
+ *  1. 模型层：rail 宽度按视口感知收窄（≤767px → 56px，桌面保留 88px）；
+ *  2. 全宽底部导航：窄视口 rail 态次级入口栏提升为 fixed 全宽横栏，覆盖 core 原生底栏；
+ *  3. 会话列表占满剩余高度并独立滚动（padding-bottom 留出底栏高度）；
+ *  4. 桌面布局回归：桌面常量 88px 保留，窄视口规则选择器限定 .bt-rail，open 态容器不被覆盖；
+ *  5. 不运行时搬移 React 管理的原生 DOM 节点（无 removeChild / 节点迁移）。
+ *
+ * 纪律：纯静态源码断言 + 轻量 vm 求值模型层纯函数；不读真实 ~/.dsh，不触发重启，不打生产节点。
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+
+const REFERENCE = path.resolve(import.meta.dirname, '..', 'ds-bot@0.4.15', 'reference', 'client.js');
+const SRC = fs.readFileSync(REFERENCE, 'utf8');
+
+/** 抽 767px media 块：从 media 行到其闭合的顶层 '}' 行。 */
+function narrowMediaBlock(src) {
+  const lines = src.split('\n');
+  const mi = lines.findIndex((l) => l.includes('@media (max-width:767px)'));
+  if (mi < 0) return '';
+  const out = [];
+  for (let i = mi; i < lines.length; i++) {
+    out.push(lines[i]);
+    if (i > mi && /^\s*}\s*$/.test(lines[i])) break;
+  }
+  return out.join('\n');
+}
+
+function constVal(name) {
+  const m = SRC.match(new RegExp(`var ${name}\\s*=\\s*(\\d+)`));
+  assert.ok(m, `模型层常量 ${name} 必须存在`);
+  return Number(m[1]);
+}
+
+test('模型层：桌面 rail 88px 保留，移动端 56px，断点 767px', () => {
+  assert.equal(constVal('RAIL_WIDTH'), 88, '桌面 rail 宽度必须保留 88px');
+  assert.equal(constVal('RAIL_WIDTH_MOBILE'), 56, '移动端 rail 必须收窄到 56px');
+  assert.equal(constVal('MOBILE_MAX'), 767, '移动端断点应为 767px');
+});
+
+test('模型层：railWidthFor 按视口返回正确宽度', () => {
+  const RAIL_WIDTH = constVal('RAIL_WIDTH');
+  const RAIL_WIDTH_MOBILE = constVal('RAIL_WIDTH_MOBILE');
+  const MOBILE_MAX = constVal('MOBILE_MAX');
+  const fnMatch = SRC.match(/var railWidthFor\s*=\s*\(viewport\)\s*=>\s*([^;]+);/);
+  assert.ok(fnMatch, 'railWidthFor 函数必须存在');
+  const railWidthFor = vm.runInNewContext(`(viewport) => ${fnMatch[1]}`, {
+    RAIL_WIDTH, RAIL_WIDTH_MOBILE, MOBILE_MAX,
+  });
+  assert.equal(railWidthFor(390), 56, '390px 视口应为移动端 56px');
+  assert.equal(railWidthFor(767), 56, '767px 视口仍属移动端');
+  assert.equal(railWidthFor(768), 88, '768px 及以上回到桌面 88px');
+  assert.equal(railWidthFor(967), 88, '桌面 967px 应为 88px');
+});
+
+test('模型层：frameLayout / dragColumn 的 occupied 派生自视口感知 rail', () => {
+  assert.match(SRC, /const rail = railWidthFor\(viewport\)/, 'frameLayout 必须按视口派生 rail');
+  assert.match(SRC, /const rail = railWidthFor\(viewport\)/, 'dragColumn 必须按视口派生 rail');
+  // occupied 不再写死 RAIL_WIDTH，窄屏/宽屏都走 rail 变量。
+  assert.match(SRC, /left === "hidden" \? 0 : rail/, 'occupied 必须使用派生 rail 变量');
+  assert.doesNotMatch(SRC, /RAIL_SNAP/, '旧的写死 RAIL_SNAP 常量应已移除');
+});
+
+test('全宽底部导航：rail 态次级入口栏提升为 fixed 全宽横栏', () => {
+  const block = narrowMediaBlock(SRC);
+  assert.match(block, /\.bt-rail \.bt-leftcol-foot-rail\{[^}]*position:fixed/, '底栏必须脱离轨列 fixed 定位');
+  assert.match(block, /\.bt-rail \.bt-leftcol-foot-rail\{[^}]*width:100%/, '底栏必须全宽');
+  assert.match(block, /\.bt-rail \.bt-leftcol-foot-rail\{[^}]*flex-direction:row/, '底栏必须横向排列');
+  assert.match(block, /\.bt-rail \.bt-leftcol-foot-rail\{[^}]*justify-content:space-around/, '底栏入口均匀分布');
+});
+
+test('会话列表：占满剩余高度并独立滚动，留出底栏高度', () => {
+  const block = narrowMediaBlock(SRC);
+  assert.match(block, /\.bt-rail \.bt-list\{[^}]*flex:1 1 auto/, '列表必须占满剩余高度');
+  assert.match(block, /\.bt-rail \.bt-list\{[^}]*min-height:0/, '列表必须可收缩参与滚动');
+  assert.match(block, /\.bt-rail \.bt-list\{[^}]*overflow-y:auto/, '列表必须纵向独立滚动');
+  assert.match(block, /\.bt-rail \.bt-list\{[^}]*padding-bottom:72px/, '列表底部须留出全宽底栏高度');
+});
+
+test('覆盖 core 原生移动底栏，避免双底栏重叠', () => {
+  const block = narrowMediaBlock(SRC);
+  assert.match(block, /\.lmLv0q_navRow\{display:none\}/, 'core 原生底部导航须几何隐藏');
+});
+
+test('桌面回归：窄视口规则选择器限定 rail 作用域，open 态容器不被覆盖', () => {
+  const block = narrowMediaBlock(SRC);
+  const rules = block.split('}').map((r) => r.split('{')[0]).filter((s) => /\./.test(s));
+  // rail 作用域内允许出现的 rail 态类名（顶条 / 底栏 / 列表 / 行 / 头像 / 内层账户）。
+  const railScoped = ['.bt-rail', '.bt-rail-top', '.bt-leftcol-foot-rail', '.bt-row', '.bt-list', '.bt-agent', '.bt-agent-ava', '.bt-you'];
+  for (const group of rules) {
+    if (group.includes('.lmLv0q_navRow')) continue; // core 原生底栏隐藏，全局特例
+    const clean = group.replace(/:(?:is|where|not)\([^)]*\)/g, '');
+    const scoped = railScoped.some((cls) => clean.includes(cls));
+    assert.ok(scoped, `选择器组 ${group.trim()} 必须限定 rail 作用域`);
+  }
+  assert.doesNotMatch(block, /\.bt-side-top/, '不得覆盖桌面 open 态顶条 .bt-side-top');
+  assert.doesNotMatch(block, /\.bt-leftcol-foot(?![-\w])/, '不得覆盖桌面 open 态底栏 .bt-leftcol-foot');
+});
+
+test('底栏仅做几何提升，不运行时搬移 React 管理的原生节点', () => {
+  // 本轮新增的底栏规则是纯 CSS 几何定位，不携带 DOM 节点迁移语义。
+  const block = narrowMediaBlock(SRC);
+  const footRule = block.match(/\.bt-rail \.bt-leftcol-foot-rail\{[^}]*\}/)?.[0] ?? '';
+  assert.ok(footRule, '底栏规则必须存在');
+  assert.ok(!/appendChild|removeChild|insertBefore/.test(footRule), '底栏规则不得包含节点迁移操作');
+});
