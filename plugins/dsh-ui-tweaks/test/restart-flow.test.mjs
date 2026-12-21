@@ -120,7 +120,7 @@ class MockElement {
   focus() {}
 }
 
-function buildEnv({ statusQueue, restartResp, cancelResp }) {
+function buildEnv({ statusQueue, restartResp, cancelResp, sharedLocal = null }) {
   const calls = [];
   const body = new MockElement('body');
   const head = new MockElement('head');
@@ -165,7 +165,7 @@ function buildEnv({ statusQueue, restartResp, cancelResp }) {
   const window = {
     document,
     sessionStorage: memoryStorage(),
-    localStorage: memoryStorage(),
+    localStorage: sharedLocal || memoryStorage(),
     location: { href: '/' },
     fetch,
     console,
@@ -308,7 +308,7 @@ test('复检拦截：预检允许、复检发现已排期 → 不 POST restart',
 const PENDING_KEY = 'dsh-uit-restart-pending';
 const LOCK_KEY = 'dsh-uit-restart-lock';
 
-test('重启指令排期成功后才写 pending 标记与跨标签锁', async () => {
+test('确认后跨标签锁先于 POST 占位，pending 标记在排期成功后写入', async () => {
   const okStatus = { enabled: true, mode: 'kill', restartsInWindow: { allowed: true }, scheduled: null };
   const { mod, document, calls, window } = buildEnv({
     statusQueue: [{ ok: true, status: okStatus }, { ok: true, status: okStatus }],
@@ -320,7 +320,7 @@ test('重启指令排期成功后才写 pending 标记与跨标签锁', async ()
 
   document.querySelector('[data-uit-restart]').click();
   await new Promise((r) => setImmediate(r));
-  // 确认浮层阶段：尚未 POST，也未写任何标记。
+  // 确认浮层阶段：尚未进入 startRestart，未占锁、未写任何标记。
   assert.ok(!calls.some((c) => c.url === RESTART_URL));
   assert.equal(window.sessionStorage.getItem(PENDING_KEY), null);
   assert.equal(window.localStorage.getItem(LOCK_KEY), null);
@@ -331,7 +331,10 @@ test('重启指令排期成功后才写 pending 标记与跨标签锁', async ()
 
   assert.ok(calls.some((c) => c.url === RESTART_URL), '排期成功应 POST restart');
   assert.ok(window.sessionStorage.getItem(PENDING_KEY), 'POST 成功后才写 pending 标记');
-  assert.ok(window.localStorage.getItem(LOCK_KEY), 'POST 成功后才写跨标签锁');
+  assert.ok(window.localStorage.getItem(LOCK_KEY), '确认后/POST 前已占位跨标签锁');
+  // 锁记录归属本标签。
+  const lock = JSON.parse(window.localStorage.getItem(LOCK_KEY));
+  assert.ok(lock.tab && lock.tab.length > 0, '软锁携带本标签归属标识');
 });
 
 test('复检拦截：不写 pending 标记与锁', async () => {
@@ -377,4 +380,109 @@ test('另一标签已持软锁：本次拦截，不发 POST', async () => {
   await new Promise((r) => setImmediate(r));
 
   assert.ok(!calls.some((c) => c.url === RESTART_URL), '已持锁时不得重复 POST restart');
+});
+
+test('statusBlocked：scheduled 字段缺失 / 非 null 一律拦截（fail-closed）', () => {
+  const { mod } = buildEnv({ statusQueue: [], restartResp: { ok: true }, cancelResp: { ok: true } });
+  const { statusBlocked } = mod.__internals;
+  const ok = { enabled: true, mode: 'kill', restartsInWindow: { allowed: true }, scheduled: null };
+  assert.equal(statusBlocked(ok), null);
+  // 字段缺失：不得误放行。
+  assert.equal(statusBlocked({ ...ok, scheduled: undefined }), 'scheduled');
+  assert.equal(statusBlocked({ ...ok, scheduled: {} }), 'scheduled');
+  assert.equal(statusBlocked({ ...ok, scheduled: 'pending' }), 'scheduled');
+  assert.equal(statusBlocked({ ...ok, scheduled: 1 }), 'scheduled');
+});
+
+test('isNewProcess：pid 变化才判新进程；缺 pid / 相同 pid 不判', () => {
+  const { mod } = buildEnv({ statusQueue: [], restartResp: { ok: true }, cancelResp: { ok: true } });
+  const { isNewProcess } = mod.__internals;
+  const prev = { pid: 40195, bootAt: '2026-12-21T01:33:33.758Z' };
+  assert.equal(isNewProcess(prev, { pid: 40195, bootAt: '2026-12-21T02:00:00.000Z' }), false, 'pid 相同即旧进程');
+  assert.equal(isNewProcess(prev, { pid: 40210, bootAt: '2026-12-21T02:00:00.000Z' }), true, 'pid 不同即新进程');
+  assert.equal(isNewProcess(prev, { pid: null }), false, '当前缺 pid 不能判定');
+  assert.equal(isNewProcess({ pid: null }, { pid: 40210 }), false, '重启前缺 pid 不能判定');
+  assert.equal(isNewProcess({ pid: '40195' }, { pid: 40195 }), false, '字符串/数字 pid 归一后相同');
+});
+
+test('双标签共享 localStorage：先占锁者发起重启，后者被拦截，只产生一次 POST', async () => {
+  const okStatus = { enabled: true, mode: 'kill', restartsInWindow: { allowed: true }, scheduled: null };
+  const sharedLocal = memoryStorage();
+  const envA = buildEnv({
+    statusQueue: [{ ok: true, status: okStatus }, { ok: true, status: okStatus }],
+    restartResp: { ok: true }, cancelResp: { ok: true }, sharedLocal,
+  });
+  const envB = buildEnv({
+    statusQueue: [{ ok: true, status: okStatus }],
+    restartResp: { ok: true }, cancelResp: { ok: true }, sharedLocal,
+  });
+  envA.document._menus.push(makeMenu('登录 DS Bot', 'zh'));
+  envB.document._menus.push(makeMenu('登录 DS Bot', 'zh'));
+  envA.mod.apply({ effect: () => () => {} });
+  envB.mod.apply({ effect: () => () => {} });
+
+  // 标签 A：点击预检 → 确认重启（占锁并 POST）。
+  envA.document.querySelector('[data-uit-restart]').click();
+  await new Promise((r) => setImmediate(r));
+  const goA = [...envA.document.getElementById('dsh-uit-overlay').querySelectorAll('button')].find((b) => b.textContent === '确认重启');
+  goA.click();
+  await new Promise((r) => setImmediate(r));
+
+  // 标签 B：此时 A 已持锁，点击预检后确认应被拦截。
+  envB.document.querySelector('[data-uit-restart]').click();
+  await new Promise((r) => setImmediate(r));
+  const goB = [...envB.document.getElementById('dsh-uit-overlay').querySelectorAll('button')].find((b) => b.textContent === '确认重启');
+  goB.click();
+  await new Promise((r) => setImmediate(r));
+
+  const postsA = envA.calls.filter((c) => c.url === RESTART_URL).length;
+  const postsB = envB.calls.filter((c) => c.url === RESTART_URL).length;
+  assert.equal(postsA, 1, '先占锁标签应发起一次重启');
+  assert.equal(postsB, 0, '后到标签被软锁拦截，不得重复 POST');
+});
+
+test('刷新后复核：进程签名未变（旧进程存活）不提示重启完成；换新进程才提示', async () => {
+  const prev = { pid: 40195, bootAt: '2026-12-21T01:33:33.758Z' };
+  // 场景一：当前仍是旧 pid —— 不应 toast 完成，pending 标记保留。
+  const staleStatus = { enabled: true, mode: 'kill', restartsInWindow: { allowed: true }, scheduled: null, lastBoot: { pid: 40195, bootAt: '2026-12-21T01:33:33.758Z' } };
+  const env1 = buildEnv({
+    statusQueue: [{ ok: true, status: staleStatus }],
+    restartResp: { ok: true }, cancelResp: { ok: true },
+  });
+  env1.window.sessionStorage.setItem(PENDING_KEY, JSON.stringify({ at: Date.now(), lang: 'zh', prevBoot: prev }));
+  env1.mod.apply({ effect: () => () => {} });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.ok(env1.window.sessionStorage.getItem(PENDING_KEY), '旧进程存活：pending 标记保留，等待下次复核');
+
+  // 场景二：pid 已换新 —— 提示完成并清标记。
+  const freshStatus = { enabled: true, mode: 'kill', restartsInWindow: { allowed: true }, scheduled: null, lastBoot: { pid: 40210, bootAt: '2026-12-21T02:10:00.000Z' } };
+  const env2 = buildEnv({
+    statusQueue: [{ ok: true, status: freshStatus }],
+    restartResp: { ok: true }, cancelResp: { ok: true },
+  });
+  env2.window.sessionStorage.setItem(PENDING_KEY, JSON.stringify({ at: Date.now(), lang: 'zh', prevBoot: prev }));
+  env2.mod.apply({ effect: () => () => {} });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(env2.window.sessionStorage.getItem(PENDING_KEY), null, '新进程到位后清 pending 标记');
+});
+
+test('锁归属清理：本标签卸载只释放自己的锁，保留他人持有的软锁', async () => {
+  const okStatus = { enabled: true, mode: 'kill', restartsInWindow: { allowed: true }, scheduled: null };
+  const env = buildEnv({
+    statusQueue: [{ ok: true, status: okStatus }],
+    restartResp: { ok: true }, cancelResp: { ok: true },
+  });
+  // 他人标签持有的未过期软锁。
+  env.window.localStorage.setItem(LOCK_KEY, JSON.stringify({ at: Date.now(), tab: 'other' }));
+  let dispose = null;
+  env.mod.apply({ effect: (fn) => { dispose = fn; return () => {}; } });
+  await new Promise((r) => setImmediate(r));
+
+  // 模拟本标签插件卸载：触发 effect 清理。
+  dispose();
+
+  const lock = JSON.parse(env.window.localStorage.getItem(LOCK_KEY));
+  assert.equal(lock.tab, 'other', '他人持有的软锁不得被本标签卸载清除');
 });
