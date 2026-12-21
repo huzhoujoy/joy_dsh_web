@@ -116,3 +116,9 @@ test('样式标签幂等注入：重复 apply 不重复插 <style>', () => {
   assert.equal(styles.length, 1, '样式标签只注入一个（幂等）');
   assert.match(styles[0].textContent || '', /@media \(max-width:767px\)/, '样式内容含窄视口规则');
 });
+
+test('账户按钮内层 .bt-you 与头像同步收小，避免内层 56px 撑破重叠', () => {
+  const block = narrowMediaBlock(CLIENT_SRC);
+  assert.match(block, /\.bt-you\{width:40px;height:40px/, '内层 .bt-you 必须与外层按钮同步收小到 40px');
+  assert.match(block, /\.bt-agent-ava\{width:32px/, 'rail 会话头像在窄视口协调收小');
+});

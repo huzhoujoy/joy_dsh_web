@@ -241,13 +241,18 @@ window.__ModuleLoader__.load({
         '.dsh-uit-toast{position:fixed;left:50%;bottom:32px;transform:translateX(-50%);z-index:100001;background:var(--bt-card,#fff);color:var(--bt-ink,#18181b);border:.5px solid var(--bt-line-2,rgba(0,0,0,.12));border-radius:10px;box-shadow:0 6px 24px rgba(0,0,0,.16);padding:8px 16px;font-size:13px;line-height:18px;animation:dsh-uit-fade .2s ease-out}',
         // 功能 3 —— 窄视口 rail 侧栏瘦身（手机/窄窗口 <768px）。
         // 仅命中 rail 态（.bt-rail），桌面 open 态（.bt-side，无 .bt-rail）不命中；
-        // 不隐藏、不移除任何原生产节点，不改 rail 宽度（RAIL_WIDTH 由宿主 frameLayout 驱动）。
+        // 不隐藏、不移除任何原生产节点。rail 栏宽由宿主 frameLayout / RAIL_WIDTH 经内联
+        // width 驱动，纯 CSS 收窄会与内容区偏移错位，故栏宽响应式属宿主补丁范围（见报告）。
         '@media (max-width:767px){',
         '  .bt-rail .bt-rail-top .bt-round,',
-        '  .bt-rail .bt-leftcol-foot-rail > :is(.bt-round,.bt-account){width:40px;height:40px;flex:none}',
+        '  .bt-rail .bt-leftcol-foot-rail > :is(.bt-round,.bt-account),',
+        '  .bt-rail .bt-leftcol-foot-rail .bt-you{width:40px;height:40px;flex:none}',
         '  .bt-rail .bt-rail-top .bt-round svg,',
-        '  .bt-rail .bt-leftcol-foot-rail > :is(.bt-round,.bt-account) svg{width:18px;height:18px}',
+        '  .bt-rail .bt-leftcol-foot-rail > :is(.bt-round,.bt-account) svg,',
+        '  .bt-rail .bt-leftcol-foot-rail .bt-you svg{width:18px;height:18px}',
         '  .bt-rail .bt-rail-top{gap:6px;padding-bottom:6px}',
+        '  .bt-rail .bt-agent{width:40px}',
+        '  .bt-rail .bt-agent-ava{width:32px;height:32px}',
         '  /* 底部次级入口由竖向堆叠改为横向两列排布，把纵向高度让给列表 */',
         '  .bt-rail .bt-leftcol-foot-rail{flex-direction:row;flex-wrap:wrap;justify-content:center;gap:6px}',
         '  /* 列表占满中间剩余高度，独立纵向滚动，隐藏 rail 滚动条 */',
