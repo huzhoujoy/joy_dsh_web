@@ -569,6 +569,7 @@ export function apply(ctx, rawConfig) {
       resolveRestartMode,
     }),
     cancelPendingRestart,
+    getActiveRestart,
     getRestartStatus: async () => {
       const mode = live().restartMode || 'kill'
       const unit = unitName()

@@ -130,6 +130,7 @@ export function registerRoutes(ctx, {
           lastDiff: lastReport?.diff || null,
           history,
           scheduled: activeRestart ? {
+            opId: activeRestart.opId,
             scheduledAt: activeRestart.scheduledAt,
             at: activeRestart.at,
             delayMs: activeRestart.delayMs,

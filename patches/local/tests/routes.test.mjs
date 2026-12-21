@@ -173,3 +173,16 @@ test('cancel 未携带 opId：fail-closed 拒绝，不取消当前操作', async
   assert.equal(e.state.getActiveRestart().opId, active.opId);
   for (const t of e.activeTimers) { clearTimeout(t); e.activeTimers.delete(t); }
 });
+
+test('status 轮询暴露在途 opId，供上游前端取消按钮归属', async () => {
+  const e = env();
+  const r = makeRes();
+  await e.handlers[RESTART](makeReq({ body: { confirm: true, delayMs: 1000 } }), r);
+  const active = e.state.getActiveRestart();
+
+  const rs = makeRes();
+  await e.handlers['/dsh-smart-restart/status'](makeReq({ method: 'GET' }), rs);
+  assert.equal(rs.statusCode, 200);
+  assert.equal(rs.json.status.scheduled.opId, active.opId);
+  for (const t of e.activeTimers) { clearTimeout(t); e.activeTimers.delete(t); }
+});

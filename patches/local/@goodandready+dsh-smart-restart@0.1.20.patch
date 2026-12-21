@@ -1,5 +1,75 @@
+diff --git a/lib/chat-command.js b/lib/chat-command.js
+index 3f65c15..d75fd2d 100644
+--- a/lib/chat-command.js
++++ b/lib/chat-command.js
+@@ -263,6 +263,7 @@ export function registerChatCommand(ctx, deps) {
+     executeRestartPipeline,
+     cancelPendingRestart,
+     getRestartStatus,
++    getActiveRestart,
+     live,
+   } = deps
+ 
+@@ -289,8 +290,10 @@ export function registerChatCommand(ctx, deps) {
+       }
+ 
+       if (parsed.action === 'cancel') {
++        const active = typeof getActiveRestart === 'function' ? getActiveRestart() : null
++        const activeOpId = active && typeof active.opId === 'string' ? active.opId : undefined
+         const res = typeof cancelPendingRestart === 'function'
+-          ? cancelPendingRestart(parsed.reason ? `chat: ${parsed.reason}` : 'chat command')
++          ? cancelPendingRestart(parsed.reason ? `chat: ${parsed.reason}` : 'chat command', activeOpId)
+           : { ok: false, cancelled: false }
+         if (res.cancelled) {
+           return '✅ **Pending restart cancelled.** Intent cleaned up and scheduled timer stopped.'
+diff --git a/lib/client.js b/lib/client.js
+index a2c1843..7724490 100644
+--- a/lib/client.js
++++ b/lib/client.js
+@@ -214,6 +214,7 @@ window.__ModuleLoader__.load({
+       const [actionMsg, setActionMsg] = React.useState('')
+       const [actionBusy, setActionBusy] = React.useState(false)
+       const [showHistory, setShowHistory] = React.useState(false)
++      const [serverOpId, setServerOpId] = React.useState(null)
+ 
+       const snap = scope && typeof scope.getSnapshot === 'function' ? scope.getSnapshot() : null
+       const status = (snap && snap.status) || (scope ? 'loading' : 'unavailable')
+@@ -312,6 +313,8 @@ window.__ModuleLoader__.load({
+           })
+           const json = await res.json()
+           if (json.ok) {
++            const opId = typeof json.opId === 'string' ? json.opId : null
++            setServerOpId(opId)
+             setActionMsg(t('restartingIn').replace('{seconds}', String(restartDelay)))
+             setShowConfirm(false)
+             setServerStatus((prev) => ({
+@@ -320,6 +323,7 @@ window.__ModuleLoader__.load({
+                 at: json.at,
+                 delayMs: json.delayMs,
+                 reason: json.reason,
++                opId,
+               },
+             }))
+           } else {
+@@ -336,12 +340,16 @@ window.__ModuleLoader__.load({
+         setActionBusy(true)
+         try {
+           if (typeof fetch !== 'function') return
++          const scheduledOpId = serverStatus && serverStatus.scheduled && serverStatus.scheduled.opId
++          const activeOpId = serverOpId || scheduledOpId || null
+           const res = await fetch('/dsh-smart-restart/cancel', {
+             method: 'POST',
+             headers: { 'Content-Type': 'application/json' },
++            body: activeOpId ? JSON.stringify({ opId: activeOpId }) : JSON.stringify({}),
+           })
+           const json = await res.json()
+           if (json.ok && json.cancelled) {
++            setServerOpId(null)
+             setActionMsg(t('restartCancelled'))
+             setServerStatus((prev) => (prev ? { ...prev, scheduled: null } : null))
+           } else {
 diff --git a/lib/index.js b/lib/index.js
-index 9e8cd86..eda740c 100644
+index 9e8cd86..2405027 100644
 --- a/lib/index.js
 +++ b/lib/index.js
 @@ -43,6 +43,7 @@ import {
@@ -116,7 +186,7 @@ index 9e8cd86..eda740c 100644
    })
  
    // Chat command /restart & middleware interceptor (#44)
-@@ -551,6 +563,10 @@ export function apply(ctx, rawConfig) {
+@@ -551,8 +563,13 @@ export function apply(ctx, rawConfig) {
        activeTimers,
        setActiveRestart,
        performRestart,
@@ -126,8 +196,11 @@ index 9e8cd86..eda740c 100644
 +      resolveRestartMode,
      }),
      cancelPendingRestart,
++    getActiveRestart,
      getRestartStatus: async () => {
-@@ -565,10 +581,10 @@ export function apply(ctx, rawConfig) {
+       const mode = live().restartMode || 'kill'
+       const unit = unitName()
+@@ -565,10 +582,10 @@ export function apply(ctx, rawConfig) {
          unit: unit || 'process',
          port: ports.length ? ports.join(', ') : 'unknown',
          guard,
@@ -142,7 +215,7 @@ index 9e8cd86..eda740c 100644
          } : null,
        }
      },
-@@ -578,6 +594,10 @@ export function apply(ctx, rawConfig) {
+@@ -578,6 +595,10 @@ export function apply(ctx, rawConfig) {
  
    const cleanup = () => {
      clearAllTimers()
@@ -268,7 +341,7 @@ index e2aa286..23c4b7a 100644
      '⏳ **Restarting DeepSeek Harness...**',
 diff --git a/lib/restart-state.js b/lib/restart-state.js
 new file mode 100644
-index 0000000..ed74a8b
+index 0000000..ded8e52
 --- /dev/null
 +++ b/lib/restart-state.js
 @@ -0,0 +1,190 @@
@@ -463,7 +536,7 @@ index 0000000..ed74a8b
 +  }
 +}
 diff --git a/lib/routes.js b/lib/routes.js
-index b2d4caa..0407737 100644
+index b2d4caa..98076c9 100644
 --- a/lib/routes.js
 +++ b/lib/routes.js
 @@ -98,6 +98,10 @@ export function registerRoutes(ctx, {
@@ -477,7 +550,15 @@ index b2d4caa..0407737 100644
  }) {
    if (typeof ctx.inject !== 'function') return
  
-@@ -146,21 +150,53 @@ export function registerRoutes(ctx, {
+@@ -126,6 +130,7 @@ export function registerRoutes(ctx, {
+           lastDiff: lastReport?.diff || null,
+           history,
+           scheduled: activeRestart ? {
++            opId: activeRestart.opId,
+             scheduledAt: activeRestart.scheduledAt,
+             at: activeRestart.at,
+             delayMs: activeRestart.delayMs,
+@@ -146,21 +151,53 @@ export function registerRoutes(ctx, {
          if (req.method !== 'POST') return writeJsonResponse(res, 405, { ok: false, error: 'POST only' })
          if (!(await authorizeRequest(req, ctx))) return writeJsonResponse(res, 403, { ok: false, error: 'Forbidden' })
          const body = await readRequestBody(req).catch(() => ({}))
@@ -536,7 +617,7 @@ index b2d4caa..0407737 100644
          }
  
          writeJson('intent.json', {
-@@ -173,30 +209,11 @@ export function registerRoutes(ctx, {
+@@ -173,30 +210,11 @@ export function registerRoutes(ctx, {
            delayMs: delay,
          })
  
@@ -569,7 +650,7 @@ index b2d4caa..0407737 100644
            delayMs: delay,
            reason,
            preflight,
-@@ -211,7 +228,8 @@ export function registerRoutes(ctx, {
+@@ -211,7 +229,8 @@ export function registerRoutes(ctx, {
        handler: async (req, res) => {
          if (req.method !== 'POST') return writeJsonResponse(res, 405, { ok: false, error: 'POST only' })
          if (!(await authorizeRequest(req, ctx))) return writeJsonResponse(res, 403, { ok: false, error: 'Forbidden' })
