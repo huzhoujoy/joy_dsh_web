@@ -546,3 +546,31 @@ test('第二次名册查询期间新增 active doing：未取得权威状态，�
   assert.equal(api.store.get('t-late').status, 'doing', '查询期新增的在跑任务不得被回收');
   for (const d of effectDisposers) d();
 });
+
+test('原无群 doing 查询期间绑定活跃群：新群绑定不被清空，不退回 todo', async () => {
+  const calls = [];
+  const roomStates = new Map([
+    ['g-idle', { status: 'present', room: { active: false } }],
+    ['g-new', { status: 'present', room: { active: true } }],
+  ]);
+  const { api, effectDisposers } = setup({
+    roomStates, dispatchCalls: calls,
+    onQuery: (g) => {
+      // 名册查询阶段，原本无真实群的任务被并发绑定到活跃新群 g-new。
+      if (g === 'g-idle' && !api.store.get('t-new')?.groupId) {
+        api.store.update('t-new', { groupId: 'g-new', group: { id: 'g-new' } });
+      }
+    },
+  });
+  api.store.tasks.push(makeTask({ id: 't-idle', status: 'doing', groupId: 'g-idle', group: { id: 'g-idle' } }));
+  api.store.tasks.push(makeTask({ id: 't-new', status: 'doing' }));
+  api.store.tasks.push(makeTask({ id: 't-todo', status: 'todo' }));
+
+  await api.runMaintenanceSweep();
+
+  const task = api.store.get('t-new');
+  assert.equal(task.status, 'doing', '查询期间绑到新群的任务不得退回 todo');
+  assert.equal(task.groupId, 'g-new', '新群绑定不得被清空');
+  assert.equal(calls.length, 0, '活跃新群上的任务不得触发主管兜底唤醒');
+  for (const d of effectDisposers) d();
+});

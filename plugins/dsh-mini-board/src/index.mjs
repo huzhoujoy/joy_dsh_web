@@ -777,6 +777,19 @@ export function apply(ctx, userConfig = {}) {
   // 启动时序：进程恢复时刻 + 已跑巡检轮次，用于停摆 unknown 宽限判断（时间窗 + 轮次上限双约束）。
   const bootAt = Date.now();
   let sweepRunCount = 0;
+  // 启动宽限到期复查定时器：宽限内仍无法确认状态时，在宽限窗口结束时刻主动复查一轮，
+  // 不必干等下一个巡检周期边界；轮次上限仍由 sweepRunCount 约束。插件卸载时一并清理。
+  let graceRecheckTimer = null;
+  function clearGraceRecheck() {
+    if (graceRecheckTimer) { try { clearTimeout(graceRecheckTimer); } catch { /* noop */ } graceRecheckTimer = null; }
+  }
+  function scheduleGraceRecheck() {
+    clearGraceRecheck();
+    const remain = bootAt + STALL_GRACE_MS - Date.now();
+    if (remain <= 0) return; // 已出宽限，交给常规巡检周期
+    graceRecheckTimer = setTimeout(() => { graceRecheckTimer = null; runMaintenanceSweep(); }, remain);
+    if (graceRecheckTimer && typeof graceRecheckTimer.unref === 'function') graceRecheckTimer.unref();
+  }
 
   // ---- 群同步与自动解散（2026-12-14，任务 t_ecebf9be）----
 
@@ -1165,6 +1178,15 @@ export function apply(ctx, userConfig = {}) {
           // 回收前据此识别「查询期间换绑到新群」的竞态，避免把旧群的 missing 状态套用到新群。
           const roomState = new Map();
           let inconclusive = false;
+          // 群绑定一致性比较：覆盖 null↔groupId、旧群→新群。查询时记录的群与当前任务
+          // 绑定只要发生变化，一律保守视为换绑中，不套用旧查询结果。阶段一重查、阶段二
+          // 核对、锁内回收复核与派发前复核复用同一口径。
+          const bindingChanged = (rec, task) => {
+            const had = Boolean(rec && rec.groupId);
+            const now = hasRealGroup(task);
+            if (had !== now) return true; // null → groupId / groupId → null
+            return now && had && rec.groupId !== task.groupId; // 旧群 → 新群
+          };
           // 启动宽限：进程恢复后前 N 轮 / 时间窗内名册尚未就绪；宽限内不主动唤醒，到期复查。
           const bootNow = Date.now();
           const inGrace = (bootNow - bootAt < STALL_GRACE_MS) && (sweepRunCount <= STALL_GRACE_MAX_RUNS);
@@ -1191,30 +1213,37 @@ export function apply(ctx, userConfig = {}) {
             const preFresh = store.get(orphan.id);
             if (!preFresh || preFresh.status !== 'doing') continue;
             if (!hasRealGroup(preFresh)) continue; // 原本无真实群：保持 orphan，不查名册
-            if (rec.groupId && preFresh.groupId !== rec.groupId) continue; // 换绑：阶段二判定
+            if (bindingChanged(rec, preFresh)) continue; // 绑定已变化：阶段二判定
             const recheck = await resolveRoomActive(preFresh.groupId);
             roomState.set(orphan.id, { state: recheck, groupId: preFresh.groupId });
             if (recheck === 'unknown') inconclusive = true;
           }
 
-          // 阶段二（一致性核对，写入前，写锁外）：重读最终任务面，逐个核对有效、一致的查询结果。
-          // 无记录（查询期间新增、未取得权威状态）→ 保守跳过整轮；群绑定与记录不一致 → 换绑中。
-          const finalDoing = store.tasks.filter((t) => t.status === 'doing');
-          const reboundIds = new Set();
-          for (const t of finalDoing) {
-            const rec = roomState.get(t.id);
-            if (!rec) { inconclusive = true; continue; }
-            if (!hasRealGroup(t)) {
-              if (rec.groupId) reboundIds.add(t.id); // 解绑中间态：旧群状态不套用
-              continue;
+          // 复核最新完整 doing 集合：缺有效记录、状态不明（unknown）→ inconclusive；
+          // 绑定不一致 → 换绑中（rebound，视为在跑，不回收、不计停摆）。
+          const reconcile = () => {
+            const finalDoing = store.tasks.filter((t) => t.status === 'doing');
+            const rebound = new Set();
+            let bad = false;
+            for (const t of finalDoing) {
+              const rec = roomState.get(t.id);
+              if (!rec || rec.state === 'unknown') { bad = true; continue; }
+              if (bindingChanged(rec, t)) { rebound.add(t.id); continue; }
             }
-            if (rec.groupId && t.groupId !== rec.groupId) reboundIds.add(t.id); // 换绑中
-          }
+            return { finalDoing, reboundIds: rebound, inconclusive: bad };
+          };
+          // 阶段二（一致性核对，写入前，写锁外）：重读最终任务面，逐个核对有效、一致的查询结果。
+          let stage2 = reconcile();
+          if (stage2.inconclusive) inconclusive = true;
+          let { finalDoing, reboundIds } = stage2;
           if (inconclusive) {
             const graceTag = inGrace ? '启动宽限内' : '宽限外：宽限已过仍无法确认，下一轮复查';
             note('warn', '停摆巡检：群活动状态无法确认，本轮跳过唤醒与孤儿回收');
             sweepStdoutWrite('inconclusive', graceTag + ' doing=' + finalDoing.length + ' 状态无法确认，跳过唤醒与回收');
+            // 宽限内仍无法确认：排一个宽限到期时刻的主动复查；已出宽限则交给常规周期。
+            if (inGrace) scheduleGraceRecheck(); else clearGraceRecheck();
           } else {
+            clearGraceRecheck(); // 本轮已确认，取消挂起的宽限复查
             // 阶段三（写入 / 决策）：一致性已在阶段二核对通过。孤儿回收在板门锁内二次核对后执行；
             // 换绑中任务不回收。锁内核对防御并发准入、预留驱动、手动改态相互覆盖。
             const orphans = finalDoing.filter((t) => {
@@ -1227,10 +1256,8 @@ export function apply(ctx, userConfig = {}) {
                 await withBoardGate((checkDoing) => {
                   const fresh = store.get(orphan.id);
                   if (!fresh || fresh.status !== 'doing') return; // 已被其他流程改走
-                  // 等锁期间再次换绑 / 解绑：放弃回收；原本无真实群的 orphan 除外。
-                  if (!hasRealGroup(fresh)) {
-                    if (rec.groupId) return;
-                  } else if (rec.groupId && fresh.groupId !== rec.groupId) return;
+                  // 等锁期间换绑 / 解绑 / 新绑：放弃回收（与阶段二同一比较口径）。
+                  if (bindingChanged(rec, fresh)) return;
                   checkDoing({ taskId: orphan.id, consumeReservation: false }); // 同单在途预留去重
                   // 回收回 todo 必须同时解绑旧群：否则 todo 仍带旧 groupId，自动准入只选
                   // 无真实群绑定的 todo，任务看似已回收、实际无法补位。
@@ -1245,6 +1272,15 @@ export function apply(ctx, userConfig = {}) {
               } catch (err) {
                 note('warn', '孤儿 doing 回收失败（任务 ' + orphan.id + '）：' + (err instanceof Error ? err.message : String(err)));
               }
+            }
+            // 派发前最终复核（P1-2）：回收 await 板门锁、预留读取 await 期间可能新增活跃
+            // doing。最终派发前再核对一次最新完整 doing；任一缺有效记录 / 状态不明，本轮
+            // 保守不唤醒。换绑中（rebound）任务视为在跑，不计停摆。
+            const stage3 = reconcile();
+            const preDispatchInconclusive = stage3.inconclusive;
+            if (!preDispatchInconclusive) { reboundIds = stage3.reboundIds; finalDoing = stage3.finalDoing; }
+            if (preDispatchInconclusive) {
+              sweepStdoutWrite('inconclusive', '派发前复核：存在未取得有效状态的 doing，本轮跳过唤醒');
             }
             // b) 停摆判定：在跑 = 宿主确认 active；idle/missing/orphan 都不计在跑。
             // 基于最新任务面重算在跑集合：已回收回 todo 的任务剔除；换绑中任务视为在跑。
@@ -1287,7 +1323,9 @@ export function apply(ctx, userConfig = {}) {
             sweepStdoutWrite('stall-state', 'activeDoing=' + activeDoing.length + ' unfinished=' + unfinished.length
               + ' pendingReservation=' + pendingReservations.length + ' isolatedReservation=' + isolatedReservations.length
               + (reservationReadFailed ? ' [预留读取失败]' : ''));
-            if (reservationReadFailed) {
+            if (preDispatchInconclusive) {
+              sweepStdoutWrite('pending-reservation', '派发前复核未决，保守等待下一轮，本轮不唤醒主管');
+            } else if (reservationReadFailed) {
               sweepStdoutWrite('pending-reservation', '预留读取未决，保守等待调度器补位，本轮不唤醒主管');
             } else if (pendingReservations.length > 0) {
               sweepStdoutWrite('pending-reservation', '在途派发/退避/结果不明预留 ' + pendingReservations.length + ' 条，等待调度器补位，本轮不唤醒主管');
@@ -1361,6 +1399,7 @@ export function apply(ctx, userConfig = {}) {
   if (typeof ctx?.effect === 'function') {
     ctx.effect(() => () => {
       try { clearInterval(sweepTimer); } catch { /* best effort */ }
+      clearGraceRecheck();
     }, 'dsh-mini-board: sweep timer');
   }
 
