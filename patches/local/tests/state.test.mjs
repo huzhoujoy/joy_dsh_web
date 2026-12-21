@@ -187,15 +187,19 @@ test('finalize：合法 timer 到期触发 performRestart 并清空在途', () =
   });
 });
 
-test('finalize：等待期配置变更，最终以复核到的最新 restartMode 为准', () => {
-  // claim 时快照 systemctl；finalize 复核时 live 已改为 kill，不得再排旧模式。
+test('finalize：等待期配置模式变更 → 拒绝本次安排并释放，不排未经预检的新模式', () => {
+  // claim/预检时快照 systemctl；finalize 复核时 live 已改为 kill。新模式未经本次
+  // 预检，fail-closed 拒绝，不得把 kill 重启排上 timer。
   const liveOverride = { restartMode: 'systemctl' };
   const { deps, activeTimers, performCalls } = makeDeps({ liveOverride });
   const s = createRestartState(deps);
   const a = s.claimRestartOp({ reason: 'A', mode: 'systemctl' });
   liveOverride.restartMode = 'kill'; // 等待期改配置
   const r = s.finalizeRestartOp(a.opId, { mode: 'systemctl', unit: 'u', reason: 'x', delayMs: 10 });
-  assert.equal(r.ok, true);
-  assert.equal(r.record.mode, 'kill', '最终模式必须取复核到的最新配置，不用 claim 快照');
+  assert.equal(r.ok, false);
+  assert.equal(r.reason, 'mode-changed');
+  assert.equal(s.getActiveRestart(), null, '拒绝后应释放在途操作');
+  assert.equal(activeTimers.size, 0, '不得挂 timer');
+  assert.equal(performCalls.length, 0, '不得触发重启');
   cleanupTimers(activeTimers);
 });

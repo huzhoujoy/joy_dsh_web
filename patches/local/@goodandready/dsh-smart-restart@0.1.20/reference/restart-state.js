@@ -138,6 +138,13 @@ export function createRestartState({
       releaseRestartOp(opId)
       return { ok: false, reason: modeCheck.error }
     }
+    // 配置模式在 await（预检/排空）期间发生变化：新模式未经本次预检，fail-closed
+    // 拒绝本次安排，避免把未经对应预检的重启排上 timer。调用方需以最新配置重新发起，
+    // 届时会按新模式重新预检。
+    if (record.mode && modeCheck.mode !== record.mode) {
+      releaseRestartOp(opId)
+      return { ok: false, reason: 'mode-changed' }
+    }
     const guard = loopGuard(readJson('history.json') || [], { max: live().maxRestarts, windowMs: live().windowMs })
     if (!guard.allowed) {
       releaseRestartOp(opId)
@@ -157,11 +164,8 @@ export function createRestartState({
     activeTimers.add(timer)
     activeRestart.stage = 'scheduled'
     activeRestart.timeoutId = timer
-    // Re-validate the mode at finalize time: the configured restartMode may have
-    // changed during the await, so the latest live config wins over the claim-time
-    // snapshot. The record's snapshot is only a fallback if the re-check somehow
-    // produced no mode.
-    activeRestart.mode = modeCheck.mode || record.mode
+    // 模式已在上方复核为与预检快照一致；记录以快照为准。
+    activeRestart.mode = record.mode || modeCheck.mode
     activeRestart.unit = record.unit
     activeRestart.at = Date.now() + delayMs
     activeRestart.scheduledAt = Date.now()
