@@ -1,6 +1,6 @@
 # patches/local — 本地补丁参考副本（已提交 cnb testing-main，仅作参考；活补丁以 `~/.dsh/profiles/web` 安装树为准）
 
-## @goodandready/dsh-smart-restart@0.1.20.patch — 共享重启状态机 + 服务端原子互斥 + 模式严格校验 + 异常释放/归属复核 + 取消入口 opId 归属（2026-12-21 第八轮，7 文件，补丁 sha256 `c68d7e37…`）
+## @goodandready/dsh-smart-restart@0.1.20.patch — 共享重启状态机 + 服务端原子互斥 + 模式严格校验 + 异常释放/归属复核 + 取消入口 opId 归属（2026-12-21 第八轮，7 文件，补丁 sha256 `862a049c…`）
 
 上游 `@goodandready/dsh-smart-restart@0.1.20` 三条重启入口（Web HTTP `routes.js`、
 Agent 工具 `tools.js`、聊天命令 `pipeline.js`）各自维护排期记录，preflight / drain 是
@@ -50,6 +50,8 @@ async 期间无在途占位，两个请求可交错并排期；取消不带操�
   - Web 路由 8：缺 confirm 400、disabled 403、非法模式 400、窗口超限 429、preflight 失败释放、
     慢 preflight 并发第二请求 409、成功 200 返回 opId、preflight 抛异常释放、cancel 按 opId
     取消 / 错误 opId / 缺 opId 不删当前、status 轮询暴露在途 opId 供前端取消按钮归属；
+    前端取消按钮只取当前显示排期的 `scheduled.opId`（不另存一份残留旧 opId），旧排期被
+    其他入口取消又产生新排期后，不会携带过期 opId 导致取消失败；
   - 聊天命令：disabled / 非法模式拒绝、confirm 未通过不占锁、已有在途不覆盖、成功写 intent、
     drain 抛异常释放；`/restart cancel` 取当前在途 opId 透传给状态机，无在途时 opId 为
     undefined 交由状态机 fail-closed；
