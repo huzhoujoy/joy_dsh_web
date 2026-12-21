@@ -158,16 +158,21 @@ function buildEnv({ statusQueue, restartResp, cancelResp }) {
     return { ok: false, status: 404, json: async () => ({ ok: false }) };
   }
 
+  // 挂起定时器：重启后轮询 / 恢复延迟不进入真实事件循环，避免测试被 poll 轮询拖长；
+  // 悬挂 promise 不影响断言，也不阻止测试进程退出。
+  const pendingTimers = [];
+
   const window = {
     document,
     sessionStorage: memoryStorage(),
+    localStorage: memoryStorage(),
     location: { href: '/' },
     fetch,
     console,
     JSON,
     Date,
-    setTimeout: (fn, ms) => setTimeout(fn, ms || 0),
-    clearTimeout: (id) => clearTimeout(id),
+    setTimeout: (fn) => { pendingTimers.push(fn); return pendingTimers.length },
+    clearTimeout: (id) => { pendingTimers[id - 1] = null },
     setInterval: () => 0,
     clearInterval: () => {},
     setImmediate,
@@ -198,16 +203,29 @@ function makeMenu(labelText, lang) {
   return menu;
 }
 
-test('statusBlocked：允许 / 禁用 / 窗口上限 / 已排期 / 不可用 各分支', () => {
+test('statusBlocked：fail-closed 口径——仅后端明确放行才允许', () => {
   const { mod } = buildEnv({ statusQueue: [], restartResp: { ok: true }, cancelResp: { ok: true } });
   const { statusBlocked } = mod.__internals;
-  assert.equal(statusBlocked({ enabled: true, mode: 'kill', restartsInWindow: { allowed: true }, scheduled: null }), null);
-  assert.equal(statusBlocked({ enabled: false, restartsInWindow: { allowed: true }, scheduled: null }), 'disabled');
-  assert.equal(statusBlocked({ enabled: true, restartsInWindow: { allowed: false }, scheduled: null }), 'guard');
-  assert.equal(statusBlocked({ enabled: true, restartsInWindow: { allowed: true }, scheduled: { at: 1 } }), 'scheduled');
+  const ok = { enabled: true, mode: 'kill', restartsInWindow: { allowed: true }, scheduled: null };
+  assert.equal(statusBlocked(ok), null);
+  // 禁用：enabled 显式 false，或字段缺失 / 非布尔。
+  assert.equal(statusBlocked({ ...ok, enabled: false }), 'disabled');
+  assert.equal(statusBlocked({ ...ok, enabled: undefined }), 'disabled');
+  assert.equal(statusBlocked({ ...ok, enabled: 'yes' }), 'disabled');
+  // 非 kill 模式（systemctl 等托管单元）不由 WebUI 安全重启。
+  assert.equal(statusBlocked({ ...ok, mode: 'systemctl' }), 'disabled');
+  assert.equal(statusBlocked({ ...ok, mode: undefined }), 'disabled');
+  // 窗口守卫：restartsInWindow 缺失 / 非对象 / allowed 非显式 true 一律拦截。
+  assert.equal(statusBlocked({ ...ok, restartsInWindow: undefined }), 'guard');
+  assert.equal(statusBlocked({ ...ok, restartsInWindow: null }), 'guard');
+  assert.equal(statusBlocked({ ...ok, restartsInWindow: { allowed: false } }), 'guard');
+  assert.equal(statusBlocked({ ...ok, restartsInWindow: { allowed: 'false' } }), 'guard');
+  // 已排期。
+  assert.equal(statusBlocked({ ...ok, scheduled: { at: 1 } }), 'scheduled');
+  // 不可用：null / 非对象 / 空对象。
   assert.equal(statusBlocked(null), 'unavailable');
-  // enabled 缺省按后端默认 true 口径，不误判为禁用。
-  assert.equal(statusBlocked({ restartsInWindow: { allowed: true }, scheduled: null }), null);
+  assert.equal(statusBlocked(undefined), 'unavailable');
+  assert.equal(statusBlocked({}), 'unavailable');
 });
 
 test('账户菜单重启项注入到「登录 DS Bot」锚点之后，幂等不重复', () => {
@@ -285,4 +303,78 @@ test('复检拦截：预检允许、复检发现已排期 → 不 POST restart',
   assert.ok(!calls.some((c) => c.url === RESTART_URL), '复检拦截后不得 POST restart');
   const overlay = document.getElementById('dsh-uit-overlay');
   assert.ok(overlay.textContent.includes('待执行'), '错误文案指向已有待重启');
+});
+
+const PENDING_KEY = 'dsh-uit-restart-pending';
+const LOCK_KEY = 'dsh-uit-restart-lock';
+
+test('重启指令排期成功后才写 pending 标记与跨标签锁', async () => {
+  const okStatus = { enabled: true, mode: 'kill', restartsInWindow: { allowed: true }, scheduled: null };
+  const { mod, document, calls, window } = buildEnv({
+    statusQueue: [{ ok: true, status: okStatus }, { ok: true, status: okStatus }],
+    restartResp: { ok: true, scheduled: true },
+    cancelResp: { ok: true },
+  });
+  document._menus.push(makeMenu('登录 DS Bot', 'zh'));
+  mod.apply({ effect: () => () => {} });
+
+  document.querySelector('[data-uit-restart]').click();
+  await new Promise((r) => setImmediate(r));
+  // 确认浮层阶段：尚未 POST，也未写任何标记。
+  assert.ok(!calls.some((c) => c.url === RESTART_URL));
+  assert.equal(window.sessionStorage.getItem(PENDING_KEY), null);
+  assert.equal(window.localStorage.getItem(LOCK_KEY), null);
+
+  const go = [...document.getElementById('dsh-uit-overlay').querySelectorAll('button')].find((b) => b.textContent === '确认重启');
+  go.click();
+  await new Promise((r) => setImmediate(r));
+
+  assert.ok(calls.some((c) => c.url === RESTART_URL), '排期成功应 POST restart');
+  assert.ok(window.sessionStorage.getItem(PENDING_KEY), 'POST 成功后才写 pending 标记');
+  assert.ok(window.localStorage.getItem(LOCK_KEY), 'POST 成功后才写跨标签锁');
+});
+
+test('复检拦截：不写 pending 标记与锁', async () => {
+  const okStatus = { enabled: true, mode: 'kill', restartsInWindow: { allowed: true }, scheduled: null };
+  const { mod, document, calls, window } = buildEnv({
+    statusQueue: [
+      { ok: true, status: okStatus },
+      { ok: true, status: { ...okStatus, scheduled: { at: 1 } } },
+    ],
+    restartResp: { ok: true },
+    cancelResp: { ok: true },
+  });
+  document._menus.push(makeMenu('登录 DS Bot', 'zh'));
+  mod.apply({ effect: () => () => {} });
+
+  document.querySelector('[data-uit-restart]').click();
+  await new Promise((r) => setImmediate(r));
+  const go = [...document.getElementById('dsh-uit-overlay').querySelectorAll('button')].find((b) => b.textContent === '确认重启');
+  go.click();
+  await new Promise((r) => setImmediate(r));
+
+  assert.ok(!calls.some((c) => c.url === RESTART_URL), '复检拦截后不得 POST restart');
+  assert.equal(window.sessionStorage.getItem(PENDING_KEY), null, '拦截不得残留 pending 标记');
+  assert.equal(window.localStorage.getItem(LOCK_KEY), null, '拦截不得残留跨标签锁');
+});
+
+test('另一标签已持软锁：本次拦截，不发 POST', async () => {
+  const okStatus = { enabled: true, mode: 'kill', restartsInWindow: { allowed: true }, scheduled: null };
+  const { mod, document, calls, window } = buildEnv({
+    statusQueue: [{ ok: true, status: okStatus }, { ok: true, status: okStatus }],
+    restartResp: { ok: true },
+    cancelResp: { ok: true },
+  });
+  // 模拟另一标签页已写入未过期软锁。
+  window.localStorage.setItem(LOCK_KEY, JSON.stringify({ at: Date.now(), tab: 'other' }));
+  document._menus.push(makeMenu('登录 DS Bot', 'zh'));
+  mod.apply({ effect: () => () => {} });
+
+  document.querySelector('[data-uit-restart]').click();
+  await new Promise((r) => setImmediate(r));
+  const go = [...document.getElementById('dsh-uit-overlay').querySelectorAll('button')].find((b) => b.textContent === '确认重启');
+  go.click();
+  await new Promise((r) => setImmediate(r));
+
+  assert.ok(!calls.some((c) => c.url === RESTART_URL), '已持锁时不得重复 POST restart');
 });

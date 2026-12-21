@@ -46,6 +46,8 @@ window.__ModuleLoader__.load({
     const STYLE_ID = 'dsh-uit-style'
     const OVERLAY_ID = 'dsh-uit-overlay'
     const FLAG_KEY = 'dsh-uit-restart-pending'
+    const LOCK_KEY = 'dsh-uit-restart-lock'
+    const LOCK_MAX_MS = 180000
     const RESTART_URL = '/dsh-smart-restart/restart'
     const CANCEL_URL = '/dsh-smart-restart/cancel'
     const STATUS_URL = '/dsh-smart-restart/status'
@@ -174,12 +176,16 @@ window.__ModuleLoader__.load({
     }
 
     // 阻塞原因：null=允许重启；'disabled' | 'guard' | 'scheduled' | 'unavailable'。
-    // 口径对齐后端 status 契约：enabled / mode / scheduled / restartsInWindow.allowed。
+    // fail-closed 口径：仅当后端明确放行才允许——enabled 必须显式 true、mode 必须为 kill
+    // （systemctl 托管单元不由 WebUI 安全重启）、restartsInWindow.allowed 必须显式 true、
+    // 无 scheduled。字段缺失 / 类型非法 / 未知态一律按不可用或拦截处理，绝不 fail-open。
     function statusBlocked(status) {
-      if (!status) return 'unavailable'
-      if (status.enabled === false) return 'disabled'
-      if (status.restartsInWindow && status.restartsInWindow.allowed === false) return 'guard'
-      if (status.scheduled) return 'scheduled'
+      if (!status || typeof status !== 'object' || Object.keys(status).length === 0) return 'unavailable'
+      if (status.enabled !== true) return 'disabled'
+      if (status.mode !== 'kill') return 'disabled'
+      const win = status.restartsInWindow
+      if (!win || typeof win !== 'object' || win.allowed !== true) return 'guard'
+      if (status.scheduled != null) return 'scheduled'
       return null
     }
 
@@ -202,8 +208,15 @@ window.__ModuleLoader__.load({
     }
 
     function flagSet(lang) { try { sessionStorage.setItem(FLAG_KEY, JSON.stringify({ at: Date.now(), lang: lang })) } catch (e) { /* ignore */ } }
-    function flagRead() { try { const raw = sessionStorage.getItem(FLAG_KEY); return raw ? JSON.parse(raw) : null } catch (e) { return null } }
+    // 残留标记超过等待上限视为过期：避免服务未真正重启时手动刷新误报「已重启完成」。
+    function flagRead() { try { const raw = sessionStorage.getItem(FLAG_KEY); if (!raw) return null; const o = JSON.parse(raw); if (!o || typeof o.at !== 'number' || Date.now() - o.at > LOCK_MAX_MS) return null; return o } catch (e) { return null } }
     function flagClear() { try { sessionStorage.removeItem(FLAG_KEY) } catch (e) { /* ignore */ } }
+
+    // 跨标签软锁：同一时刻只允许一个标签页发起重启，避免多标签重复排期相互覆盖。
+    // 纯前端软锁（服务端窗口 / 排期守卫仍以后端为准）；过期自动释放。
+    function lockRead() { try { const raw = localStorage.getItem(LOCK_KEY); if (!raw) return null; const o = JSON.parse(raw); return (o && Date.now() - o.at < LOCK_MAX_MS) ? o : null } catch (e) { return null } }
+    function lockSet() { try { localStorage.setItem(LOCK_KEY, JSON.stringify({ at: Date.now(), tab: String(Math.random()) })) } catch (e) { /* ignore */ } }
+    function lockClear() { try { localStorage.removeItem(LOCK_KEY) } catch (e) { /* ignore */ } }
 
     function injectStyle() {
       if (document.getElementById(STYLE_ID)) return
@@ -410,6 +423,7 @@ window.__ModuleLoader__.load({
           pollGen += 1
           closeOverlay()
           flagClear()
+          lockClear()
           busy = false
           toast(str.cancelOk)
         } else {
@@ -420,25 +434,29 @@ window.__ModuleLoader__.load({
 
     async function startRestart(lang) {
       if (busy) return
+      // 跨标签软锁：另一标签页已发起重启，避免重复排期相互覆盖（服务端守卫仍以后端为准）。
+      if (lockRead()) {
+        showError(S(lang).errTitle, [S(lang).scheduledBlocked], S(lang).errClose)
+        return
+      }
       busy = true
       currentLang = lang
       const gen = ++pollGen
-      flagSet(lang)
       // 二次确认后复检：预检到确认之间状态可能变化（已排期 / 窗口上限 / 被禁用），复检不过不发起重启。
       let status = null
       try {
         status = await fetchStatus()
       } catch (err) {
         busy = false
-        flagClear()
         const msg = (err && err.message) || String(err)
         showError(S(lang).errTitle, [S(lang).statusUnavailable + msg], S(lang).errClose)
         return
       }
+      // await 期间被取消 / 卸载 / 新操作替换：放弃本次，不发 POST。
+      if (!active || gen !== pollGen) { busy = false; return }
       const blocked = statusBlocked(status)
       if (blocked) {
         busy = false
-        flagClear()
         showError(S(lang).errTitle, [blockedReasonText(lang, blocked)], S(lang).errClose)
         return
       }
@@ -453,17 +471,21 @@ window.__ModuleLoader__.load({
         })
         let json = null
         try { json = await res.json() } catch (e) { json = null }
+        if (!active || gen !== pollGen) { busy = false; return }
         if (res.ok && json && json.ok === true) {
+          // 重启指令已排期：此刻才写 pending 标记与跨标签锁（刷新后据标记提示完成）。
+          lockSet()
+          flagSet(lang)
           void pollUntilBack(gen)
         } else {
           busy = false
-          flagClear()
+          lockClear()
           const detail = (json && (json.error || json.message)) || ('HTTP ' + res.status)
           showError(S(lang).errTitle, [detail], S(lang).errClose)
         }
       } catch (err) {
         busy = false
-        flagClear()
+        lockClear()
         const msg = (err && err.message) || String(err)
         showError(S(lang).errTitle, [S(lang).errConnect + msg], S(lang).errClose)
       }
@@ -509,7 +531,10 @@ window.__ModuleLoader__.load({
         }
       }
       if (active && gen === pollGen) {
+        // 超时未恢复：清 pending 标记与跨标签锁，避免下次手动刷新误报「已重启完成」。
         busy = false
+        flagClear()
+        lockClear()
         showError(S(currentLang).timeoutTitle, S(currentLang).timeoutLines, S(currentLang).errClose)
       }
     }
@@ -535,6 +560,9 @@ window.__ModuleLoader__.load({
             try { observer.disconnect() } catch (e) { /* ignore */ }
             try { const n = document.getElementById(STYLE_ID); if (n) n.remove() } catch (e) { /* ignore */ }
             closeOverlay()
+            // 插件卸载不等于重启成功：清残留 pending 标记与跨标签软锁，避免误报。
+            flagClear()
+            lockClear()
             try { document.querySelectorAll('[data-uit-restart]').forEach((n) => n.remove()) } catch (e) { /* ignore */ }
           }, 'dsh-ui-tweaks: ui tweaks')
         }
