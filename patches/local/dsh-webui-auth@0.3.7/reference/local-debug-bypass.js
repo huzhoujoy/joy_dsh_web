@@ -13,19 +13,33 @@
  * 闸门与认证策略判定内，供 webui-auth 复用现有 owner peer 流程。
  */
 
-import { resolve as resolvePath } from 'node:path'
+import { resolve as resolvePath, join as joinPath } from 'node:path'
+import { homedir } from 'node:os'
+import { realpathSync } from 'node:fs'
 import { isIP } from 'node:net'
 
 const BYPASS_ENV = 'DSH_AUTH_BYPASS'
 const ON_VALUES = new Set(['1', 'true', 'on', 'yes'])
+const DSH_HOME_DIR_NAME = '.dsh'
 
-function normalizeDir(dir) {
-  return String(dir || '').replace(/\\/g, '/').replace(/\/+$/, '')
+/** 展开宿主支持的 `~` / `~/` / `~\` 前缀到指定家目录（对齐宿主 home-paths 规则）。 */
+function expandHomePath(p, home) {
+  if (p === '~') return home
+  if (p.startsWith('~/') || p.startsWith('~\\')) return joinPath(home, p.slice(2))
+  return p
 }
 
 function defaultHomeDir(env) {
-  const home = env.HOME || env.USERPROFILE || '.'
-  return resolvePath(normalizeDir(home), '.dsh')
+  const home = env.HOME || env.USERPROFILE || homedir()
+  return resolvePath(expandHomePath(joinPath(home, DSH_HOME_DIR_NAME), home))
+}
+
+/**
+ * 取路径真实路径（解符号链接 / 别名）；路径不存在或不可达返回 null，
+ * 调用方按 fail-closed 不放行。
+ */
+function realPath(p) {
+  try { return realpathSync(p) } catch { return null }
 }
 
 /** 显式开关是否打开。 */
@@ -34,11 +48,21 @@ export function switchOn(env) {
   return typeof value === 'string' && ON_VALUES.has(value.trim().toLowerCase())
 }
 
-/** 是否运行在隔离 profile（DSH_HOME 解析规范化后非默认 ~/.dsh）。 */
+/**
+ * 是否运行在隔离 profile。两侧路径先展开 `~`、规范化为绝对路径，再按
+ * **真实路径**（解符号链接 / 目录别名）比较：指向同一 inode 即视为默认目录，
+ * 不得仅凭拼写不同判为隔离；任一側不可解析（缺失 / 不可达）fail-closed 不放行。
+ */
 export function isolatedHome(env) {
   const raw = env.DSH_HOME
   if (typeof raw !== 'string' || raw.trim() === '') return false
-  return resolvePath(raw) !== defaultHomeDir(env)
+  const home = env.HOME || env.USERPROFILE || homedir()
+  const configured = resolvePath(expandHomePath(raw.trim(), home))
+  const fallback = defaultHomeDir(env)
+  const configuredReal = realPath(configured)
+  const fallbackReal = realPath(fallback)
+  if (configuredReal == null || fallbackReal == null) return false
+  return configuredReal !== fallbackReal
 }
 
 /** 四段 IPv4 是否合法且属于 127/8 回环。 */
