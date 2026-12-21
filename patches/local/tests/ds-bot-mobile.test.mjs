@@ -9,7 +9,8 @@
  *  2. 全宽底部导航：窄视口 rail 态次级入口栏提升为 fixed 全宽横栏，覆盖 core 原生底栏；
  *  3. 会话列表占满剩余高度并独立滚动（padding-bottom 留出底栏高度）；
  *  4. 桌面布局回归：桌面常量 88px 保留，窄视口规则选择器限定 .bt-rail，open 态容器不被覆盖；
- *  5. 不运行时搬移 React 管理的原生 DOM 节点（无 removeChild / 节点迁移）。
+ *  5. 中心列和新会话面板分别避让底栏，滚动区不重复留白；
+ *  6. 不运行时搬移 React 管理的原生 DOM 节点（无 removeChild / 节点迁移）。
  *
  * 纪律：纯静态源码断言 + 轻量 vm 求值模型层纯函数；不读真实 ~/.dsh，不触发重启，不打生产节点。
  */
@@ -148,14 +149,19 @@ test('模型层：侧栏解析态同步到根节点 dataset，供兄弟表面避
   assert.match(SRC, /delete root2\.dataset\.btSidebar/, '卸载清理必须移除该 dataset 属性');
 });
 
-test('底栏避让：仅 rail 态主区中心列与消息日志上抬到底栏之上', () => {
+test('底栏避让：中心列只预留一次底栏高度，输入框保持正常间距', () => {
   const block = narrowMediaBlock(SRC);
-  // fixed 全宽横栏只在 rail 存在；drawer 是遮罩抽屉盖住中心列，无需避让；
-  // hidden 卸载侧栏。避让规则不得落到 drawer/hidden 态。
-  assert.match(block, /:root\[data-bt-sidebar=rail\][^{]*\[data-bt-center\]\{[^}]*padding-bottom:var\(--bt-mb-bar\)/, '主区中心列须留出底栏高度');
-  assert.match(block, /:root\[data-bt-sidebar=rail\][^{]*\[data-bt-scroll\]\{[^}]*padding-bottom:calc\(116px \+ var\(--bt-mb-bar\)\)/, '消息日志底部须追加底栏高度');
-  assert.doesNotMatch(block, /data-bt-sidebar=drawer\][^{]*\[data-bt-(center|scroll)\]/, 'drawer 遮罩抽屉态不得追加中心列/消息体避让间距');
+  assert.match(block, /:root\[data-bt-sidebar=rail\] \[data-bt-center\]\{padding-bottom:var\(--bt-mb-bar\)\}/, '主区中心列须留出底栏高度');
+  assert.doesNotMatch(block, /\[data-bt-scroll\][^{]*\{[^}]*padding-bottom/, '中心列已收缩，内部滚动区不得再次预留底栏高度');
+  assert.doesNotMatch(block, /data-bt-sidebar=(drawer|hidden)\][^{]*\[data-bt-center\]/, '无固定底栏的状态不得追加中心列间距');
   assert.match(block, /:root\{--bt-mb-bar:calc\(61px \+ env\(safe-area-inset-bottom,0px\)\)\}/, '底栏高度变量须计入 iPhone 安全区');
+});
+
+test('加号打开的新会话面板在底栏上方结束', () => {
+  const block = narrowMediaBlock(SRC);
+  assert.match(block, /:root\[data-bt-sidebar=rail\] \.bt-pane\{bottom:var\(--bt-mb-bar\)\}/, '独立 fixed 面板须预留底栏高度');
+  assert.doesNotMatch(block, /data-bt-sidebar=(drawer|hidden)\][^{]*\.bt-pane/, '无固定底栏的状态不得缩短面板');
+  assert.match(SRC, /ref: inputRef,\s*autoFocus: !window\.matchMedia\?\.\("\(max-width: 767px\) and \(pointer: coarse\)"\)\.matches,\s*value: query,\s*"aria-label": t\("Recipient"\)/, '手机点击加号不应自动唤起软键盘');
 });
 
 test('底栏仅做几何提升，不运行时搬移 React 管理的原生节点', () => {

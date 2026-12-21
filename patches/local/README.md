@@ -69,7 +69,7 @@ async 期间无在途占位，两个请求可交错并排期；取消不带操�
 补丁要真正生效需在生产 profile `pnpm-workspace.yaml` `patchedDependencies` 绑定本补丁、
 `pnpm install`、重启 web 并核对安装态；本轮纪律下未执行。
 
-## ds-bot@0.4.15.patch — 0.4.15 隔离重基（2026-12-21 U2 移动端布局 + 第七轮底栏避让 + 播报全选/列表横向锁定 + 移动端选择器对齐稳定语义属性 + 避让收窄 rail/安全区计入，复核返工收口，59 hunk / 12 文件，sha256 `48af9f19…`）
+## ds-bot@0.4.15.patch — 0.4.15 隔离重基（2026-12-21 U2 移动端布局 + 第七轮底栏避让 + 播报全选/列表横向锁定 + 移动端选择器对齐稳定语义属性 + 避让收窄 rail/安全区计入，移动端输入框与新会话底栏修复，60 hunk / 12 文件，sha256 `c1b406ca…`）
 
 > 2026-12-20 重基基线为 48 hunk / 12 文件，sha256 `817fb58b…`；2026-12-21 叠加 U2 移动端布局（rail 视口感知收窄 56px + 窄轨 CSS 协同 + 全宽底部横栏收纳次级入口 + 列表独立滚动）至 57 hunk；第七轮补底栏遮挡修复；播报全选 + 横向锁定增 2 hunk 至 60 hunk；复核返工收口：全选取消残留/加载中禁用/桌面几何收口，回退 1 hunk 至 59 hunk。2026-12-21 晚移动端实测返工：隐藏原生导航/中心列/消息体的选择器从随打包漂移的 class 哈希改为宿主语义属性（`data-shell-nav` / `data-bt-center` / `data-bt-scroll`），原生导航隐藏限定 rail/drawer，hidden 态横栏卸载时保留原生导航兜底。二次复核返工：中心列/消息体避让收窄到 rail（drawer 是遮罩抽屉盖住中心列、无 fixed 横栏，无需避让）；`--bt-mb-bar` 与窄轨列表 `padding-bottom` 计入 `env(safe-area-inset-bottom,0px)`，避免带 Home Bar 的 iPhone 上固定横栏压住输入框与末条消息。
 
@@ -84,9 +84,10 @@ async 期间无在途占位，两个请求可交错并排期；取消不带操�
 - **P1 会话详情设置点不开 + 底部双栏重叠**：上一轮隐藏原生移动导航行、中心列避让用的是旧宿主打包 class 哈希（`.lmLv0q_navRow` / `.lmLv0q_centerCol`），运行时实际哈希已漂移（`.wmhmqG_*`），选择器打空——原生导航行未被隐藏，与 ds-bot 固定横栏在底部 787–844 区间叠加压住账户/设置按钮，点击落到原生行上。本轮改用跨打包稳定的宿主语义属性：原生导航行 `[data-shell-nav]`、中心列 `[data-bt-center]`、消息滚动体 `[data-bt-scroll]`；隐藏原生行与避让间距均限定 rail/drawer 态，hidden 态横栏卸载、保留原生导航兜底。废弃的 `.bt-exchange .bt-dialog-foot/.bt-dialog-log`（当前会话布局已无此结构）规则一并移除。390px 移动视口三态实测：rail 横栏独占底部、账户菜单完整弹出、输入卡避让上移；hidden 原生导航兜底回归。
 - **二次复核：drawer 冗余避让 + 安全区留白**：(1) 中心列/消息体避让原按 rail/drawer 同时生效，但 fixed 全宽横栏只在 rail 存在；drawer 是遮罩抽屉盖住中心列，中心列本就不可见，给 drawer 追加 60/176px 留白属多余。避让规则收窄到 rail，隐藏原生行仍保留 rail/drawer（防双导航闪现）。(2) 固定横栏高度含 `env(safe-area-inset-bottom)`，但 `--bt-mb-bar:60px` 与窄轨列表 `padding-bottom:72px` 未计入安全区；带 Home Bar 的 iPhone（安全区 34px）上避让少算约 34px，输入框/末条消息仍可能被横栏压住。改为 `--bt-mb-bar:calc(61px + env(safe-area-inset-bottom,0px))`、列表 `padding-bottom:calc(72px + env(safe-area-inset-bottom,0px))`，避让随安全区伸缩。静态断言锁定：避让规则不得落到 drawer/hidden，安全区变量与列表留白必须含 `env(safe-area-inset-bottom)`。真机 Home Bar 命中需真实 iPhone 走查确认。
 
+- **三次修复：输入框位置和加号打开后底栏消失**：宿主消息滚动体（`[data-bt-scroll]`）内部已包含 sticky 输入卡（`[data-composer-seat]`），中心列预留 `--bt-mb-bar` 后再给滚动体叠加 `116px + --bt-mb-bar` 的 padding-bottom，会把 sticky 输入卡一并抬离滚动视口底部（实测被抬高约 177px，悬浮在会话中部）。本轮移除滚动体的额外留白，横栏高度只由中心列 `[data-bt-center]` 预留一次，输入卡回到滚动视口底部；输入卡与底部的 13px 间距来自宿主原生 root padding，补丁不再重复设定（早期草稿用 `:has(> [data-composer-card])` 选择器，但输入卡与中心列间隔十余层、该选择器打不中，已废弃）。独立的 fixed `.bt-pane`（新会话、收件箱等）层级高于侧栏，rail 态令其 `bottom` 使用同一横栏高度，避免整屏盖住底部导航。窄屏粗指针触摸设备打开新会话时不自动聚焦收件人输入框，防止软键盘直接弹起。桌面、drawer 和 hidden 态沿用原布局。
+
 从 0.4.14 活补丁（`7cf814c4…`，48 hunk / 12 文件）在隔离目录对全新 npm `ds-bot@0.4.15`
-tarball 逐 hunk 重基；**未改运行时**（`~/.dsh/profiles/web` 安装树、活补丁、profile 绑定均未动，
-未 `pnpm install`，未重启 web），本目录仅作参考副本。profile 当前仍绑定 0.4.14。
+tarball 逐 hunk 重基；重基时 profile 仍绑定 0.4.14，本目录仅作参考副本。
 
 ### 上游 0.4.15 带入（未改本地契约）
 changelog：飞书发文件附件、移动端新建 Bot 对话 / 安卓局域网配对、长文大图滚动跳动与空白间距
@@ -122,10 +123,10 @@ legacy `inspect(await tools.group_relay(...))` 包装识别正则 `RELAY_RUN_COD
 - 归档保留期回归 `broadcast-retention.test.mjs`：**3 pass / 0 fail**（解析回退、默认 7 天
   边界物理删除、自定义 14 天内外）。
 
-### 上线切换（未执行，需明确同意）
-运行时仍为 0.4.14；切到 0.4.15 需改 profile `package.json` 依赖版本与
-`pnpm-workspace.yaml` `patchedDependencies` 绑定、`pnpm install`、重启 web 并核对安装态与
-线上页面，属上线动作，需用户明确同意后另行走 `upgrade-dsh` 流程。旧 0.4.14 补丁保留不动。
+- 三次修复在全新 0.4.15 包上通过 `git apply --check --whitespace=error`、`node --check client.js`，本地补丁静态回归 `node --test` **16 pass / 0 fail**。390×844 移动视口实测：主会话输入卡底部 770px、输入卡座底部 783px（贴横栏顶部），滚动体不再重复预留留白；加号打开的新会话面板 `.bt-pane` 底部 783px、面板内输入卡贴横栏顶部，底部导航仍露出可点，关闭面板后恢复原布局。iPhone 真机安全区尚未走查。
+
+### 上线切换
+2026-12-21 18:48 已安装 0.4.15（活补丁 SHA-256 `48af9f19…`）。本次输入框和新会话底栏修复在仓库参考补丁，生效需同步 profile 活补丁、`pnpm install`、重启 web 并核对安装态与线上页面。旧 0.4.14 补丁保留不动。
 
 ## ds-bot@0.4.14.patch — 0.4.14 隔离重基（2026-12-19 重基，2026-12-20 加固归档解析；48 hunk / 12 文件，sha256 `7cf814c4…`）
 

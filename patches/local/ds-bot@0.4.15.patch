@@ -1,5 +1,5 @@
 diff --git a/client.js b/client.js
-index 1495fac..11dd3f0 100644
+index 1495fac..0aae4a7 100644
 --- a/client.js
 +++ b/client.js
 @@ -30921,13 +30921,15 @@ function restoreTabs(value) {
@@ -80,7 +80,7 @@ index 1495fac..11dd3f0 100644
  /* Chromium ignores ::-webkit-scrollbar when scrollbar-width or scrollbar-color (inherited) is non-auto. */
  .bt-side:not(.bt-rail)>.bt-list{margin-right:-12px;scrollbar-gutter:stable;scrollbar-width:auto;scrollbar-color:auto;--bt-sb-alpha:0;transition:--bt-sb-alpha .32s ease}
  .bt-side:not(.bt-rail)>.bt-list[data-scrolling]{--bt-sb-alpha:.22;transition-duration:.08s}
-@@ -44590,6 +44599,40 @@ html[data-windows-titlebar]:not([data-fullscreen]) body[data-bt-os=macos] .bt-le
+@@ -44590,6 +44599,41 @@ html[data-windows-titlebar]:not([data-fullscreen]) body[data-bt-os=macos] .bt-le
     edge need room beside the 56px rows, or the list scrolls sideways. */
  .bt-leftcol[data-left=rail]{padding:calc(var(--bt-lc-clear) + 8px) 0 8px}
  .bt-leftcol-foot-rail{flex-direction:column;gap:8px}
@@ -112,11 +112,12 @@ index 1495fac..11dd3f0 100644
 +   row must stay as the fallback navigation. Use the host semantic attribute,
 +   not the per-build class hash, which drifts between packaging runs. */
 +:root[data-bt-sidebar=rail] [data-shell-nav],:root[data-bt-sidebar=drawer] [data-shell-nav]{display:none}
-+/* The fixed full-width bar only exists in rail. In drawer the wide sidebar is
-+   a mask drawer covering the center column, so no center/scroll footing is
-+   needed there; hidden unmounts the column and has no bar either. */
++/* The center column already holds the transcript and its sticky composer. The
++   fixed rail bar is reserved once here; do not add a second inset on the scroll
++   body, that lifts the sticky composer off the bottom. Fixed sibling panes
++   (.bt-pane) sit above the bar and need their own bottom inset. */
 +:root[data-bt-sidebar=rail] [data-bt-center]{padding-bottom:var(--bt-mb-bar)}
-+:root[data-bt-sidebar=rail] [data-bt-scroll]{padding-bottom:calc(116px + var(--bt-mb-bar))}
++:root[data-bt-sidebar=rail] .bt-pane{bottom:var(--bt-mb-bar)}
 +}
  /* One quiet style for every rail button: the avatars are the rail's subject. */
  .bt-rail-top>.bt-round,.bt-leftcol-foot-rail>:is(.bt-round,.bt-account){border:0;background:transparent;color:var(--bt-ink-2)}
@@ -160,14 +161,12 @@ index 1495fac..11dd3f0 100644
    );
  }
  var USER_MESSAGE_CSS = `
-@@ -84589,6 +84635,16 @@ function TeamSidebar(props) {
+@@ -84589,6 +84635,14 @@ function TeamSidebar(props) {
    (0, import_react69.useEffect)(() => {
      if (!wideContent && !drag) actions.endSectionRename?.();
    }, [wideContent, drag]);
-+  // Expose the resolved sidebar state on the document root so sibling surfaces
-+  // (the chat exchange / composer) can reserve the mobile bottom-bar height
-+  // without reaching back into the left column. rail/drawer show the fixed
-+  // bottom bar; open keeps the in-column footer; hidden unmounts the column.
++  // Expose the resolved sidebar state so the center column and fixed panes
++  // can reserve the mobile rail footer's height.
 +  (0, import_react69.useEffect)(() => {
 +    const root2 = typeof document !== "undefined" ? document.documentElement : null;
 +    if (!root2) return;
@@ -177,7 +176,7 @@ index 1495fac..11dd3f0 100644
    useLandOnMainBot(roster, useSessions, actions);
    useReportReady(roster.ready, roster);
    const dragItemRef = (0, import_react69.useRef)(null);
-@@ -84759,11 +84815,12 @@ function TeamSidebar(props) {
+@@ -84759,11 +84813,12 @@ function TeamSidebar(props) {
      }
    }, [clearDrag]);
    const openWidth = drag?.width ?? frameSnap.sidebarWidth;
@@ -193,7 +192,7 @@ index 1495fac..11dd3f0 100644
    const settleTimer = (0, import_react69.useRef)(0);
    const springTimer = (0, import_react69.useRef)(0);
    const activeDrag = (0, import_react69.useRef)(null);
-@@ -84956,7 +85013,7 @@ function TeamSidebar(props) {
+@@ -84956,7 +85011,7 @@ function TeamSidebar(props) {
        return;
      }
      if (abortedDrag) {
@@ -202,7 +201,7 @@ index 1495fac..11dd3f0 100644
        const startMargin = Math.max(0, startPushed - collapsedWidth);
        state.springs.seed({ slide: ourWidth, margin: startMargin, pane: startPushed });
        chatRoom.setLeft(startMargin, roomOwner.current);
-@@ -85027,10 +85084,10 @@ function TeamSidebar(props) {
+@@ -85027,10 +85082,10 @@ function TeamSidebar(props) {
      let liveLeft = mode;
      let done = false;
      const write = (at3) => {
@@ -215,7 +214,7 @@ index 1495fac..11dd3f0 100644
        const push = Math.max(0, occupied - collapsedWidthRef.current);
        for (const col of columns2) chatRoom.setColumnLeft(col, push, roomOwner.current);
        for (const pane of panes) chatRoom.setPaneLeft(pane, occupied, roomOwner.current);
-@@ -85124,7 +85181,7 @@ function TeamSidebar(props) {
+@@ -85124,7 +85179,7 @@ function TeamSidebar(props) {
        }
        dragState.settling = true;
        dragState.landedMode = last.left;
@@ -224,7 +223,7 @@ index 1495fac..11dd3f0 100644
        if (springUntil === 0) dragState.cancel(true);
        else settleTimer.current = setTimeout(() => dragState.cancel(true), Math.max(0, springUntil - performance.now()) + 60);
      };
-@@ -85262,7 +85319,6 @@ function TeamSidebar(props) {
+@@ -85262,7 +85317,6 @@ function TeamSidebar(props) {
    const top = wideContent ? (0, import_react69.createElement)(
      "div",
      { className: "bt-side-top" },
@@ -232,7 +231,16 @@ index 1495fac..11dd3f0 100644
      (0, import_react69.createElement)(UpdateButton, { useUpdate: props.useUpdate, actions }),
      (0, import_react69.createElement)("button", { type: "button", className: "bt-round", "aria-label": t("Search"), title: t("Search"), onClick: () => actions.openPalette() }, (0, import_react69.createElement)(SearchIcon)),
      (0, import_react69.createElement)(InboxEntry, { roster, open: inboxOpen, actions: rowActions }),
-@@ -117478,8 +117534,244 @@ function Empty({ text, soft = false }) {
+@@ -116891,7 +116945,7 @@ ${listed}`, { axis: "y", ...QUICK_EDGES });
+           )),
+           (0, import_react129.createElement)("input", {
+             ref: inputRef,
+-            autoFocus: true,
++            autoFocus: !window.matchMedia?.("(max-width: 767px) and (pointer: coarse)").matches,
+             value: query,
+             "aria-label": t("Recipient"),
+             placeholder: mode === "search" ? t("Search Bots…") : choosingAdmin ? t("Choose the group admin") : group ? t("Who to chat with…") : t("Start a chat with…"),
+@@ -117478,8 +117532,244 @@ function Empty({ text, soft = false }) {
      (0, import_react130.createElement)("span", { className: "bt-ib-empty-text" }, text)
    );
  }
@@ -477,7 +485,7 @@ index 1495fac..11dd3f0 100644
    const [who, setWho] = (0, import_react130.useState)("all");
    const [dismissingAll, setDismissingAll] = (0, import_react130.useState)(false);
    const dismissingAllRef = (0, import_react130.useRef)(false);
-@@ -117749,7 +118041,15 @@ function InboxPane({ paneLeft, modal, roster, actions, useSessions, useWork, use
+@@ -117749,7 +118039,15 @@ function InboxPane({ paneLeft, modal, roster, actions, useSessions, useWork, use
                    { type: "button", "aria-pressed": tab === "replies", onClick: () => setTab("replies") },
                    t("New replies"),
                    replies.length > 0 ? (0, import_react130.createElement)("span", { className: "bt-ib-tab-n" }, String(replies.length)) : null
@@ -494,7 +502,7 @@ index 1495fac..11dd3f0 100644
                )
              ),
              (0, import_react130.createElement)("button", { type: "button", className: "bt-icon-btn bt-ib-close", "aria-label": t("Close"), title: t("Close"), onClick: () => actions.closeInbox?.() }, (0, import_react130.createElement)(CloseIcon))
-@@ -117833,6 +118133,17 @@ function InboxPane({ paneLeft, modal, roster, actions, useSessions, useWork, use
+@@ -117833,6 +118131,17 @@ function InboxPane({ paneLeft, modal, roster, actions, useSessions, useWork, use
                    )
                  ),
                  (0, import_react130.createElement)("div", { className: "bt-ib-list" }, rows2.map((item) => {
@@ -512,7 +520,7 @@ index 1495fac..11dd3f0 100644
                    const bot = item.botId === void 0 ? void 0 : roster.byId?.[item.botId];
                    const room2 = item.roomId === void 0 ? void 0 : roster.roomsById?.[item.roomId];
                    return (0, import_react130.createElement)(TriageCard, {
-@@ -117857,7 +118168,7 @@ function InboxPane({ paneLeft, modal, roster, actions, useSessions, useWork, use
+@@ -117857,7 +118166,7 @@ function InboxPane({ paneLeft, modal, roster, actions, useSessions, useWork, use
                  }))
                )
              );
@@ -521,7 +529,7 @@ index 1495fac..11dd3f0 100644
              "button",
              {
                key: entry.id,
-@@ -117899,6 +118210,9 @@ function InboxPane({ paneLeft, modal, roster, actions, useSessions, useWork, use
+@@ -117899,6 +118208,9 @@ function InboxPane({ paneLeft, modal, roster, actions, useSessions, useWork, use
    );
  }
  var INBOX_CSS = `
@@ -531,7 +539,7 @@ index 1495fac..11dd3f0 100644
  .bt-ib-trigger{position:relative}
  .bt-ib-trigger[data-has]{color:var(--bt-ink)}
  .bt-side-top .bt-ib-trigger[aria-current=page],.bt-leftcol-foot-rail .bt-ib-trigger[aria-current=page]{background:var(--bt-active);color:var(--bt-ink)}
-@@ -118000,6 +118314,19 @@ body[data-ds-dark-theme] .bt-ib-page .bt-ib-row:hover:not([data-settled])>.bt-ib
+@@ -118000,6 +118312,19 @@ body[data-ds-dark-theme] .bt-ib-page .bt-ib-row:hover:not([data-settled])>.bt-ib
  .bt-ib-row.bt-ib-reply-row{width:100%;display:flex;flex-direction:row;align-items:center;gap:12px;padding:12px 14px;border-radius:12px;background:transparent;border:0;color:inherit;font:inherit;text-align:left;cursor:pointer;transition:background-color .12s ease}
  .bt-ib-row.bt-ib-reply-row:hover{background:var(--bt-hover)}
  .bt-ib-row.bt-ib-reply-row:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px}
