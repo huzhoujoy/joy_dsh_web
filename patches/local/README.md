@@ -1,5 +1,40 @@
 # patches/local — 本地补丁参考副本（已提交 cnb testing-main，仅作参考；活补丁以 `~/.dsh/profiles/web` 安装树为准）
 
+## @goodandready/dsh-smart-restart@0.1.20.patch — Web HTTP 重启守卫与原子互斥（2026-12-21，1 文件 routes.js，sha256 `7f069357…`）
+
+上游 `@goodandready/dsh-smart-restart@0.1.20` 的 MCP 工具路径（`tools.js`）守卫完整，但 Web HTTP
+`POST /dsh-smart-restart/restart`（`lib/routes.js`）仅做同源 / loopback 鉴权：未校验 `enabled`、未跑
+窗口次数守卫（`loopGuard`）、未校验 `body.confirm`、缺 `systemctl` 单元校验；已有排期时直接
+`cancelPendingRestart('rescheduled-by-webui')` 取消旧排期重排而不拒绝，两个并发请求可相互覆盖。
+
+本补丁在隔离目录对全新 0.1.20 包副本改造 `lib/routes.js`，**未改运行时**（`~/.dsh/profiles/web`
+安装树、活补丁、profile 绑定均未动，未 `pnpm install`，未重启 web），本目录仅作参考副本。
+
+### 守卫口径（对齐 `tools.js` 工具路径，fail-closed）
+1. 鉴权（`authorizeRequest`，同源 + 宿主 requestRejection + loopback 兜底）；
+2. `enabled === false` → 403；
+3. 非 dryRun 且 `confirm !== true` → 400；
+4. `restartMode === systemctl` 且缺单元名 → 400；
+5. `runPreflight` 不通过 → 400；
+6. `dryRun === true` 短路返回 200；
+7. 非 dryRun 跑 `loopGuard` 窗口次数，超限 → 429；
+8. `await` 让出事件循环后二次同步核对 `getActiveRestart()`，已有排期 → 409，不覆盖旧排期；
+9. 闭包内 `restartInFlight` 同步标志做 Node 单线程内原子占位：首个同步动作先占位，后续 async 守卫
+   让出循环时不会被另一请求穿插占位；已有排期或预检进行中 → 409；排期成功后交 `activeRestart`
+   接管，`finally` 兜底复位标志；取消路由经 `cancelWrapped` 复位标志。
+10. 前端 localStorage 软锁仅作交互保护，不能作为服务端互斥的唯一机制。
+
+### 落地形态
+- patch-package 参考副本：`@goodandready+dsh-smart-restart@0.1.20.patch`（diff 路径 `a/lib/routes.js`）；
+- 改造后源码参考副本：`@goodandready/dsh-smart-restart@0.1.20/reference/routes.js`（避开全局 `lib/` 忽略规则）；
+- 隔离单测：`tests/smart-restart-guard.test.mjs`（mock webServer / 名册 / 守卫 / 执行器，不读真实 `~/.dsh`，
+  不发真实重启），**8 pass / 0 fail**。断言：缺 confirm 400、disabled 403、systemctl 缺 unit 400、
+  窗口超限 429、已有排期 409 且取消调用 0 次、成功 200、并发第二请求 409、cancel 复位后可再次 200。
+
+### 上线前置（未执行，需明确同意）
+补丁要真正生效需在 profile `pnpm-workspace.yaml` `patchedDependencies` 绑定本补丁、`pnpm install`、
+重启 web 并核对安装态；本轮纪律下未执行。
+
 ## ds-bot@0.4.15.patch — 0.4.15 隔离重基（2026-12-20 重基，48 hunk / 12 文件，sha256 `817fb58b…`）
 
 从 0.4.14 活补丁（`7cf814c4…`，48 hunk / 12 文件）在隔离目录对全新 npm `ds-bot@0.4.15`
