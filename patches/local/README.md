@@ -1,39 +1,60 @@
 # patches/local — 本地补丁参考副本（已提交 cnb testing-main，仅作参考；活补丁以 `~/.dsh/profiles/web` 安装树为准）
 
-## @goodandready/dsh-smart-restart@0.1.20.patch — Web HTTP 重启守卫与原子互斥（2026-12-21，1 文件 routes.js，sha256 `7f069357…`）
+## @goodandready/dsh-smart-restart@0.1.20.patch — 共享重启状态机 + 服务端原子互斥 + 模式严格校验（2026-12-21 第七轮，5 文件，补丁 sha256 `7be027fd…`）
 
-上游 `@goodandready/dsh-smart-restart@0.1.20` 的 MCP 工具路径（`tools.js`）守卫完整，但 Web HTTP
-`POST /dsh-smart-restart/restart`（`lib/routes.js`）仅做同源 / loopback 鉴权：未校验 `enabled`、未跑
-窗口次数守卫（`loopGuard`）、未校验 `body.confirm`、缺 `systemctl` 单元校验；已有排期时直接
-`cancelPendingRestart('rescheduled-by-webui')` 取消旧排期重排而不拒绝，两个并发请求可相互覆盖。
+上游 `@goodandready/dsh-smart-restart@0.1.20` 三条重启入口（Web HTTP `routes.js`、
+Agent 工具 `tools.js`、聊天命令 `pipeline.js`）各自维护排期记录，preflight / drain 是
+async 期间无在途占位，两个请求可交错并排期；取消不带操作标识，任一入口取消都会清掉
+当前 `activeRestart`；旧 timer 回调不校验归属就 `setActiveRestart(null)` 后执行重启；
+`restartMode` 未知 / 空 / 非法被静默归为 `kill` 落 SIGTERM；聊天命令无条件
+`cancelPendingRestart('superseded…')` 覆盖旧排期。
 
-本补丁在隔离目录对全新 0.1.20 包副本改造 `lib/routes.js`，**未改运行时**（`~/.dsh/profiles/web`
+本补丁在隔离目录对全新 0.1.20 包副本改造，**未改运行时**（`~/.dsh/profiles/web`
 安装树、活补丁、profile 绑定均未动，未 `pnpm install`，未重启 web），本目录仅作参考副本。
 
-### 守卫口径（对齐 `tools.js` 工具路径，fail-closed）
-1. 鉴权（`authorizeRequest`，同源 + 宿主 requestRejection + loopback 兜底）；
-2. `enabled === false` → 403；
-3. 非 dryRun 且 `confirm !== true` → 400；
-4. `restartMode === systemctl` 且缺单元名 → 400；
-5. `runPreflight` 不通过 → 400；
-6. `dryRun === true` 短路返回 200；
-7. 非 dryRun 跑 `loopGuard` 窗口次数，超限 → 429；
-8. `await` 让出事件循环后二次同步核对 `getActiveRestart()`，已有排期 → 409，不覆盖旧排期；
-9. 闭包内 `restartInFlight` 同步标志做 Node 单线程内原子占位：首个同步动作先占位，后续 async 守卫
-   让出循环时不会被另一请求穿插占位；已有排期或预检进行中 → 409；排期成功后交 `activeRestart`
-   接管，`finally` 兜底复位标志；取消路由经 `cancelWrapped` 复位标志。
-10. 前端 localStorage 软锁仅作交互保护，不能作为服务端互斥的唯一机制。
+### 架构：单一在途操作记录（替代上一版独立布尔标志）
+- 新增 `lib/restart-state.js`（`createRestartState` 工厂）：持有唯一在途操作记录
+  `{ opId, stage('preflight'|'scheduled'), cancelled, mode, unit, reason, delayMs, at, sessionId, source, timeoutId }`。
+  - `claimRestartOp(meta)`：同步段原子占位（Node 单线程），已有在途 → `409` 冲突，不覆盖；
+  - `releaseRestartOp(opId)`：仅 opId 匹配才释放；旧 opId 调用失败，不能删除新操作；
+  - `cancelPendingRestart(source, opId?)`：带 opId 仅取消匹配项，不匹配返回 `conflictOpId`；
+    preflight 阶段取消置 `cancelled=true` 保留记录供异步回调释放；
+  - `finalizeRestartOp(opId, record)`：异步 preflight / drain 返回后二次核对——opId 仍是当前
+    操作、未取消、`enabled` 未关、模式合法、`loopGuard` 未超限，才挂 timer；任一不满足释放并返回原因；
+  - timer 回调先核对当前 opId 与未取消，旧操作回调不得触发新操作的重启。
+- 三条入口在**所有 await 之前** claim，preflight 失败 / dryRun 释放，drain / 排期期间保持占位；
+  聊天命令不再无条件覆盖旧排期，冲突返回 `already pending`。
+- 模式严格校验 `resolveRestartMode()`：合法仅 `kill` / `systemctl`（trim 小写）；
+  未知 / 非法 / 空串拒绝；仅 `undefined` 回落配置；配置非法同样拒绝。`systemctl` 缺单元名拒绝。
+  `performRestart` 兜底拒绝非法模式，不再落 SIGTERM。
 
 ### 落地形态
-- patch-package 参考副本：`@goodandready+dsh-smart-restart@0.1.20.patch`（diff 路径 `a/lib/routes.js`）；
-- 改造后源码参考副本：`@goodandready/dsh-smart-restart@0.1.20/reference/routes.js`（避开全局 `lib/` 忽略规则）；
-- 隔离单测：`tests/smart-restart-guard.test.mjs`（mock webServer / 名册 / 守卫 / 执行器，不读真实 `~/.dsh`，
-  不发真实重启），**8 pass / 0 fail**。断言：缺 confirm 400、disabled 403、systemctl 缺 unit 400、
-  窗口超限 429、已有排期 409 且取消调用 0 次、成功 200、并发第二请求 409、cancel 复位后可再次 200。
+- patch-package 参考副本：`@goodandready+dsh-smart-restart@0.1.20.patch`（diff 路径 `a/lib/*.js`，
+  含 new file `lib/restart-state.js`）；
+- 改造后源码参考副本：`@goodandready/dsh-smart-restart@0.1.20/reference/`（`index.js` /
+  `routes.js` / `tools.js` / `pipeline.js` / `restart-state.js`，避开全局 `lib/` 忽略规则）；
+- 隔离单测：`tests/`（`state.test.mjs` / `routes.test.mjs` / `pipeline.test.mjs` /
+  `tools.test.mjs`），mock webServer / 名册 / 守卫 / 执行器与 `@deepseek-ai/dsh-tools` stub
+  （`patches/local/node_modules/`，已在 `.gitignore` 加局部例外随测试提交），不读真实 `~/.dsh`，
+  不发真实重启。**22 pass / 0 fail**：
+  - 状态机 10：模式合法 / 非法 / 配置非法；首次 claim 成功、二次冲突不覆盖；release 按 opId 归属；
+    cancel 无在途 / 错误 opId 拒绝 / preflight 取消置 cancelled；finalize superseded / cancelled /
+    disabled / 非法模式 / loop-guard 拒绝释放；成功挂 timer；旧回调不误触发新操作；合法 timer 到期执行；
+  - Web 路由 5：缺 confirm 400、disabled 403、非法模式 400、窗口超限 429、preflight 失败释放、
+    慢 preflight 并发第二请求 409、成功 200 返回 opId、cancel 按 opId 取消 / 错误 opId 不删当前；
+  - 聊天命令 4：disabled / 非法模式拒绝、confirm 未通过不占锁、已有在途不覆盖、成功写 intent；
+  - 工具 3：confirm 缺失 / 非法模式拒绝、已有在途冲突、preflight 失败释放 / 成功排期返回 opId。
+
+### 隔离 profile 安装验证（临时目录，未触碰生产 profile）
+- `/tmp/sr7/profile` 解包全新 0.1.20 原始包，`pnpm-workspace.yaml` `patchedDependencies` 绑本补丁；
+  `git apply --check` 通过，应用后与隔离工作树 `diff -rq` 零差异；5 个触及 `*.js` 过 `node --check`；
+  证据：`lib/index.js` 引入 `createRestartState`，三入口均接 `claimRestartOp` / `finalizeRestartOp`。
+- 未在隔离目录跑真实 registry `pnpm install`（缺完整平台 peer 依赖）；补丁对原始包的可应用性已由
+  `git apply --check` + 打完比对零差异证明。
 
 ### 上线前置（未执行，需明确同意）
-补丁要真正生效需在 profile `pnpm-workspace.yaml` `patchedDependencies` 绑定本补丁、`pnpm install`、
-重启 web 并核对安装态；本轮纪律下未执行。
+补丁要真正生效需在生产 profile `pnpm-workspace.yaml` `patchedDependencies` 绑定本补丁、
+`pnpm install`、重启 web 并核对安装态；本轮纪律下未执行。
 
 ## ds-bot@0.4.15.patch — 0.4.15 隔离重基（2026-12-20 重基，48 hunk / 12 文件，sha256 `817fb58b…`）
 

@@ -6,6 +6,9 @@ apps/desktop/.env.macos
 apps/desktop/*.p12
 node_modules/
 lib/
+# 隔离单测专用的最小外部依赖 stub（dsh-tools 仅提供 defineTool 透传），需随测试提交。
+!patches/local/node_modules/
+!patches/local/node_modules/**
 *.tsbuildinfo
 pnpm-debug.log
 .pnpm-store/

@@ -1,96 +1,483 @@
+diff --git a/lib/index.js b/lib/index.js
+index 9e8cd86..f0b5578 100644
+--- a/lib/index.js
++++ b/lib/index.js
+@@ -43,6 +43,7 @@ import {
+   versionOf,
+ } from './health.js'
+ import { registerRoutes } from './routes.js'
++import { createRestartState } from './restart-state.js'
+ import { registerTools } from './tools.js'
+ import { executeChatRestartPipeline } from './pipeline.js'
+ 
+@@ -423,11 +424,19 @@ export function apply(ctx, rawConfig) {
+     return ''
+   }
+ 
+-  let activeRestart = null
+-  const getActiveRestart = () => activeRestart
+-  const setActiveRestart = (val) => { activeRestart = val }
++  // ------------------------------------------------------------------ restart state machine
++  //
++  // Shared in-flight operation record lives in createRestartState (restart-state.js).
++  // The three entry paths (webui / tool / chat) share the single op and its
++  // opId-based ownership; instantiated below after performRestart is defined.
+ 
+   function performRestart(mode = live().restartMode, unit = unitName()) {
++    const normalized = typeof mode === 'string' && mode.trim() ? mode.trim().toLowerCase() : 'kill'
++    if (normalized !== 'kill' && normalized !== 'systemctl') {
++      logger.warn?.(`[smart-restart-guard] refusing restart: unsupported restartMode: "${mode}"`)
++      return
++    }
++    mode = normalized
+     try {
+       if (mode === 'systemctl') {
+         let cgroupText = ''
+@@ -452,36 +461,30 @@ export function apply(ctx, rawConfig) {
+     }
+   }
+ 
+-  function cancelPendingRestart(source = 'manual') {
+-    if (!activeRestart) {
+-      return { ok: true, cancelled: false, message: 'No restart is currently pending.' }
+-    }
+-    if (activeRestart.timeoutId) {
+-      clearTimeout(activeRestart.timeoutId)
+-      activeTimers.delete(activeRestart.timeoutId)
+-    }
+-    const cancelledRecord = { ...activeRestart }
+-    activeRestart = null
+-    try {
+-      rmSync(pathOf('intent.json'), { force: true })
+-    } catch (err) {
+-      logger.warn?.('[smart-restart-guard] failed to remove intent.json on cancel:', err && err.message)
+-    }
+-    if (cancelledRecord.sessionId) {
+-      deliverTo(cancelledRecord.sessionId, `smart-restart: pending restart scheduled for ${new Date(cancelledRecord.at).toISOString()} was cancelled (${source}).`)
+-    }
+-    logger.info?.(`[smart-restart-guard] pending restart cancelled (${source})`)
+-    return {
+-      ok: true,
+-      cancelled: true,
+-      message: `Pending restart scheduled for ${new Date(cancelledRecord.at).toISOString()} was successfully cancelled.`,
+-      cancelledRecord: {
+-        scheduledAt: cancelledRecord.scheduledAt,
+-        at: cancelledRecord.at,
+-        delayMs: cancelledRecord.delayMs,
+-        reason: cancelledRecord.reason,
+-      },
++  const state = createRestartState({ live, readJson, loopGuard, performRestart, activeTimers, logger })
++  const {
++    getActiveRestart,
++    setActiveRestart,
++    resolveRestartMode,
++    claimRestartOp,
++    releaseRestartOp,
++    isCurrentOp,
++    finalizeRestartOp,
++  } = state
++
++  function cancelPendingRestart(source = 'manual', opId) {
++    const result = state.cancelPendingRestart(source, opId)
++    if (result.ok && result.cancelledRecord) {
++      try {
++        rmSync(pathOf('intent.json'), { force: true })
++      } catch (err) {
++        logger.warn?.('[smart-restart-guard] failed to remove intent.json on cancel:', err && err.message)
++      }
++      if (result.cancelledRecord.sessionId) {
++        deliverTo(result.cancelledRecord.sessionId, `smart-restart: pending restart scheduled for ${new Date(result.cancelledRecord.at).toISOString()} was cancelled (${source}).`)
++      }
+     }
++    return result
+   }
+ 
+   // ------------------------------------------------------------------ register modules
+@@ -509,6 +512,11 @@ export function apply(ctx, rawConfig) {
+     safeGet,
+     logger,
+     disposers,
++    claimRestartOp,
++    releaseRestartOp,
++    isCurrentOp,
++    finalizeRestartOp,
++    resolveRestartMode,
+   })
+ 
+   registerRoutes(ctx, {
+@@ -526,6 +534,10 @@ export function apply(ctx, rawConfig) {
+     performRestart,
+     activeTimers,
+     disposers,
++    claimRestartOp,
++    releaseRestartOp,
++    finalizeRestartOp,
++    resolveRestartMode,
+   })
+ 
+   // Chat command /restart & middleware interceptor (#44)
+@@ -551,6 +563,10 @@ export function apply(ctx, rawConfig) {
+       activeTimers,
+       setActiveRestart,
+       performRestart,
++      claimRestartOp,
++      releaseRestartOp,
++      finalizeRestartOp,
++      resolveRestartMode,
+     }),
+     cancelPendingRestart,
+     getRestartStatus: async () => {
+@@ -565,10 +581,10 @@ export function apply(ctx, rawConfig) {
+         unit: unit || 'process',
+         port: ports.length ? ports.join(', ') : 'unknown',
+         guard,
+-        activeRestart: activeRestart ? {
+-          at: activeRestart.at,
+-          delayMs: activeRestart.delayMs,
+-          reason: activeRestart.reason,
++        activeRestart: getActiveRestart() ? {
++          at: getActiveRestart().at,
++          delayMs: getActiveRestart().delayMs,
++          reason: getActiveRestart().reason,
+         } : null,
+       }
+     },
+diff --git a/lib/pipeline.js b/lib/pipeline.js
+index e2aa286..1d54478 100644
+--- a/lib/pipeline.js
++++ b/lib/pipeline.js
+@@ -27,6 +27,10 @@ export async function executeChatRestartPipeline(options = {}, deps = {}) {
+     activeTimers,
+     setActiveRestart,
+     performRestart,
++    claimRestartOp,
++    releaseRestartOp,
++    finalizeRestartOp,
++    resolveRestartMode,
+   } = deps
+ 
+   if (live().enabled === false) {
+@@ -34,7 +38,9 @@ export async function executeChatRestartPipeline(options = {}, deps = {}) {
+   }
+ 
+   const unit = unitName()
+-  const mode = live().restartMode === 'systemctl' ? 'systemctl' : 'kill'
++  const modeCheck = resolveRestartMode()
++  if (!modeCheck.ok) return `❌ **Invalid restartMode**: ${modeCheck.error}`
++  const mode = modeCheck.mode
+   if (mode === 'systemctl' && !unit) {
+     return '❌ **No systemd unit configured.** Please set unit in plugin settings or use restartMode "kill".'
+   }
+@@ -78,6 +84,17 @@ export async function executeChatRestartPipeline(options = {}, deps = {}) {
+     ].join('\n')
+   }
+ 
++  // Claim the single in-flight operation before draining/awaiting so a concurrent
++  // entry (webui / tool / chat) cannot schedule over this one. The claim refuses
++  // to supersede an existing pending restart instead of cancelling it.
++  const delay = clampDelayMs(delayMs != null ? delayMs : 5000, 1000)
++  const effectiveReason = reason || 'Manual chat restart'
++  const claim = claimRestartOp({ source, mode, unit, reason: effectiveReason, delayMs: delay, sessionId: sessionId || '' })
++  if (!claim.ok) {
++    const c = claim.conflict
++    return `⚠️ **A restart is already pending**${c && c.reason ? ` (${c.reason})` : ''}. Cancel it before scheduling another one.`
++  }
++
+   // Drain active agents if not force
+   if (!force) {
+     const drain = await drainActiveAgents(
+@@ -91,16 +108,14 @@ export async function executeChatRestartPipeline(options = {}, deps = {}) {
+     }
+   }
+ 
+-  // Cancel any existing pending timer before scheduling new one
+-  cancelPendingRestart('superseded by new chat restart command')
+-
+-  const delay = clampDelayMs(delayMs != null ? delayMs : 5000, 1000)
+-  const restartAt = Date.now() + delay
+-  const effectiveReason = reason || 'Manual chat restart'
++  const finalize = finalizeRestartOp(claim.opId, { mode, unit, reason: effectiveReason, delayMs: delay, sessionId: sessionId || '' })
++  if (!finalize.ok) {
++    return `❌ **Restart not scheduled**: ${finalize.reason}`
++  }
+ 
+   writeJson('intent.json', {
+     intent: 'restart',
+-    at: new Date(restartAt).toISOString(),
++    at: new Date(finalize.record.at).toISOString(),
+     delayMs: delay,
+     reason: effectiveReason,
+     resume: 'Continue conversation.',
+@@ -116,26 +131,6 @@ export async function executeChatRestartPipeline(options = {}, deps = {}) {
+     },
+   })
+ 
+-  const scheduledRecord = {
+-    scheduledAt: Date.now(),
+-    at: restartAt,
+-    delayMs: delay,
+-    reason: effectiveReason,
+-    mode,
+-    unit,
+-    sessionId: sessionId || '',
+-    timeoutId: null,
+-  }
+-
+-  const timer = setTimeout(() => {
+-    activeTimers.delete(timer)
+-    setActiveRestart(null)
+-    performRestart(mode, unit)
+-  }, delay)
+-  activeTimers.add(timer)
+-  scheduledRecord.timeoutId = timer
+-  setActiveRestart(scheduledRecord)
+-
+   const delaySec = Math.round(delay / 1000)
+   return [
+     '⏳ **Restarting DeepSeek Harness...**',
+diff --git a/lib/restart-state.js b/lib/restart-state.js
+new file mode 100644
+index 0000000..7bacb94
+--- /dev/null
++++ b/lib/restart-state.js
+@@ -0,0 +1,171 @@
++// Shared in-flight restart state machine for dsh-smart-restart (U3).
++//
++// A single operation record is shared across the three entry paths: Web HTTP,
++// agent tool, chat command. Each operation carries an opId so a stale async
++// callback cannot release or cancel another operation's mutex.
++//
++// The factory receives the host-side helpers it needs; it owns only the
++// in-flight record, the claim/release/cancel/finalize lifecycle, and the
++// restart mode normalization.
++
++const VALID_MODES = ['kill', 'systemctl']
++
++export function createRestartState({
++  live,
++  readJson,
++  loopGuard,
++  performRestart,
++  activeTimers,
++  logger,
++}) {
++  let activeRestart = null
++  let opSeq = 0
++
++  const getActiveRestart = () => activeRestart
++  const setActiveRestart = (val) => { activeRestart = val }
++
++  function resolveRestartMode(raw) {
++    const configured = raw === undefined
++      ? (live().restartMode || 'kill')
++      : (typeof raw === 'string' && raw.trim() ? raw.trim().toLowerCase() : '')
++    if (!VALID_MODES.includes(configured)) {
++      return { ok: false, mode: null, error: `unsupported restartMode: "${configured}"` }
++    }
++    return { ok: true, mode: configured }
++  }
++
++  function newOpId() {
++    opSeq += 1
++    return `op-${Date.now().toString(36)}-${opSeq}-${Math.random().toString(36).slice(2, 8)}`
++  }
++
++  // Synchronous claim: Node is single-threaded, so this segment runs atomically.
++  // A preflight or drain still awaiting leaves the op in stage 'preflight' so a
++  // second entry is rejected instead of scheduling over the first.
++  function claimRestartOp(meta) {
++    if (activeRestart) return { ok: false, conflict: activeRestart }
++    const opId = newOpId()
++    activeRestart = {
++      opId,
++      stage: 'preflight',
++      cancelled: false,
++      timeoutId: null,
++      ...meta,
++    }
++    return { ok: true, opId }
++  }
++
++  function releaseRestartOp(opId) {
++    if (!activeRestart || activeRestart.opId !== opId) return false
++    if (activeRestart.timeoutId) {
++      clearTimeout(activeRestart.timeoutId)
++      activeTimers.delete(activeRestart.timeoutId)
++    }
++    activeRestart = null
++    return true
++  }
++
++  function isCurrentOp(opId) {
++    return !!activeRestart && activeRestart.opId === opId && activeRestart.cancelled !== true
++  }
++
++  function cancelPendingRestart(source = 'manual', opId) {
++    if (!activeRestart) {
++      return { ok: true, cancelled: false, message: 'No restart is currently pending.' }
++    }
++    if (opId && activeRestart.opId !== opId) {
++      return {
++        ok: false,
++        cancelled: false,
++        message: 'Restart operation no longer matches; not cancelling another operation.',
++        conflictOpId: activeRestart.opId,
++      }
++    }
++    const cancelledRecord = { ...activeRestart }
++    if (activeRestart.timeoutId) {
++      clearTimeout(activeRestart.timeoutId)
++      activeTimers.delete(activeRestart.timeoutId)
++    }
++    if (activeRestart.stage === 'scheduled') {
++      activeRestart = null
++    } else {
++      // Preflight stage: keep the record but mark cancelled so the async callback
++      // releases itself and refuses to schedule, rather than clearing another op.
++      activeRestart = { ...activeRestart, cancelled: true, timeoutId: null }
++    }
++    const atIso = cancelledRecord.at ? new Date(cancelledRecord.at).toISOString() : 'pending'
++    logger.info?.(`[smart-restart-guard] pending restart cancelled (${source})`)
++    return {
++      ok: true,
++      cancelled: true,
++      opId: cancelledRecord.opId,
++      message: `Pending restart scheduled for ${atIso} was successfully cancelled.`,
++      cancelledRecord: {
++        scheduledAt: cancelledRecord.scheduledAt,
++        at: cancelledRecord.at,
++        delayMs: cancelledRecord.delayMs,
++        reason: cancelledRecord.reason,
++      },
++    }
++  }
++
++  // Finalize after async preflight/drain: re-check that this op is still current
++  // and not cancelled, re-validate guard conditions that may have changed during
++  // the await (enabled, mode, loop guard), then arm the timer.
++  function finalizeRestartOp(opId, record) {
++    if (!activeRestart || activeRestart.opId !== opId) return { ok: false, reason: 'superseded' }
++    if (activeRestart.cancelled) {
++      releaseRestartOp(opId)
++      return { ok: false, reason: 'cancelled' }
++    }
++    if (live().enabled === false) {
++      releaseRestartOp(opId)
++      return { ok: false, reason: 'disabled' }
++    }
++    const modeCheck = resolveRestartMode()
++    if (!modeCheck.ok) {
++      releaseRestartOp(opId)
++      return { ok: false, reason: modeCheck.error }
++    }
++    const guard = loopGuard(readJson('history.json') || [], { max: live().maxRestarts, windowMs: live().windowMs })
++    if (!guard.allowed) {
++      releaseRestartOp(opId)
++      return { ok: false, reason: 'loop-guard' }
++    }
++    const delayMs = record.delayMs
++    const timer = setTimeout(() => {
++      activeTimers.delete(timer)
++      if (activeRestart && activeRestart.opId === opId && activeRestart.cancelled !== true) {
++        const { mode, unit } = activeRestart
++        activeRestart = null
++        performRestart(mode, unit)
++      } else {
++        releaseRestartOp(opId)
++      }
++    }, delayMs)
++    activeTimers.add(timer)
++    activeRestart.stage = 'scheduled'
++    activeRestart.timeoutId = timer
++    activeRestart.mode = record.mode || modeCheck.mode
++    activeRestart.unit = record.unit
++    activeRestart.at = Date.now() + delayMs
++    activeRestart.scheduledAt = Date.now()
++    activeRestart.delayMs = delayMs
++    activeRestart.reason = record.reason
++    activeRestart.sessionId = record.sessionId || ''
++    activeRestart.source = record.source || ''
++    return { ok: true, record: activeRestart }
++  }
++
++  return {
++    getActiveRestart,
++    setActiveRestart,
++    resolveRestartMode,
++    newOpId,
++    claimRestartOp,
++    releaseRestartOp,
++    isCurrentOp,
++    cancelPendingRestart,
++    finalizeRestartOp,
++  }
++}
 diff --git a/lib/routes.js b/lib/routes.js
-index b2d4caabfc64af2986bb64182145894c0b13b222..fb41931d38897ad11d3dad59ddc83084ac322b02 100644
+index b2d4caa..2796f85 100644
 --- a/lib/routes.js
 +++ b/lib/routes.js
-@@ -101,6 +101,16 @@
+@@ -98,6 +98,10 @@ export function registerRoutes(ctx, {
+   performRestart,
+   activeTimers,
+   disposers,
++  claimRestartOp,
++  releaseRestartOp,
++  finalizeRestartOp,
++  resolveRestartMode,
  }) {
    if (typeof ctx.inject !== 'function') return
  
-+  // 服务端原子互斥：Node 单线程内，此同步标志在第一个同步动作占位，后续 async 守卫
-+  // 让出事件循环时不会被另一请求穿插占位。已有待重启排期或进行中预检时，新请求一律
-+  // 拒绝（409），不再取消旧排期覆盖。前端 localStorage 软锁仅作交互保护，不能作为互斥唯一机制。
-+  let restartInFlight = false
-+  const cancelWrapped = (source) => {
-+    const result = cancelPendingRestart(source)
-+    restartInFlight = false
-+    return result
-+  }
-+
-   ctx.inject(['webServer'], (sctx) => {
-     const server = sctx.get ? (sctx.get('webServer') ?? sctx.webServer) : sctx.webServer
-     if (!server || typeof server.register !== 'function') return
-@@ -144,26 +154,53 @@
-       path: '/dsh-smart-restart/restart',
-       handler: async (req, res) => {
+@@ -146,21 +150,45 @@ export function registerRoutes(ctx, {
          if (req.method !== 'POST') return writeJsonResponse(res, 405, { ok: false, error: 'POST only' })
--        if (!(await authorizeRequest(req, ctx))) return writeJsonResponse(res, 403, { ok: false, error: 'Forbidden' })
--        const body = await readRequestBody(req).catch(() => ({}))
--        const unit = unitName()
+         if (!(await authorizeRequest(req, ctx))) return writeJsonResponse(res, 403, { ok: false, error: 'Forbidden' })
+         const body = await readRequestBody(req).catch(() => ({}))
++        if (live().enabled === false) return writeJsonResponse(res, 403, { ok: false, error: 'restart feature is disabled' })
++        const modeCheck = resolveRestartMode()
++        if (!modeCheck.ok) return writeJsonResponse(res, 400, { ok: false, error: modeCheck.error })
+         const unit = unitName()
 -        const mode = live().restartMode || 'kill'
--        const delay = clampDelayMs(typeof body.delayMs === 'number' ? body.delayMs : 5000, 3000)
--        const reason = typeof body.reason === 'string' ? body.reason.trim() : 'Safe restart requested from WebUI'
--
--        const preflight = await runPreflight(unit, mode)
--        if (!preflight.ok) {
--          return writeJsonResponse(res, 400, { ok: false, error: `preflight validation failed: ${preflight.error}`, preflight })
-+        // 服务端原子互斥占位（同步段不可打断）：已有待重启排期或预检进行中 → 拒绝，不取消旧排期覆盖。
-+        if (restartInFlight || getActiveRestart()) {
-+          return writeJsonResponse(res, 409, { ok: false, error: 'restart already in flight or scheduled' })
++        const mode = modeCheck.mode
++        const dryRun = body.dryRun === true
++        if (!dryRun && body.confirm !== true) return writeJsonResponse(res, 400, { ok: false, error: 'restart requires confirm: true' })
++
++        const guard0 = loopGuard(readJson('history.json') || [], { max: live().maxRestarts, windowMs: live().windowMs })
++        if (!guard0.allowed) return writeJsonResponse(res, 429, { ok: false, error: 'loop-guard: restart rate limit reached', guard: guard0 })
++
+         const delay = clampDelayMs(typeof body.delayMs === 'number' ? body.delayMs : 5000, 3000)
+         const reason = typeof body.reason === 'string' ? body.reason.trim() : 'Safe restart requested from WebUI'
+ 
++        // Claim the single in-flight op before any await, so a concurrent entry
++        // cannot schedule over this one during preflight.
++        const claim = claimRestartOp({ source: 'webui', mode, unit, reason, delayMs: delay, sessionId: '' })
++        if (!claim.ok) {
++          return writeJsonResponse(res, 409, {
++            ok: false,
++            error: 'another restart is already pending',
++            conflict: claim.conflict ? { at: claim.conflict.at, reason: claim.conflict.reason } : null,
++          })
++        }
++
+         const preflight = await runPreflight(unit, mode)
+         if (!preflight.ok) {
++          releaseRestartOp(claim.opId)
+           return writeJsonResponse(res, 400, { ok: false, error: `preflight validation failed: ${preflight.error}`, preflight })
          }
 -        if (body.dryRun === true) {
--          return writeJsonResponse(res, 200, { ok: true, dryRun: true, preflight, note: 'preflight passed; restart simulated' })
--        }
-+        restartInFlight = true
-+        try {
-+          if (!(await authorizeRequest(req, ctx))) return writeJsonResponse(res, 403, { ok: false, error: 'Forbidden' })
-+          const body = await readRequestBody(req).catch(() => ({}))
-+          const unit = unitName()
-+          const mode = live().restartMode || 'kill'
-+          const delay = clampDelayMs(typeof body.delayMs === 'number' ? body.delayMs : 5000, 3000)
-+          const reason = typeof body.reason === 'string' ? body.reason.trim() : 'Safe restart requested from WebUI'
++
++        if (dryRun) {
++          releaseRestartOp(claim.opId)
+           return writeJsonResponse(res, 200, { ok: true, dryRun: true, preflight, note: 'preflight passed; restart simulated' })
+         }
  
 -        if (getActiveRestart()) {
 -          cancelPendingRestart('rescheduled-by-webui')
--        }
-+          // 守卫口径对齐 dsh_restart 工具：禁用 / 缺 confirm / 托管单元缺 unit 一律拒绝。
-+          if (live().enabled === false) {
-+            return writeJsonResponse(res, 403, { ok: false, error: 'the restart guard is disabled in settings' })
-+          }
-+          if (body.dryRun !== true && body.confirm !== true) {
-+            return writeJsonResponse(res, 400, { ok: false, error: 'refusing to restart without confirm: true' })
-+          }
-+          if (mode === 'systemctl' && !unit) {
-+            return writeJsonResponse(res, 400, { ok: false, error: 'no systemd unit: set unit in the settings or use restartMode "kill"' })
-+          }
++        const finalize = finalizeRestartOp(claim.opId, { mode, unit, reason, delayMs: delay, sessionId: '' })
++        if (!finalize.ok) {
++          return writeJsonResponse(res, finalize.reason === 'loop-guard' ? 429 : 409, { ok: false, error: `restart not scheduled: ${finalize.reason}` })
+         }
  
--        writeJson('intent.json', {
-+          const preflight = await runPreflight(unit, mode)
-+          if (!preflight.ok) {
-+            return writeJsonResponse(res, 400, { ok: false, error: `preflight validation failed: ${preflight.error}`, preflight })
-+          }
-+          if (body.dryRun === true) {
-+            return writeJsonResponse(res, 200, { ok: true, dryRun: true, preflight, note: 'preflight passed; restart simulated' })
-+          }
-+
-+          // 窗口次数守卫（非 dryRun）：与工具同一 loopGuard 口径。
-+          const guard = loopGuard(readJson('history.json') || [], { max: live().maxRestarts, windowMs: live().windowMs })
-+          if (!guard.allowed) {
-+            return writeJsonResponse(res, 429, {
-+              ok: false,
-+              error: `refusing: ${guard.count} restart(s) inside the window (${Math.round(guard.windowMs / 60000)} min)`,
-+              restartsInWindow: guard,
-+            })
-+          }
-+          // await 让出期间可能被另一路径排期：二次同步核对，已有排期则放弃，不覆盖。
-+          if (getActiveRestart()) {
-+            return writeJsonResponse(res, 409, { ok: false, error: 'restart already scheduled' })
-+          }
-+
-+          writeJson('intent.json', {
-           at: new Date().toISOString(),
-           reason,
-           resume: 'resumed after WebUI safe restart',
-@@ -173,34 +210,39 @@
+         writeJson('intent.json', {
+@@ -173,30 +201,11 @@ export function registerRoutes(ctx, {
            delayMs: delay,
          })
  
@@ -104,17 +491,7 @@ index b2d4caabfc64af2986bb64182145894c0b13b222..fb41931d38897ad11d3dad59ddc83084
 -          sessionId: '',
 -          timeoutId: null,
 -        }
-+          const scheduledRecord = {
-+            scheduledAt: Date.now(),
-+            at: Date.now() + delay,
-+            delayMs: delay,
-+            reason,
-+            mode,
-+            unit,
-+            sessionId: '',
-+            timeoutId: null,
-+          }
- 
+-
 -        const timer = setTimeout(() => {
 -          activeTimers.delete(timer)
 -          setActiveRestart(null)
@@ -123,45 +500,142 @@ index b2d4caabfc64af2986bb64182145894c0b13b222..fb41931d38897ad11d3dad59ddc83084
 -        activeTimers.add(timer)
 -        scheduledRecord.timeoutId = timer
 -        setActiveRestart(scheduledRecord)
-+          const timer = setTimeout(() => {
-+            activeTimers.delete(timer)
-+            setActiveRestart(null)
-+            performRestart(mode, unit)
-+          }, delay)
-+          activeTimers.add(timer)
-+          scheduledRecord.timeoutId = timer
-+          setActiveRestart(scheduledRecord)
-+          restartInFlight = false // 排期成功，交由 activeRestart 接管互斥
- 
--        return writeJsonResponse(res, 200, {
--          ok: true,
--          scheduled: true,
+-
+         return writeJsonResponse(res, 200, {
+           ok: true,
+           scheduled: true,
 -          at: scheduledRecord.at,
--          delayMs: delay,
--          reason,
--          preflight,
--        })
-+          return writeJsonResponse(res, 200, {
-+            ok: true,
-+            scheduled: true,
-+            at: scheduledRecord.at,
-+            delayMs: delay,
-+            reason,
-+            preflight,
-+          })
-+        } finally {
-+          // 未成功排期（拒绝 / 异常）时复位占位；成功排期由 activeRestart / cancel 接替复位。
-+          if (!getActiveRestart()) restartInFlight = false
-+        }
-       },
-     })
-     if (typeof regRestart === 'function') disposers.push(regRestart)
-@@ -211,7 +253,7 @@
++          opId: claim.opId,
++          at: finalize.record.at,
+           delayMs: delay,
+           reason,
+           preflight,
+@@ -211,7 +220,8 @@ export function registerRoutes(ctx, {
        handler: async (req, res) => {
          if (req.method !== 'POST') return writeJsonResponse(res, 405, { ok: false, error: 'POST only' })
          if (!(await authorizeRequest(req, ctx))) return writeJsonResponse(res, 403, { ok: false, error: 'Forbidden' })
 -        const result = cancelPendingRestart('webui-cancel')
-+        const result = cancelWrapped('webui-cancel')
++        const body = await readRequestBody(req).catch(() => ({}))
++        const result = cancelPendingRestart('webui-cancel', typeof body.opId === 'string' ? body.opId : undefined)
          return writeJsonResponse(res, 200, result)
        },
      })
+diff --git a/lib/tools.js b/lib/tools.js
+index 0f32e83..e6098bc 100644
+--- a/lib/tools.js
++++ b/lib/tools.js
+@@ -27,6 +27,11 @@ export function registerTools(ctx, {
+   safeGet,
+   logger,
+   disposers,
++  claimRestartOp,
++  releaseRestartOp,
++  isCurrentOp,
++  finalizeRestartOp,
++  resolveRestartMode,
+ }) {
+   function tool(toolName, description, parameters, execute) {
+     const definition = defineTool({
+@@ -84,8 +89,10 @@ export function registerTools(ctx, {
+   tool(
+     'dsh_restart_cancel',
+     'Cancel a pending scheduled restart before its delay expires. Clears the timer, deletes intent.json, and prevents the harness from restarting.',
+-    {},
+-    async () => cleanPayload(cancelPendingRestart('agent-tool')),
++    {
++      opId: { type: 'string', description: 'Optional operation id returned by dsh_restart; only a matching operation is cancelled.' },
++    },
++    async (args) => cleanPayload(cancelPendingRestart('agent-tool', typeof args?.opId === 'string' ? args.opId : undefined)),
+   )
+ 
+   tool(
+@@ -135,14 +142,29 @@ export function registerTools(ctx, {
+         }
+       }
+       const unit = unitName()
+-      const mode = live().restartMode === 'systemctl' ? 'systemctl' : 'kill'
++      const modeCheck = resolveRestartMode()
++      if (!modeCheck.ok) return cleanPayload({ ok: false, error: modeCheck.error })
++      const mode = modeCheck.mode
+       if (mode === 'systemctl' && !unit) return cleanPayload({ ok: false, error: 'no systemd unit: set unit in the settings or use restartMode "kill"' })
+ 
+       const sessionId = callerSession(execution)
+ 
++      // Claim the single in-flight operation before any await, so a concurrent
++      // entry (webui / tool / chat) cannot schedule over this one.
++      const reason = String(args.reason || '')
++      const claim = claimRestartOp({ source: 'agent-tool', mode, unit, reason, delayMs: clampDelayMs(args.delayMs || live().delayMs, 3000), sessionId })
++      if (!claim.ok) {
++        return cleanPayload({
++          ok: false,
++          error: 'another restart is already pending',
++          conflict: claim.conflict ? { at: claim.conflict.at, reason: claim.conflict.reason } : null,
++        })
++      }
++
+       // Preflight validation (#38)
+       const preflight = await runPreflight(unit, mode)
+       if (!preflight.ok) {
++        releaseRestartOp(claim.opId)
+         const failureMsg = formatPreflightFailureReport(preflight)
+         if (sessionId) deliverTo(sessionId, failureMsg)
+         return cleanPayload({
+@@ -153,6 +175,7 @@ export function registerTools(ctx, {
+       }
+ 
+       if (args.dryRun === true) {
++        releaseRestartOp(claim.opId)
+         return cleanPayload({
+           ok: true,
+           dryRun: true,
+@@ -186,10 +209,19 @@ export function registerTools(ctx, {
+       }
+ 
+       const delay = clampDelayMs(args.delayMs || live().delayMs, 3000)
++
++      const finalize = finalizeRestartOp(claim.opId, { mode, unit, reason, delayMs: delay, sessionId })
++      if (!finalize.ok) {
++        return cleanPayload({
++          ok: false,
++          error: `restart not scheduled: ${finalize.reason}`,
++        })
++      }
++
+       writeJson('intent.json', {
+         at: new Date().toISOString(),
+         sessionId,
+-        reason: String(args.reason || ''),
++        reason,
+         resume: String(args.resume || ''),
+         context: context || undefined,
+         mode,
+@@ -201,28 +233,11 @@ export function registerTools(ctx, {
+           activeCount: drain.activeCount,
+         },
+       })
+-      const scheduledRecord = {
+-        scheduledAt: Date.now(),
+-        at: Date.now() + delay,
+-        delayMs: delay,
+-        reason: String(args.reason || ''),
+-        sessionId,
+-        mode,
+-        unit,
+-        timeoutId: null,
+-      }
+ 
+-      const timer = setTimeout(() => {
+-        activeTimers.delete(timer)
+-        setActiveRestart(null)
+-        performRestart(mode, unit)
+-      }, delay)
+-      activeTimers.add(timer)
+-      scheduledRecord.timeoutId = timer
+-      setActiveRestart(scheduledRecord)
+       return cleanPayload({
+         ok: true,
+         restarting: true,
++        opId: claim.opId,
+         mode,
+         unit: unit || '(none)',
+         delayMs: delay,
