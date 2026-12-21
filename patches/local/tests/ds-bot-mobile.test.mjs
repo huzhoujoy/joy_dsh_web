@@ -153,3 +153,19 @@ test('底栏仅做几何提升，不运行时搬移 React 管理的原生节点'
   assert.ok(footRule, '底栏规则必须存在');
   assert.ok(!/appendChild|removeChild|insertBefore/.test(footRule), '底栏规则不得包含节点迁移操作');
 });
+
+test('横向锁定：侧栏/列表/行可收缩，列表裁剪横向溢出', () => {
+  assert.match(SRC, /\.bt-side\{[^}]*min-width:0/, '侧栏容器必须可参与收缩');
+  assert.match(SRC, /\.bt-list\{[^}]*min-width:0/, '列表容器必须可参与收缩');
+  assert.match(SRC, /\.bt-list\{[^}]*overflow-x:clip/, '列表必须裁剪横向溢出、不产生横向滚动');
+  assert.match(SRC, /\.bt-row\{[^}]*min-width:0/, '会话行必须可收缩');
+  assert.match(SRC, /\.bt-rail \.bt-mark\{min-width:0\}/, 'rail 头像标记层必须可收缩');
+});
+
+test('播报历史：提供全选 / 取消全选按钮，作用于当前历史列表', () => {
+  assert.match(SRC, /function selectAllBroadcasts\(\)/, '必须定义全选切换函数');
+  assert.ok(SRC.includes('"全选"'), '工具条必须有全选文案');
+  assert.ok(SRC.includes('"取消全选"'), '全选后必须能取消全选');
+  // 全选应基于当前已加载的历史行，而不是写死固定 id。
+  assert.match(SRC, /const selectableRows = page\?\.rows \?\? \[\]/, '全选候选必须来自当前历史行');
+});
