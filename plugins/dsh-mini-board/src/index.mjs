@@ -777,6 +777,9 @@ export function apply(ctx, userConfig = {}) {
   // 启动时序：进程恢复时刻 + 已跑巡检轮次，用于停摆 unknown 宽限判断（时间窗 + 轮次上限双约束）。
   const bootAt = Date.now();
   let sweepRunCount = 0;
+  // 插件卸载失效标志：卸载后禁止新建宽限复查定时器 / 新巡检 / 过期写入 / 派发主管唤醒。
+  // 进行中巡检的异步回调（名册查询挂起期间卸载）返回后，先判 disposed，命中即跳过后续写盘与派发。
+  let disposed = false;
   // 启动宽限到期复查定时器：宽限内仍无法确认状态时，在宽限窗口结束时刻主动复查一轮，
   // 不必干等下一个巡检周期边界；轮次上限仍由 sweepRunCount 约束。插件卸载时一并清理。
   let graceRecheckTimer = null;
@@ -784,10 +787,11 @@ export function apply(ctx, userConfig = {}) {
     if (graceRecheckTimer) { try { clearTimeout(graceRecheckTimer); } catch { /* noop */ } graceRecheckTimer = null; }
   }
   function scheduleGraceRecheck() {
+    if (disposed) return; // 卸载后不再新建复查定时器（挂起查询返回也不例外）
     clearGraceRecheck();
     const remain = bootAt + STALL_GRACE_MS - Date.now();
     if (remain <= 0) return; // 已出宽限，交给常规巡检周期
-    graceRecheckTimer = setTimeout(() => { graceRecheckTimer = null; runMaintenanceSweep(); }, remain);
+    graceRecheckTimer = setTimeout(() => { graceRecheckTimer = null; if (!disposed) runMaintenanceSweep(); }, remain);
     if (graceRecheckTimer && typeof graceRecheckTimer.unref === 'function') graceRecheckTimer.unref();
   }
 
@@ -1000,6 +1004,7 @@ export function apply(ctx, userConfig = {}) {
   // ① 现有解散对账 → ② 重试待移群任务 → ③ 查验并自动解散超 3 天关联群及回写
   // → ④ 带独立保护的 7 天清理。单任务错误隔离，任一步失败不影响看板可用性。
   async function runMaintenanceSweep() {
+    if (disposed) return sweepDone; // 卸载后不新起巡检
     if (sweeping) return sweepDone;
     sweeping = true;
     sweepRunCount += 1;
@@ -1199,6 +1204,7 @@ export function apply(ctx, userConfig = {}) {
             if (roomState.has(task.id)) return;
             if (!hasRealGroup(task)) { roomState.set(task.id, { state: 'orphan', groupId: null }); return; }
             const state = await resolveRoomActive(task.groupId);
+            if (disposed) return; // 挂起期间卸载：丢弃查询结果
             roomState.set(task.id, { state, groupId: task.groupId });
             if (state === 'unknown') inconclusive = true;
           };
@@ -1215,9 +1221,11 @@ export function apply(ctx, userConfig = {}) {
             if (!hasRealGroup(preFresh)) continue; // 原本无真实群：保持 orphan，不查名册
             if (bindingChanged(rec, preFresh)) continue; // 绑定已变化：阶段二判定
             const recheck = await resolveRoomActive(preFresh.groupId);
+            if (disposed) return; // 名册查询挂起期间插件已卸载：丢弃本轮结果，不写盘、不派发
             roomState.set(orphan.id, { state: recheck, groupId: preFresh.groupId });
             if (recheck === 'unknown') inconclusive = true;
           }
+          if (disposed) return;
 
           // 复核最新完整 doing 集合：缺有效记录、状态不明（unknown）→ inconclusive；
           // 绑定不一致 → 换绑中（rebound，视为在跑，不回收、不计停摆）。
@@ -1244,6 +1252,7 @@ export function apply(ctx, userConfig = {}) {
             if (inGrace) scheduleGraceRecheck(); else clearGraceRecheck();
           } else {
             clearGraceRecheck(); // 本轮已确认，取消挂起的宽限复查
+            if (disposed) return;
             // 阶段三（写入 / 决策）：一致性已在阶段二核对通过。孤儿回收在板门锁内二次核对后执行；
             // 换绑中任务不回收。锁内核对防御并发准入、预留驱动、手动改态相互覆盖。
             const orphans = finalDoing.filter((t) => {
@@ -1329,7 +1338,7 @@ export function apply(ctx, userConfig = {}) {
               sweepStdoutWrite('pending-reservation', '预留读取未决，保守等待调度器补位，本轮不唤醒主管');
             } else if (pendingReservations.length > 0) {
               sweepStdoutWrite('pending-reservation', '在途派发/退避/结果不明预留 ' + pendingReservations.length + ' 条，等待调度器补位，本轮不唤醒主管');
-            } else if (activeDoing.length === 0 && unfinished.length > 0) {
+            } else if (!disposed && activeDoing.length === 0 && unfinished.length > 0) {
               if (isolatedReservations.length > 0) {
                 sweepStdoutWrite('isolated-reservation', '隔离/熔断预留 ' + isolatedReservations.length + ' 条待人工/原键接管，纳入兜底跟进，不静默阻断');
               }
@@ -1376,7 +1385,8 @@ export function apply(ctx, userConfig = {}) {
       sweeping = false;
       lastSweepAt = Date.now();
       // 阶段二 B-2：巡检结束也是唤醒触发点（在途预留对账 / 容量自然收敛）。
-      wakeCrazyDispatcher();
+      // 卸载后不再唤醒调度器。
+      if (!disposed) wakeCrazyDispatcher();
     }
     })();
     return sweepDone;
@@ -1384,6 +1394,7 @@ export function apply(ctx, userConfig = {}) {
 
   // 读接口兜底触发（节流 3s）：看板开着就顺带做一次维护。
   function maybeSweepOnRead() {
+    if (disposed) return;
     if (Date.now() - lastSweepAt < SWEEP_THROTTLE_MS) return;
     runMaintenanceSweep();
   }
@@ -1398,8 +1409,10 @@ export function apply(ctx, userConfig = {}) {
   if (typeof sweepTimer.unref === 'function') sweepTimer.unref();
   if (typeof ctx?.effect === 'function') {
     ctx.effect(() => () => {
+      disposed = true; // 失效：后续异步回调 / 定时器 / 写盘 / 派发一律跳过
       try { clearInterval(sweepTimer); } catch { /* best effort */ }
       clearGraceRecheck();
+      try { if (typeof humanStatusWatcher.close === 'function') humanStatusWatcher.close(); } catch { /* best effort */ }
     }, 'dsh-mini-board: sweep timer');
   }
 

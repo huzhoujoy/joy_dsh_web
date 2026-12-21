@@ -574,3 +574,27 @@ test('原无群 doing 查询期间绑定活跃群：新群绑定不被清空，�
   assert.equal(calls.length, 0, '活跃新群上的任务不得触发主管兜底唤醒');
   for (const d of effectDisposers) d();
 });
+
+test('卸载后挂起名册查询返回：不写盘、不回收、不派发主管唤醒', async () => {
+  const calls = [];
+  const hangResolver = { resolve: null };
+  const { api, effectDisposers } = setup({ dispatchCalls: calls, roomHang: true, hangResolver });
+  api.store.tasks.push(makeTask({ id: 't-uni', status: 'doing', groupId: 'g-uni', group: { id: 'g-uni' } }));
+
+  // 启动巡检并进入悬挂的名册查询。
+  const sweepP = api.runMaintenanceSweep();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  // 插件卸载：置失效标志，清巡检 / 宽限复查定时器并释放 watcher。
+  for (const d of effectDisposers) d();
+
+  // 释放悬挂查询（返回 missing，正常路径本会回收孤儿并停摆唤醒）。
+  hangResolver.resolve({ status: 'missing' });
+  await sweepP;
+
+  const task = api.store.get('t-uni');
+  assert.equal(task.status, 'doing', '卸载后查询结果不得回收写盘');
+  assert.equal(task.groupId, 'g-uni', '卸载后不得清空群绑定');
+  assert.equal(calls.length, 0, '卸载后不得派发主管唤醒');
+});
