@@ -73,7 +73,18 @@ export function createRestartState({
     if (!activeRestart) {
       return { ok: true, cancelled: false, message: 'No restart is currently pending.' }
     }
-    if (opId && activeRestart.opId !== opId) {
+    // Fail-closed: cancel must carry the server-assigned opId. A stale request
+    // without identity (or one for another op) must not cancel this operation's
+    // mutex. Otherwise a late cancel from an earlier request can cancel a new one.
+    if (typeof opId !== 'string' || opId.length === 0) {
+      return {
+        ok: false,
+        cancelled: false,
+        message: 'cancel requires a matching opId; refusing to cancel without operation identity.',
+        conflictOpId: activeRestart.opId,
+      }
+    }
+    if (activeRestart.opId !== opId) {
       return {
         ok: false,
         cancelled: false,
@@ -146,7 +157,11 @@ export function createRestartState({
     activeTimers.add(timer)
     activeRestart.stage = 'scheduled'
     activeRestart.timeoutId = timer
-    activeRestart.mode = record.mode || modeCheck.mode
+    // Re-validate the mode at finalize time: the configured restartMode may have
+    // changed during the await, so the latest live config wins over the claim-time
+    // snapshot. The record's snapshot is only a fallback if the re-check somehow
+    // produced no mode.
+    activeRestart.mode = modeCheck.mode || record.mode
     activeRestart.unit = record.unit
     activeRestart.at = Date.now() + delayMs
     activeRestart.scheduledAt = Date.now()

@@ -1,5 +1,5 @@
 diff --git a/lib/index.js b/lib/index.js
-index 9e8cd86..f0b5578 100644
+index 9e8cd86..eda740c 100644
 --- a/lib/index.js
 +++ b/lib/index.js
 @@ -43,6 +43,7 @@ import {
@@ -142,8 +142,19 @@ index 9e8cd86..f0b5578 100644
          } : null,
        }
      },
+@@ -578,6 +594,10 @@ export function apply(ctx, rawConfig) {
+ 
+   const cleanup = () => {
+     clearAllTimers()
++    // Release any in-flight restart op so an unloaded plugin does not leave the
++    // mutex pinned in preflight/scheduled after disposal.
++    const active = getActiveRestart()
++    if (active) releaseRestartOp(active.opId)
+     for (const d of disposers) {
+       try {
+         d()
 diff --git a/lib/pipeline.js b/lib/pipeline.js
-index e2aa286..1d54478 100644
+index e2aa286..23c4b7a 100644
 --- a/lib/pipeline.js
 +++ b/lib/pipeline.js
 @@ -27,6 +27,10 @@ export async function executeChatRestartPipeline(options = {}, deps = {}) {
@@ -168,7 +179,7 @@ index e2aa286..1d54478 100644
    if (mode === 'systemctl' && !unit) {
      return '❌ **No systemd unit configured.** Please set unit in plugin settings or use restartMode "kill".'
    }
-@@ -78,6 +84,17 @@ export async function executeChatRestartPipeline(options = {}, deps = {}) {
+@@ -78,29 +84,46 @@ export async function executeChatRestartPipeline(options = {}, deps = {}) {
      ].join('\n')
    }
  
@@ -185,8 +196,28 @@ index e2aa286..1d54478 100644
 +
    // Drain active agents if not force
    if (!force) {
-     const drain = await drainActiveAgents(
-@@ -91,16 +108,14 @@ export async function executeChatRestartPipeline(options = {}, deps = {}) {
+-    const drain = await drainActiveAgents(
+-      getAgents,
+-      sessionId,
+-      live().drainTimeoutMs ?? 15000,
+-      250,
+-    )
++    let drain
++    try {
++      drain = await drainActiveAgents(
++        getAgents,
++        sessionId,
++        live().drainTimeoutMs ?? 15000,
++        250,
++      )
++    } catch (err) {
++      // A throwing drain must release the op so the mutex is not pinned.
++      releaseRestartOp(claim.opId)
++      logger.warn?.(`[smart-restart-guard] drain threw: ${err && err.message}`)
++      return `❌ **Drain threw**: ${err && err.message}`
++    }
+     if (!drain.drained) {
+       logger.warn?.(`[smart-restart-guard] drain timed out with ${drain.activeCount} active agent(s); proceeding with restart`)
      }
    }
  
@@ -208,7 +239,7 @@ index e2aa286..1d54478 100644
      delayMs: delay,
      reason: effectiveReason,
      resume: 'Continue conversation.',
-@@ -116,26 +131,6 @@ export async function executeChatRestartPipeline(options = {}, deps = {}) {
+@@ -116,26 +139,6 @@ export async function executeChatRestartPipeline(options = {}, deps = {}) {
      },
    })
  
@@ -237,10 +268,10 @@ index e2aa286..1d54478 100644
      '⏳ **Restarting DeepSeek Harness...**',
 diff --git a/lib/restart-state.js b/lib/restart-state.js
 new file mode 100644
-index 0000000..7bacb94
+index 0000000..ed74a8b
 --- /dev/null
 +++ b/lib/restart-state.js
-@@ -0,0 +1,171 @@
+@@ -0,0 +1,186 @@
 +// Shared in-flight restart state machine for dsh-smart-restart (U3).
 +//
 +// A single operation record is shared across the three entry paths: Web HTTP,
@@ -316,7 +347,18 @@ index 0000000..7bacb94
 +    if (!activeRestart) {
 +      return { ok: true, cancelled: false, message: 'No restart is currently pending.' }
 +    }
-+    if (opId && activeRestart.opId !== opId) {
++    // Fail-closed: cancel must carry the server-assigned opId. A stale request
++    // without identity (or one for another op) must not cancel this operation's
++    // mutex. Otherwise a late cancel from an earlier request can cancel a new one.
++    if (typeof opId !== 'string' || opId.length === 0) {
++      return {
++        ok: false,
++        cancelled: false,
++        message: 'cancel requires a matching opId; refusing to cancel without operation identity.',
++        conflictOpId: activeRestart.opId,
++      }
++    }
++    if (activeRestart.opId !== opId) {
 +      return {
 +        ok: false,
 +        cancelled: false,
@@ -389,7 +431,11 @@ index 0000000..7bacb94
 +    activeTimers.add(timer)
 +    activeRestart.stage = 'scheduled'
 +    activeRestart.timeoutId = timer
-+    activeRestart.mode = record.mode || modeCheck.mode
++    // Re-validate the mode at finalize time: the configured restartMode may have
++    // changed during the await, so the latest live config wins over the claim-time
++    // snapshot. The record's snapshot is only a fallback if the re-check somehow
++    // produced no mode.
++    activeRestart.mode = modeCheck.mode || record.mode
 +    activeRestart.unit = record.unit
 +    activeRestart.at = Date.now() + delayMs
 +    activeRestart.scheduledAt = Date.now()
@@ -413,7 +459,7 @@ index 0000000..7bacb94
 +  }
 +}
 diff --git a/lib/routes.js b/lib/routes.js
-index b2d4caa..2796f85 100644
+index b2d4caa..0407737 100644
 --- a/lib/routes.js
 +++ b/lib/routes.js
 @@ -98,6 +98,10 @@ export function registerRoutes(ctx, {
@@ -427,7 +473,7 @@ index b2d4caa..2796f85 100644
  }) {
    if (typeof ctx.inject !== 'function') return
  
-@@ -146,21 +150,45 @@ export function registerRoutes(ctx, {
+@@ -146,21 +150,53 @@ export function registerRoutes(ctx, {
          if (req.method !== 'POST') return writeJsonResponse(res, 405, { ok: false, error: 'POST only' })
          if (!(await authorizeRequest(req, ctx))) return writeJsonResponse(res, 403, { ok: false, error: 'Forbidden' })
          const body = await readRequestBody(req).catch(() => ({}))
@@ -446,6 +492,7 @@ index b2d4caa..2796f85 100644
          const delay = clampDelayMs(typeof body.delayMs === 'number' ? body.delayMs : 5000, 3000)
          const reason = typeof body.reason === 'string' ? body.reason.trim() : 'Safe restart requested from WebUI'
  
+-        const preflight = await runPreflight(unit, mode)
 +        // Claim the single in-flight op before any await, so a concurrent entry
 +        // cannot schedule over this one during preflight.
 +        const claim = claimRestartOp({ source: 'webui', mode, unit, reason, delayMs: delay, sessionId: '' })
@@ -457,7 +504,15 @@ index b2d4caa..2796f85 100644
 +          })
 +        }
 +
-         const preflight = await runPreflight(unit, mode)
++        let preflight
++        try {
++          preflight = await runPreflight(unit, mode)
++        } catch (err) {
++          // A throwing preflight must release the op so the mutex is not pinned
++          // in 'preflight' forever, leaving every later request to 409.
++          releaseRestartOp(claim.opId)
++          return writeJsonResponse(res, 500, { ok: false, error: `preflight threw: ${err && err.message}` })
++        }
          if (!preflight.ok) {
 +          releaseRestartOp(claim.opId)
            return writeJsonResponse(res, 400, { ok: false, error: `preflight validation failed: ${preflight.error}`, preflight })
@@ -477,7 +532,7 @@ index b2d4caa..2796f85 100644
          }
  
          writeJson('intent.json', {
-@@ -173,30 +201,11 @@ export function registerRoutes(ctx, {
+@@ -173,30 +209,11 @@ export function registerRoutes(ctx, {
            delayMs: delay,
          })
  
@@ -510,7 +565,7 @@ index b2d4caa..2796f85 100644
            delayMs: delay,
            reason,
            preflight,
-@@ -211,7 +220,8 @@ export function registerRoutes(ctx, {
+@@ -211,7 +228,8 @@ export function registerRoutes(ctx, {
        handler: async (req, res) => {
          if (req.method !== 'POST') return writeJsonResponse(res, 405, { ok: false, error: 'POST only' })
          if (!(await authorizeRequest(req, ctx))) return writeJsonResponse(res, 403, { ok: false, error: 'Forbidden' })
@@ -521,7 +576,7 @@ index b2d4caa..2796f85 100644
        },
      })
 diff --git a/lib/tools.js b/lib/tools.js
-index 0f32e83..e6098bc 100644
+index 0f32e83..bdc4e06 100644
 --- a/lib/tools.js
 +++ b/lib/tools.js
 @@ -27,6 +27,11 @@ export function registerTools(ctx, {
@@ -549,7 +604,7 @@ index 0f32e83..e6098bc 100644
    )
  
    tool(
-@@ -135,14 +142,29 @@ export function registerTools(ctx, {
+@@ -135,14 +142,37 @@ export function registerTools(ctx, {
          }
        }
        const unit = unitName()
@@ -574,13 +629,22 @@ index 0f32e83..e6098bc 100644
 +      }
 +
        // Preflight validation (#38)
-       const preflight = await runPreflight(unit, mode)
+-      const preflight = await runPreflight(unit, mode)
++      let preflight
++      try {
++        preflight = await runPreflight(unit, mode)
++      } catch (err) {
++        // A throwing preflight must release the op so the mutex is not pinned.
++        releaseRestartOp(claim.opId)
++        logger.warn?.(`[smart-restart-guard] preflight threw: ${err && err.message}`)
++        return cleanPayload({ ok: false, error: `preflight threw: ${err && err.message}` })
++      }
        if (!preflight.ok) {
 +        releaseRestartOp(claim.opId)
          const failureMsg = formatPreflightFailureReport(preflight)
          if (sessionId) deliverTo(sessionId, failureMsg)
          return cleanPayload({
-@@ -153,6 +175,7 @@ export function registerTools(ctx, {
+@@ -153,6 +183,7 @@ export function registerTools(ctx, {
        }
  
        if (args.dryRun === true) {
@@ -588,7 +652,34 @@ index 0f32e83..e6098bc 100644
          return cleanPayload({
            ok: true,
            dryRun: true,
-@@ -186,10 +209,19 @@ export function registerTools(ctx, {
+@@ -162,12 +193,20 @@ export function registerTools(ctx, {
+       }
+ 
+       // Graceful drain of active agent tasks (#39)
+-      const drain = await drainActiveAgents(
+-        getAgents,
+-        sessionId,
+-        live().drainTimeoutMs ?? 15000,
+-        250,
+-      )
++      let drain
++      try {
++        drain = await drainActiveAgents(
++          getAgents,
++          sessionId,
++          live().drainTimeoutMs ?? 15000,
++          250,
++        )
++      } catch (err) {
++        // A throwing drain must release the op rather than pin the mutex.
++        releaseRestartOp(claim.opId)
++        logger.warn?.(`[smart-restart-guard] drain threw: ${err && err.message}`)
++        return cleanPayload({ ok: false, error: `drain threw: ${err && err.message}` })
++      }
+       if (!drain.drained) {
+         logger.warn?.(`[smart-restart-guard] drain timed out with ${drain.activeCount} active agent(s) remaining after ${drain.waitedMs}ms; proceeding with restart`)
+       }
+@@ -186,10 +225,19 @@ export function registerTools(ctx, {
        }
  
        const delay = clampDelayMs(args.delayMs || live().delayMs, 3000)
@@ -609,7 +700,7 @@ index 0f32e83..e6098bc 100644
          resume: String(args.resume || ''),
          context: context || undefined,
          mode,
-@@ -201,28 +233,11 @@ export function registerTools(ctx, {
+@@ -201,28 +249,11 @@ export function registerTools(ctx, {
            activeCount: drain.activeCount,
          },
        })

@@ -99,6 +99,20 @@ test('cancel：preflight 阶段取消置 cancelled，保留记录供回调释放
   assert.equal(s.isCurrentOp(a.opId), false);
 });
 
+test('cancel：有在途时未携带 opId 必须 fail-closed，不得取消当前操作', () => {
+  const { deps } = makeDeps();
+  const s = createRestartState(deps);
+  const a = s.claimRestartOp({ reason: 'A', sessionId: 's1' });
+  const noId = s.cancelPendingRestart('webui-cancel', undefined);
+  assert.equal(noId.ok, false);
+  assert.equal(noId.cancelled, false);
+  assert.equal(noId.conflictOpId, a.opId);
+  assert.equal(s.getActiveRestart().opId, a.opId, '缺 opId 的旧请求不得取消新操作');
+  const empty = s.cancelPendingRestart('webui-cancel', '');
+  assert.equal(empty.ok, false);
+  assert.equal(s.getActiveRestart().opId, a.opId);
+});
+
 test('finalize：opId 不匹配返回 superseded；已取消返回 cancelled', () => {
   const { deps } = makeDeps();
   const s = createRestartState(deps);
@@ -158,7 +172,7 @@ test('finalize：成功挂 timer 写入 record；timer 回调核对 opId 不误�
 });
 
 test('finalize：合法 timer 到期触发 performRestart 并清空在途', () => {
-  const { deps, activeTimers, performCalls } = makeDeps();
+  const { deps, activeTimers, performCalls } = makeDeps({ liveOverride: { restartMode: 'systemctl' } });
   const s = createRestartState(deps);
   const a = s.claimRestartOp({ reason: 'A' });
   s.finalizeRestartOp(a.opId, { mode: 'systemctl', unit: 'web-unit.service', reason: 'x', delayMs: 10 });
@@ -171,4 +185,17 @@ test('finalize：合法 timer 到期触发 performRestart 并清空在途', () =
       resolve();
     }, 30);
   });
+});
+
+test('finalize：等待期配置变更，最终以复核到的最新 restartMode 为准', () => {
+  // claim 时快照 systemctl；finalize 复核时 live 已改为 kill，不得再排旧模式。
+  const liveOverride = { restartMode: 'systemctl' };
+  const { deps, activeTimers, performCalls } = makeDeps({ liveOverride });
+  const s = createRestartState(deps);
+  const a = s.claimRestartOp({ reason: 'A', mode: 'systemctl' });
+  liveOverride.restartMode = 'kill'; // 等待期改配置
+  const r = s.finalizeRestartOp(a.opId, { mode: 'systemctl', unit: 'u', reason: 'x', delayMs: 10 });
+  assert.equal(r.ok, true);
+  assert.equal(r.record.mode, 'kill', '最终模式必须取复核到的最新配置，不用 claim 快照');
+  cleanupTimers(activeTimers);
 });

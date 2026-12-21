@@ -594,6 +594,10 @@ export function apply(ctx, rawConfig) {
 
   const cleanup = () => {
     clearAllTimers()
+    // Release any in-flight restart op so an unloaded plugin does not leave the
+    // mutex pinned in preflight/scheduled after disposal.
+    const active = getActiveRestart()
+    if (active) releaseRestartOp(active.opId)
     for (const d of disposers) {
       try {
         d()

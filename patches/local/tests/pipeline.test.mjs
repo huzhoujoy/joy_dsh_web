@@ -10,7 +10,7 @@ const ROOT = path.resolve(import.meta.dirname);
 const { executeChatRestartPipeline } = await import(pathToFileURL(path.join(ROOT, '..', '@goodandready', 'dsh-smart-restart@0.1.20', 'reference', 'pipeline.js')).href);
 const { createRestartState } = await import(pathToFileURL(path.join(ROOT, '..', '@goodandready', 'dsh-smart-restart@0.1.20', 'reference', 'restart-state.js')).href);
 
-function env({ liveOverride = {}, history = [], guardAllowed = true, drainDrained = true } = {}) {
+function env({ liveOverride = {}, history = [], guardAllowed = true, drainDrained = true, drainThrow = false } = {}) {
   const activeTimers = new Set();
   const performCalls = [];
   const state = createRestartState({
@@ -30,7 +30,10 @@ function env({ liveOverride = {}, history = [], guardAllowed = true, drainDraine
     loopGuard: () => ({ allowed: guardAllowed, count: history.length, max: 3, windowMs: 600000 }),
     readJson: (f) => (f === 'history.json' ? history : null),
     writeJson: (f, v) => { writes.push({ f, v }); return true; },
-    drainActiveAgents: async () => ({ drained: drainDrained, waitedMs: 1, activeCount: 0 }),
+    drainActiveAgents: async () => {
+      if (drainThrow) throw new Error('drain boom');
+      return { drained: drainDrained, waitedMs: 1, activeCount: 0 };
+    },
     getAgents: () => [],
     logger: { warn: () => {}, info: () => {} },
     cancelPendingRestart: state.cancelPendingRestart,
@@ -81,4 +84,11 @@ test('成功排期：写 intent.json 并返回倒计时', async () => {
   const active = e.state.getActiveRestart();
   assert.equal(active.mode, 'kill');
   for (const t of e.activeTimers) { clearTimeout(t); e.activeTimers.delete(t); }
+});
+
+test('drain 抛异常：释放在途操作，不永久占用重启锁', async () => {
+  const e = env({ drainThrow: true });
+  const out = await executeChatRestartPipeline({ confirm: true, reason: 'boom' }, e.deps);
+  assert.match(out, /Drain threw/);
+  assert.equal(e.state.getActiveRestart(), null, 'drain 抛异常后在途操作必须释放');
 });

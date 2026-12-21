@@ -6,12 +6,23 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { pathToFileURL } from 'node:url';
 import path from 'node:path';
+import { registerHooks } from 'node:module';
 
 const ROOT = path.resolve(import.meta.dirname);
+// Redirect the upstream `@deepseek-ai/dsh-tools` bare specifier to the
+// fixtures stub (no Git-tracked node_modules). Must run before the reference
+// module is dynamically imported below.
+const dshToolsStub = pathToFileURL(path.join(ROOT, 'fixtures', 'stubs', '@deepseek-ai', 'dsh-tools', 'index.js')).href;
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === '@deepseek-ai/dsh-tools') return nextResolve(dshToolsStub, context);
+    return nextResolve(specifier, context);
+  },
+});
 const { registerTools } = await import(pathToFileURL(path.join(ROOT, '..', '@goodandready', 'dsh-smart-restart@0.1.20', 'reference', 'tools.js')).href);
 const { createRestartState } = await import(pathToFileURL(path.join(ROOT, '..', '@goodandready', 'dsh-smart-restart@0.1.20', 'reference', 'restart-state.js')).href);
 
-function env({ liveOverride = {}, history = [], guardAllowed = true, preflight = { ok: true } } = {}) {
+function env({ liveOverride = {}, history = [], guardAllowed = true, preflight = { ok: true }, preflightThrow = false, drainThrow = false } = {}) {
   const activeTimers = new Set();
   const performCalls = [];
   const state = createRestartState({
@@ -37,10 +48,16 @@ function env({ liveOverride = {}, history = [], guardAllowed = true, preflight =
     loopGuard: () => ({ allowed: guardAllowed, count: history.length, max: 3, windowMs: 600000 }),
     cancelPendingRestart: state.cancelPendingRestart,
     callerSession: () => 's1',
-    runPreflight: async () => preflight,
+    runPreflight: async () => {
+      if (preflightThrow) throw new Error('preflight boom');
+      return preflight;
+    },
     formatPreflightFailureReport: (p) => p.error || 'failed',
     deliverTo: () => {},
-    drainActiveAgents: async () => ({ drained: true, waitedMs: 1, activeCount: 0 }),
+    drainActiveAgents: async () => {
+      if (drainThrow) throw new Error('drain boom');
+      return { drained: true, waitedMs: 1, activeCount: 0 };
+    },
     getAgents: () => [],
     clampDelayMs: (d) => d,
     performRestart: (m, u) => performCalls.push({ mode: m, unit: u }),
@@ -95,4 +112,20 @@ test('preflight 失败释放在途；成功排期返回 opId', async () => {
   assert.ok(r.opId);
   assert.ok(e.writes.find((w) => w.f === 'intent.json'));
   for (const t of e.activeTimers) { clearTimeout(t); e.activeTimers.delete(t); }
+});
+
+test('preflight 抛异常：释放在途，不永久占用重启锁', async () => {
+  const e = env({ preflightThrow: true });
+  const r = await exec(e.defs, { confirm: true });
+  assert.equal(r.ok, false);
+  assert.match(r.error, /preflight threw/);
+  assert.equal(e.state.getActiveRestart(), null, '抛异常后在途操作必须释放');
+});
+
+test('drain 抛异常：释放在途，不永久占用重启锁', async () => {
+  const e = env({ drainThrow: true });
+  const r = await exec(e.defs, { confirm: true });
+  assert.equal(r.ok, false);
+  assert.match(r.error, /drain threw/);
+  assert.equal(e.state.getActiveRestart(), null, 'drain 抛异常后在途操作必须释放');
 });

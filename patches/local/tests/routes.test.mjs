@@ -28,7 +28,7 @@ function makeRes() {
   return res;
 }
 
-function env({ liveOverride = {}, history = [], preflight = { ok: true }, guardAllowed = true, slowPreflight = false } = {}) {
+function env({ liveOverride = {}, history = [], preflight = { ok: true }, guardAllowed = true, slowPreflight = false, preflightThrow = false } = {}) {
   const activeTimers = new Set();
   const performCalls = [];
   const state = createRestartState({
@@ -55,6 +55,7 @@ function env({ liveOverride = {}, history = [], preflight = { ok: true }, guardA
     setActiveRestart: state.setActiveRestart,
     cancelPendingRestart: state.cancelPendingRestart,
     runPreflight: async () => {
+      if (preflightThrow) throw new Error('preflight boom');
       if (slowPreflight) { preflightPromise = new Promise((r) => { setTimeout(() => r(preflight), 20); }); return preflightPromise; }
       return preflight;
     },
@@ -141,6 +142,33 @@ test('cancel 错误 opId 拒绝，不删除当前操作', async () => {
   const active = e.state.getActiveRestart();
   const rc = makeRes();
   await e.handlers[CANCEL](makeReq({ body: { opId: 'op-wrong' } }), rc);
+  assert.equal(rc.json.ok, false);
+  assert.equal(e.state.getActiveRestart().opId, active.opId);
+  for (const t of e.activeTimers) { clearTimeout(t); e.activeTimers.delete(t); }
+});
+
+test('preflight 抛异常：500 并释放在途，不永久占用重启锁', async () => {
+  const e = env({ preflightThrow: true });
+  const r = makeRes();
+  await e.handlers[RESTART](makeReq({ body: { confirm: true } }), r);
+  assert.equal(r.statusCode, 500);
+  assert.equal(e.state.getActiveRestart(), null, '抛异常后在途操作必须释放，后续请求不得被 409 卡死');
+
+  // 释放后第二请求可正常 claim（不再被永久占用）。
+  const e2 = env();
+  const r2 = makeRes();
+  await e2.handlers[RESTART](makeReq({ body: { confirm: true } }), r2);
+  assert.equal(r2.statusCode, 200);
+  for (const t of e2.activeTimers) { clearTimeout(t); e2.activeTimers.delete(t); }
+});
+
+test('cancel 未携带 opId：fail-closed 拒绝，不取消当前操作', async () => {
+  const e = env();
+  const r = makeRes();
+  await e.handlers[RESTART](makeReq({ body: { confirm: true } }), r);
+  const active = e.state.getActiveRestart();
+  const rc = makeRes();
+  await e.handlers[CANCEL](makeReq({ body: {} }), rc);
   assert.equal(rc.json.ok, false);
   assert.equal(e.state.getActiveRestart().opId, active.opId);
   for (const t of e.activeTimers) { clearTimeout(t); e.activeTimers.delete(t); }

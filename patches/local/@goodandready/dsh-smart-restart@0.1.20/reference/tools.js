@@ -162,7 +162,15 @@ export function registerTools(ctx, {
       }
 
       // Preflight validation (#38)
-      const preflight = await runPreflight(unit, mode)
+      let preflight
+      try {
+        preflight = await runPreflight(unit, mode)
+      } catch (err) {
+        // A throwing preflight must release the op so the mutex is not pinned.
+        releaseRestartOp(claim.opId)
+        logger.warn?.(`[smart-restart-guard] preflight threw: ${err && err.message}`)
+        return cleanPayload({ ok: false, error: `preflight threw: ${err && err.message}` })
+      }
       if (!preflight.ok) {
         releaseRestartOp(claim.opId)
         const failureMsg = formatPreflightFailureReport(preflight)
@@ -185,12 +193,20 @@ export function registerTools(ctx, {
       }
 
       // Graceful drain of active agent tasks (#39)
-      const drain = await drainActiveAgents(
-        getAgents,
-        sessionId,
-        live().drainTimeoutMs ?? 15000,
-        250,
-      )
+      let drain
+      try {
+        drain = await drainActiveAgents(
+          getAgents,
+          sessionId,
+          live().drainTimeoutMs ?? 15000,
+          250,
+        )
+      } catch (err) {
+        // A throwing drain must release the op rather than pin the mutex.
+        releaseRestartOp(claim.opId)
+        logger.warn?.(`[smart-restart-guard] drain threw: ${err && err.message}`)
+        return cleanPayload({ ok: false, error: `drain threw: ${err && err.message}` })
+      }
       if (!drain.drained) {
         logger.warn?.(`[smart-restart-guard] drain timed out with ${drain.activeCount} active agent(s) remaining after ${drain.waitedMs}ms; proceeding with restart`)
       }

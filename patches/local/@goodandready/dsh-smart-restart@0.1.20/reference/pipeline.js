@@ -97,12 +97,20 @@ export async function executeChatRestartPipeline(options = {}, deps = {}) {
 
   // Drain active agents if not force
   if (!force) {
-    const drain = await drainActiveAgents(
-      getAgents,
-      sessionId,
-      live().drainTimeoutMs ?? 15000,
-      250,
-    )
+    let drain
+    try {
+      drain = await drainActiveAgents(
+        getAgents,
+        sessionId,
+        live().drainTimeoutMs ?? 15000,
+        250,
+      )
+    } catch (err) {
+      // A throwing drain must release the op so the mutex is not pinned.
+      releaseRestartOp(claim.opId)
+      logger.warn?.(`[smart-restart-guard] drain threw: ${err && err.message}`)
+      return `❌ **Drain threw**: ${err && err.message}`
+    }
     if (!drain.drained) {
       logger.warn?.(`[smart-restart-guard] drain timed out with ${drain.activeCount} active agent(s); proceeding with restart`)
     }

@@ -175,7 +175,15 @@ export function registerRoutes(ctx, {
           })
         }
 
-        const preflight = await runPreflight(unit, mode)
+        let preflight
+        try {
+          preflight = await runPreflight(unit, mode)
+        } catch (err) {
+          // A throwing preflight must release the op so the mutex is not pinned
+          // in 'preflight' forever, leaving every later request to 409.
+          releaseRestartOp(claim.opId)
+          return writeJsonResponse(res, 500, { ok: false, error: `preflight threw: ${err && err.message}` })
+        }
         if (!preflight.ok) {
           releaseRestartOp(claim.opId)
           return writeJsonResponse(res, 400, { ok: false, error: `preflight validation failed: ${preflight.error}`, preflight })
