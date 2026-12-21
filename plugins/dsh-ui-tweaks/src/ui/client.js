@@ -232,6 +232,9 @@ window.__ModuleLoader__.load({
     // 每次重启操作的唯一标识：锁按操作归属，旧流程等待响应期间另一标签拿到的新锁，
     // 旧流程不得删除；服务端原子互斥仍以后端守卫为准（前端软锁仅近似）。
     let activeOpId = null
+    // 当前在途重启操作的 opId：取消 / 轮询 / 超时等异步回调据此释放锁，
+    // 不回读可变全局，避免旧流程在新操作拿到锁后误删新锁。
+    let currentOpId = null
     // 重启前宿主进程签名（pid / bootAt）：恢复判定据此识别「确实换了新进程」，而非旧进程存活。
     let prevBoot = { pid: null, bootAt: null }
 
@@ -263,13 +266,13 @@ window.__ModuleLoader__.load({
       } catch (e) { return false }
     }
     // 仅释放归属本次操作（opId 匹配）的锁；他人 / 新操作的锁保持不动。
-    // op 为空时回退到本标签 tab 匹配（插件卸载兜底）。
+    // 显式传 opId 时严格按操作标识匹配；不传（卸载兜底）只释放本标签持有的锁。
     function lockRelease(op) {
       try {
         const held = lockRead()
         if (!held) return
-        const mine = op || activeOpId
-        if (mine ? held.opId === mine : held.tab === TAB_ID) localStorage.removeItem(LOCK_KEY)
+        if (op) { if (held.opId === op) localStorage.removeItem(LOCK_KEY) }
+        else if (held.tab === TAB_ID) localStorage.removeItem(LOCK_KEY)
       } catch (e) { /* ignore */ }
     }
 
@@ -483,7 +486,8 @@ window.__ModuleLoader__.load({
           pollGen += 1
           closeOverlay()
           flagClear()
-          lockRelease()
+          lockRelease(currentOpId)
+          currentOpId = null
           busy = false
           toast(str.cancelOk)
         } else {
@@ -500,6 +504,8 @@ window.__ModuleLoader__.load({
         showError(S(lang).errTitle, [S(lang).scheduledBlocked], S(lang).errClose)
         return
       }
+      const opId = activeOpId
+      currentOpId = opId
       busy = true
       currentLang = lang
       const gen = ++pollGen
@@ -509,17 +515,17 @@ window.__ModuleLoader__.load({
         status = await fetchStatus()
       } catch (err) {
         busy = false
-        lockRelease()
+        lockRelease(opId)
         const msg = (err && err.message) || String(err)
         showError(S(lang).errTitle, [S(lang).statusUnavailable + msg], S(lang).errClose)
         return
       }
       // await 期间被取消 / 卸载 / 新操作替换：放弃本次，不发 POST。
-      if (!active || gen !== pollGen) { busy = false; lockRelease(); return }
+      if (!active || gen !== pollGen) { busy = false; lockRelease(opId); return }
       const blocked = statusBlocked(status)
       if (blocked) {
         busy = false
-        lockRelease()
+        lockRelease(opId)
         showError(S(lang).errTitle, [blockedReasonText(lang, blocked)], S(lang).errClose)
         return
       }
@@ -536,21 +542,21 @@ window.__ModuleLoader__.load({
         })
         let json = null
         try { json = await res.json() } catch (e) { json = null }
-        if (!active || gen !== pollGen) { busy = false; lockRelease(); return }
+        if (!active || gen !== pollGen) { busy = false; lockRelease(opId); return }
         if (res.ok && json && json.ok === true) {
           // 重启指令已排期：写 pending 标记（携带重启前进程签名，供刷新后复检比对）。
           // 跨标签锁已在提交前占位，此处保留至轮询结束 / 取消 / 超时。
-          flagSet(lang, prevBoot)
-          void pollUntilBack(gen)
+          flagSet(lang, prevBoot, opId)
+          void pollUntilBack(gen, opId)
         } else {
           busy = false
-          lockRelease()
+          lockRelease(opId)
           const detail = (json && (json.error || json.message)) || ('HTTP ' + res.status)
           showError(S(lang).errTitle, [detail], S(lang).errClose)
         }
       } catch (err) {
         busy = false
-        lockRelease()
+        lockRelease(opId)
         const msg = (err && err.message) || String(err)
         showError(S(lang).errTitle, [S(lang).errConnect + msg], S(lang).errClose)
       }
@@ -562,7 +568,7 @@ window.__ModuleLoader__.load({
       try { location.reload() } catch (e) { /* ignore */ }
     }
 
-    async function pollUntilBack(gen) {
+    async function pollUntilBack(gen, opId) {
       const t0 = Date.now()
       let okStreak = 0
       let wentDown = false
@@ -594,10 +600,11 @@ window.__ModuleLoader__.load({
         }
       }
       if (active && gen === pollGen) {
-        // 超时未恢复：清 pending 标记与归属本标签的跨标签锁，避免下次手动刷新误报「已重启完成」。
+        // 超时未恢复：清 pending 标记与归属本操作的跨标签锁，避免下次手动刷新误报「已重启完成」。
         busy = false
         flagClear()
-        lockRelease()
+        lockRelease(opId)
+        currentOpId = null
         showError(S(currentLang).timeoutTitle, S(currentLang).timeoutLines, S(currentLang).errClose)
       }
     }
@@ -617,10 +624,11 @@ window.__ModuleLoader__.load({
       if (fresh) {
         flagClear()
         // 重启已确认完成：仅释放归属本次重启操作（opId 匹配）的锁。刷新后若另一标签已拿到
-        // 新操作的锁（opId 不同），保留新锁，旧流程不得删除。
+        // 新操作的锁（opId 不同），保留新锁；旧 pending 缺 opId（历史记录）时也不删他人锁，
+        // 一律靠锁过期机制清理，避免旧流程误删新操作持有的锁。
         try {
           const held = lockRead()
-          if (!held || !pending.opId || held.opId === pending.opId) localStorage.removeItem(LOCK_KEY)
+          if (held && pending.opId && held.opId === pending.opId) localStorage.removeItem(LOCK_KEY)
         } catch (e) { /* ignore */ }
         toast(S(pending.lang).done, 5000)
       }
@@ -645,6 +653,7 @@ window.__ModuleLoader__.load({
             // 插件卸载不等于重启成功：清残留 pending 标记；跨标签软锁只释放归属本标签的部分。
             flagClear()
             lockRelease()
+            currentOpId = null
             try { document.querySelectorAll('[data-uit-restart]').forEach((n) => n.remove()) } catch (e) { /* ignore */ }
           }, 'dsh-ui-tweaks: ui tweaks')
         }

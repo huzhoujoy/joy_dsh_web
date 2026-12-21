@@ -557,3 +557,22 @@ test('恢复成功不删除另一标签新操作持有的锁（opId 不同）', 
   const lock = JSON.parse(env.window.localStorage.getItem(LOCK_KEY));
   assert.equal(lock.opId, 'op-new', '旧流程不得删除另一标签新操作持有的锁');
 });
+
+test('旧 pending 缺 opId：确认新进程也不删除他人新操作持有的锁', async () => {
+  const prev = { pid: 40195, bootAt: '2026-12-21T01:33:33.758Z' };
+  const freshStatus = { ok: true, status: { enabled: true, mode: 'kill', restartsInWindow: { allowed: true }, scheduled: null, lastBoot: { pid: 40210, bootAt: '2026-12-21T02:10:00.000Z' } } };
+  const env = buildEnv({
+    statusQueue: [freshStatus],
+    restartResp: { ok: true }, cancelResp: { ok: true },
+  });
+  // 历史 pending 标记无 opId（旧版本写入）；另一标签已拿到新操作的锁（opId 不同）。
+  env.window.localStorage.setItem(LOCK_KEY, JSON.stringify({ at: Date.now(), tab: 'other-new', opId: 'op-new' }));
+  env.window.sessionStorage.setItem(PENDING_KEY, JSON.stringify({ at: Date.now(), lang: 'zh', prevBoot: prev }));
+  env.mod.apply({ effect: () => () => {} });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(env.window.sessionStorage.getItem(PENDING_KEY), null, '新进程到位后清 pending');
+  const lock = JSON.parse(env.window.localStorage.getItem(LOCK_KEY));
+  assert.equal(lock.opId, 'op-new', '缺 opId 的旧 pending 不得误删他人新操作锁，靠过期机制清理');
+});
