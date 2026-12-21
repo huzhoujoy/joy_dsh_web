@@ -4,6 +4,9 @@
   "description": "DSH client plugin: hides the key-limits floating chip (precise CSS hide, plugin functionality intact) and injects a \"Restart DS Bot\" item below \"Sign in to DS Bot\" in the account menu — secondary confirm, POST to dsh-smart-restart (SIGTERM self + keepalive respawn), health polling and auto refresh.",
   "type": "module",
   "main": "src/index.mjs",
+  "scripts": {
+    "test": "node --test test/"
+  },
   "exports": {
     ".": "./src/index.mjs",
     "./client": "./src/ui/client.js",

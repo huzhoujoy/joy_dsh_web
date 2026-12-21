@@ -59,6 +59,7 @@ window.__ModuleLoader__.load({
     let busy = false
     let pollGen = 0
     let currentLang = 'zh'
+    let currentMode = ''
     let elapsedTimer = 0
     let rafPending = false
 
@@ -85,6 +86,10 @@ window.__ModuleLoader__.load({
         cancelOk: '已取消重启',
         cancelFail: '取消未生效：重启指令已发出，继续等待守护拉起…',
         done: 'DS Bot 已重启完成',
+        statusUnavailable: '无法读取重启服务状态：',
+        restartDisabled: '重启功能已在后端配置中禁用。',
+        guardBlocked: '已达时间窗口内重启次数上限，请稍后再试。',
+        scheduledBlocked: '已有一次重启待执行，请等待完成或先取消。',
         reason: '账户菜单「重启 DS Bot」(dsh-ui-tweaks)',
       },
       en: {
@@ -109,6 +114,10 @@ window.__ModuleLoader__.load({
         cancelOk: 'Restart cancelled',
         cancelFail: 'Cancel did not take effect; the restart was already issued, still waiting…',
         done: 'DS Bot restarted successfully',
+        statusUnavailable: 'Cannot read restart status: ',
+        restartDisabled: 'Restart is disabled in the backend configuration.',
+        guardBlocked: 'Restart quota for the time window reached. Please try again later.',
+        scheduledBlocked: 'A restart is already scheduled. Wait for it to finish or cancel it first.',
         reason: 'Account menu "Restart DS Bot" (dsh-ui-tweaks)',
       },
     }
@@ -148,6 +157,35 @@ window.__ModuleLoader__.load({
     }
 
     function sleep(ms) { return new Promise((r) => setTimeout(r, ms)) }
+
+    // 读取后端状态：fail-closed——网络/非 200/非 ok 一律抛错，交由调用方按不可用处理。
+    async function fetchStatus() {
+      const res = await fetch(STATUS_URL, { method: 'GET', credentials: 'same-origin', cache: 'no-store' })
+      let json = null
+      try { json = await res.json() } catch (e) { json = null }
+      if (!res.ok || !json || json.ok !== true) throw new Error('HTTP ' + res.status)
+      return json.status || null
+    }
+
+    // 阻塞原因：null=允许重启；'disabled' | 'guard' | 'scheduled' | 'unavailable'。
+    // 口径对齐后端 status 契约：enabled / mode / scheduled / restartsInWindow.allowed。
+    function statusBlocked(status) {
+      if (!status) return 'unavailable'
+      if (status.enabled === false) return 'disabled'
+      if (status.restartsInWindow && status.restartsInWindow.allowed === false) return 'guard'
+      if (status.scheduled) return 'scheduled'
+      return null
+    }
+
+    function blockedReasonText(lang, reason) {
+      const s = S(lang)
+      switch (reason) {
+        case 'disabled': return s.restartDisabled
+        case 'guard': return s.guardBlocked
+        case 'scheduled': return s.scheduledBlocked
+        default: return s.statusUnavailable
+      }
+    }
 
     function toast(text, ms) {
       try {
@@ -273,9 +311,24 @@ window.__ModuleLoader__.load({
       const btn = el('button', { type: 'button', role: 'menuitem', 'data-uit-restart': '1' })
       btn.appendChild(makeSvg(ICON_POWER, 16))
       btn.appendChild(el('span', { class: 'bt-menu-label', text: str.item }))
-      btn.addEventListener('click', (e) => {
+      btn.addEventListener('click', async (e) => {
         try { e.preventDefault(); e.stopPropagation() } catch (e2) { /* ignore */ }
         dismissOpenMenus()
+        if (busy) return
+        // 点击先预检：后端禁用 / 窗口上限 / 已有待重启 / 状态不可用，均不进入确认浮层。
+        let status = null
+        try {
+          status = await fetchStatus()
+        } catch (err) {
+          const msg = (err && err.message) || String(err)
+          showError(S(lang).errTitle, [S(lang).statusUnavailable + msg], S(lang).errClose)
+          return
+        }
+        const blocked = statusBlocked(status)
+        if (blocked) {
+          showError(S(lang).errTitle, [blockedReasonText(lang, blocked)], S(lang).errClose)
+          return
+        }
         showConfirm(lang)
       })
       return btn
@@ -350,6 +403,25 @@ window.__ModuleLoader__.load({
       currentLang = lang
       const gen = ++pollGen
       flagSet(lang)
+      // 二次确认后复检：预检到确认之间状态可能变化（已排期 / 窗口上限 / 被禁用），复检不过不发起重启。
+      let status = null
+      try {
+        status = await fetchStatus()
+      } catch (err) {
+        busy = false
+        flagClear()
+        const msg = (err && err.message) || String(err)
+        showError(S(lang).errTitle, [S(lang).statusUnavailable + msg], S(lang).errClose)
+        return
+      }
+      const blocked = statusBlocked(status)
+      if (blocked) {
+        busy = false
+        flagClear()
+        showError(S(lang).errTitle, [blockedReasonText(lang, blocked)], S(lang).errClose)
+        return
+      }
+      currentMode = (status && status.mode) || ''
       showPending(lang)
       try {
         const res = await fetch(RESTART_URL, {
@@ -451,6 +523,8 @@ window.__ModuleLoader__.load({
     exports.apply = apply
     exports.inject = inject
     exports.name = name
+    // 仅导出纯判定函数供单测；前端行为仍经账户菜单入口触发。
+    exports.__internals = { statusBlocked, blockedReasonText }
     return module.exports
   },
 })
