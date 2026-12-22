@@ -699,46 +699,56 @@ class UiWorkspaceService extends Service implements UiWorkspace {
 }
 
 /**
- * Conclusion of an authoritative projection about one Session: `listed` when a Host
- * row or a parent catalog holds it, `absent` when the projection that owns it has
- * been observed without it, and `unknown` while no observation exists yet.
+ * Conclusion of an authoritative projection about one Session: `listed` when the
+ * Host list holds it (or a live parent catalog does), `absent` when the authority
+ * that owns it has been observed without it, and `unknown` while no observation
+ * exists yet.
  */
 type SessionLiveness = 'listed' | 'absent' | 'unknown'
 
 /**
  * Whether an authoritative projection conclusively lists, drops, or has not judged
- * a Session yet. A Host row lives in `ids`; a subagent Session never does, so only
- * the parent's `subagentCatalog` can decide it.
+ * a Session yet. A Host row lives in `ids` and nowhere else; a subagent Session
+ * never does, so only its parent's `subagentCatalog` — read through a live parent
+ * lineage — can decide it.
  *
  * Presence is positive evidence and wins outright. Absence is only concluded from a
- * materialised catalog value (an empty catalog included) or from a gone parent
- * projection store, because `SessionManager.handleConnected` clears every projection
- * store on reconnect while the list phase stays `ready`: a cleared store must read
- * as `unknown`, never as "the parent removed this child".
+ * materialised catalog value (an empty catalog included), from a parent that left
+ * the Host list, or from a Session that is not a Host row at all, because
+ * `SessionManager.handleConnected` clears every projection store on reconnect while
+ * the list phase stays `ready`: a cleared store must read as `unknown`, never as
+ * "the parent removed this child".
  * @param sessions - the Sessions list snapshot.
  * @param sessionId - Session to judge.
  * @param parentSessionId - its parent for a subagent Session; undefined for a Host one.
+ * @param visiting - ancestors already resolved on this walk; guards a lineage cycle.
  * @returns the liveness conclusion.
  */
 function sessionLiveness(
   sessions: SessionListState,
   sessionId: SessionId,
   parentSessionId: SessionId | undefined,
+  visiting: ReadonlySet<SessionId> = new Set(),
 ): SessionLiveness {
   if (sessions.ids.includes(sessionId)) return 'listed'
-  const projections = sessions.projectionsBySession
-  const parents = parentSessionId === undefined
-    ? Object.entries(projections)
-    : Object.entries(projections).filter(([parentId]) => parentId === parentSessionId)
-  // A dropped parent identity takes its catalog projection with it.
-  if (parents.length === 0) return 'absent'
-  let observed = false
-  for (const [, parent] of parents) {
-    const catalog = parent.values.subagentCatalog
-    if (catalog?.some(entry => entry.id === sessionId && entry.mode !== 'external') === true) return 'listed'
-    if (catalog !== undefined) observed = true
-  }
-  return observed ? 'absent' : 'unknown'
+  // A Host Session is listed by `ids` alone. Projection stores belong to the
+  // Sessions that own them, so an unrelated store — even one holding only a
+  // title — must never stand in for this Session's membership.
+  if (parentSessionId === undefined) return 'absent'
+  if (visiting.has(parentSessionId)) return 'unknown'
+  // A parent that is itself a catalog-only subagent resolves through its own
+  // parent, so a nested lineage dies as one when its root leaves the Host list.
+  const parent = sessionLiveness(
+    sessions,
+    parentSessionId,
+    sessions.byId[parentSessionId]?.parentId,
+    new Set([...visiting, parentSessionId]),
+  )
+  if (parent === 'absent') return 'absent'
+  if (parent === 'unknown') return 'unknown'
+  const catalog = sessions.projectionsBySession[parentSessionId]?.values.subagentCatalog
+  if (catalog?.some(entry => entry.id === sessionId && entry.mode !== 'external') === true) return 'listed'
+  return catalog === undefined ? 'unknown' : 'absent'
 }
 
 /**

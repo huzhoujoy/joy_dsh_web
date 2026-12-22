@@ -1776,6 +1776,27 @@ describe('UiWorkspaceService', () => {
     expect(b.openSidebar).toHaveBeenCalledOnce()
   })
 
+  it('clears a removed Host Session even while another Session holds only a partial projection', () => {
+    const otherProjection = {
+      [sid('other')]: { state: 'ready' as const, error: null, values: { title: 'Other' } },
+    }
+    const b = bench({
+      workspaces: workspaceState(),
+      sessions: sessionState([summary('current'), summary('other')], 'ready', otherProjection),
+    })
+    b.uiWorkspace.openSession(sid('current'))
+
+    // `other` was opened or hinted elsewhere, so its store exists without a
+    // catalog. A foreign projection must not stand in for `current` membership.
+    b.sessions.list.set(sessionState([summary('current'), summary('other')], 'ready', otherProjection))
+    expect(b.sessions.retained[0]!.release).not.toHaveBeenCalled()
+
+    b.sessions.list.set(sessionState([summary('other')], 'ready', otherProjection))
+
+    expect(b.sessions.retained[0]!.release).toHaveBeenCalledOnce()
+    expect(b.openSidebar).toHaveBeenCalledOnce()
+  })
+
   it('clears a selected Session when an external archive snapshot arrives', () => {
     const b = bench()
     b.uiWorkspace.openSession(sid('current'))
@@ -1898,11 +1919,35 @@ describe('UiWorkspaceService', () => {
     const address: SubagentAddress = {
       parentSessionId: sid('parent'), childSessionId: sid('child'), mode: 'continuable',
     }
-    const b = bench({ workspaces: workspaceState(), sessions: sessionState([], 'ready', catalog({ id: 'child' })) })
+    const b = bench({
+      workspaces: workspaceState(),
+      sessions: sessionState([summary('parent')], 'ready', catalog({ id: 'child' })),
+    })
     b.uiWorkspace.openSession(address)
     expect(b.sessions.retained[0]!.release).not.toHaveBeenCalled()
 
-    b.sessions.list.set(sessionState([], 'ready', {}))
+    // A materialised empty catalog is a real observation: the parent is still
+    // listed, and it dropped the child.
+    b.sessions.list.set(sessionState([summary('parent')], 'ready', catalog()))
+
+    expect(b.sessions.retained[0]!.release).toHaveBeenCalledOnce()
+    expect(b.openSidebar).toHaveBeenCalledOnce()
+  })
+
+  it('clears a catalog-only subagent main view once its parent leaves the Host list', () => {
+    const address: SubagentAddress = {
+      parentSessionId: sid('parent'), childSessionId: sid('child'), mode: 'continuable',
+    }
+    const b = bench({
+      workspaces: workspaceState(),
+      sessions: sessionState([summary('parent')], 'ready', catalog({ id: 'child' })),
+    })
+    b.uiWorkspace.openSession(address)
+    expect(b.sessions.retained[0]!.release).not.toHaveBeenCalled()
+
+    // `SessionManager.handleSessionRemoved` keeps a parent store whose catalog is
+    // non-empty, but the parent row is gone: the child loses its only lineage.
+    b.sessions.list.set(sessionState([], 'ready', catalog({ id: 'child' })))
 
     expect(b.sessions.retained[0]!.release).toHaveBeenCalledOnce()
     expect(b.openSidebar).toHaveBeenCalledOnce()
@@ -1912,11 +1957,14 @@ describe('UiWorkspaceService', () => {
     const address: SubagentAddress = {
       parentSessionId: sid('parent'), childSessionId: sid('child'), mode: 'continuable',
     }
-    const b = bench({ workspaces: workspaceState(), sessions: sessionState([], 'ready', catalog({ id: 'child' }, { id: 'other' })) })
+    const b = bench({
+      workspaces: workspaceState(),
+      sessions: sessionState([summary('parent')], 'ready', catalog({ id: 'child' }, { id: 'other' })),
+    })
     b.uiWorkspace.openSession(address)
 
     // Another child leaving the catalog must not touch this main view.
-    b.sessions.list.set(sessionState([], 'ready', catalog({ id: 'child' })))
+    b.sessions.list.set(sessionState([summary('parent')], 'ready', catalog({ id: 'child' })))
 
     expect(b.sessions.retained[0]!.release).not.toHaveBeenCalled()
   })
@@ -1925,19 +1973,22 @@ describe('UiWorkspaceService', () => {
     const address: SubagentAddress = {
       parentSessionId: sid('parent'), childSessionId: sid('child'), mode: 'continuable',
     }
-    const b = bench({ workspaces: workspaceState(), sessions: sessionState([], 'ready', catalog({ id: 'child' })) })
+    const b = bench({
+      workspaces: workspaceState(),
+      sessions: sessionState([summary('parent')], 'ready', catalog({ id: 'child' })),
+    })
     b.uiWorkspace.openSession(address)
 
     // `SessionManager.handleConnected` clears every projection store before the
     // catalog baseline returns; a cleared store is no observation, not a removal.
-    b.sessions.list.set(sessionState([], 'ready', clearedCatalog()))
+    b.sessions.list.set(sessionState([summary('parent')], 'ready', clearedCatalog()))
     expect(b.sessions.retained[0]!.release).not.toHaveBeenCalled()
 
-    b.sessions.list.set(sessionState([], 'ready', catalog({ id: 'child' })))
+    b.sessions.list.set(sessionState([summary('parent')], 'ready', catalog({ id: 'child' })))
     expect(b.sessions.retained[0]!.release).not.toHaveBeenCalled()
 
     // An empty catalog value is a real observation: the parent dropped the child.
-    b.sessions.list.set(sessionState([], 'ready', catalog()))
+    b.sessions.list.set(sessionState([summary('parent')], 'ready', catalog()))
 
     expect(b.sessions.retained[0]!.release).toHaveBeenCalledOnce()
     expect(b.openSidebar).toHaveBeenCalledOnce()
