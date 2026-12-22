@@ -145,6 +145,23 @@ describe('Session running status', () => {
     expect(service.getSnapshot()).not.toBe(before)
     expect(changed).toHaveBeenCalledOnce()
   })
+
+  it('keeps an unchanged Session status object reference when another Session changes', () => {
+    const b = bench()
+    const a = sessionId('a')
+    const c = sessionId('c')
+    b.row(a)
+    b.row(c)
+    const service = b.status()
+    const unchangedBefore = service.getSnapshot().get(c)
+    expect(unchangedBefore).toBeDefined()
+
+    b.emitStatus(a, true)
+
+    const snapshot = service.getSnapshot()
+    expect(snapshot.get(c)).toBe(unchangedBefore)
+    expect(snapshot.get(a)?.running).toBe(true)
+  })
 })
 
 describe('Session reading reminders', () => {

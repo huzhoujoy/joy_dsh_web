@@ -182,17 +182,22 @@ export class UiSessionStatus extends Service implements HostObservable<SessionSt
       ...pending.keys(),
       ...(Object.keys(reading) as SessionId[]),
     ])
+    const previous = this.statusSnapshot
     const next = new Map<SessionId, SessionStatus>()
     for (const id of ids) {
       const record = reading[id]
       const unread = record !== undefined
         && (record.manualUnread || (id !== viewing && record.completedTurn > record.readTurn))
-      next.set(id, {
+      const status: SessionStatus = {
         running: this.running.get(id),
         pendingInteraction: pending.get(id),
         completionUnread: unread,
         completionFailed: unread && record.failed,
-      })
+      }
+      // Structured sharing per id: a Session whose facts did not change keeps
+      // its previous object reference, so selector subscribers using Object.is
+      // do not re-render when another Session's status changes.
+      next.set(id, retainStatus(previous.get(id), status))
     }
     if (sameSessionStatus(this.statusSnapshot, next)) return
     this.statusSnapshot = next
@@ -222,15 +227,23 @@ function watchViewVisibility(changed: () => void): () => void {
   }
 }
 
+function statusEqual(left: SessionStatus, right: SessionStatus): boolean {
+  return left.running === right.running
+    && left.pendingInteraction === right.pendingInteraction
+    && left.completionUnread === right.completionUnread
+    && left.completionFailed === right.completionFailed
+}
+
+/** Reuse the previous status object when its facts are unchanged. */
+function retainStatus(previous: SessionStatus | undefined, next: SessionStatus): SessionStatus {
+  return previous !== undefined && statusEqual(previous, next) ? previous : next
+}
+
 function sameSessionStatus(left: SessionStatusSnapshot, right: SessionStatusSnapshot): boolean {
   if (left.size !== right.size) return false
   for (const [id, status] of left) {
     const candidate = right.get(id)
-    if (candidate === undefined
-      || candidate.running !== status.running
-      || candidate.pendingInteraction !== status.pendingInteraction
-      || candidate.completionUnread !== status.completionUnread
-      || candidate.completionFailed !== status.completionFailed) return false
+    if (candidate === undefined || !statusEqual(status, candidate)) return false
   }
   return true
 }
