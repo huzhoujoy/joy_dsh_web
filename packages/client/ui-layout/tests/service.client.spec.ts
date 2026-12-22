@@ -6,6 +6,7 @@ import type { MainPanelId, PanelActions } from '../src/client/service.ts'
 function fakePanels(): PanelActions {
   return {
     selectPanel: vi.fn(),
+    openSidebar: vi.fn(),
     retainMainPanels: vi.fn(),
     setSidebar: vi.fn(),
     toggleSidebar: vi.fn(),
@@ -23,11 +24,13 @@ describe('LayoutController', () => {
     const panels = fakePanels()
     const service = new LayoutController(panels, () => true, createSnapshotStore({ activePanelId: null }), closedSidebar())
 
+    service.openSidebar()
     service.openRightbar(true, false, false)
     service.openRightbar(true, true, false)
     service.openRightbar(false, true, true)
     service.closeRightbar(true)
 
+    expect(panels.openSidebar).toHaveBeenCalledOnce()
     expect(panels.openRightbar).toHaveBeenNthCalledWith(1, true, false, false)
     expect(panels.openRightbar).toHaveBeenNthCalledWith(2, true, true, false)
     expect(panels.openRightbar).toHaveBeenNthCalledWith(3, false, true, true)

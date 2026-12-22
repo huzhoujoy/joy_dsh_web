@@ -64,6 +64,17 @@ describe('createLayoutStore', () => {
     expect(store.getSnapshot().layoutInfo).toMatchObject({ sidebar: 400, narrowExpanded: false })
   })
 
+  it('opens the narrow drawer only beneath the drawer breakpoint', () => {
+    const narrow = createLayoutStore().create()
+    narrow.actions.setViewportWidth(390)
+    narrow.actions.openSidebar()
+    expect(narrow.store.getSnapshot().layoutInfo.narrowExpanded).toBe(true)
+
+    const wide = createLayoutStore().create()
+    wide.actions.openSidebar()
+    expect(wide.store.getSnapshot().layoutInfo.narrowExpanded).toBe(false)
+  })
+
   it('clears the manual override only when crossing 1024px', () => {
     const { store, actions } = createLayoutStore().create()
     actions.setViewportWidth(980)

@@ -290,13 +290,21 @@ function bench(options: BenchOptions = {}) {
   ctx.provide('locale', locale)
   const requestDraftInitialization = vi.fn<SessionInputResolver['requestDraftInitialization']>(() => 'applied')
   if (options.conversation !== false) ctx.provide('conversation', { input: { requestDraftInitialization } })
+  const panelState: { activePanelId: MainPanelId | null } = { activePanelId: null }
+  const panelStore = {
+    getSnapshot: () => ({ activePanelId: panelState.activePanelId }),
+    subscribe: () => () => {},
+  }
   const layout = new LayoutController({
-    selectPanel: vi.fn(), retainMainPanels: vi.fn(),
+    selectPanel: vi.fn((panelId: MainPanelId | null) => { panelState.activePanelId = panelId }),
+    retainMainPanels: vi.fn(),
     setSidebar: vi.fn(), toggleSidebar: vi.fn(), setViewportWidth: vi.fn(),
     setRightbar: vi.fn(), openRightbar: vi.fn(), closeRightbar: vi.fn(),
-  }, () => true, createSnapshotStore({ activePanelId: null }),
+    openSidebar: vi.fn(),
+  }, () => true, panelStore,
   { getSnapshot: () => ({ drawer: false, collapsed: true }), subscribe: () => () => {} })
   const selectPanel = vi.spyOn(layout, 'selectPanel')
+  const openSidebar = vi.spyOn(layout, 'openSidebar')
   ctx.provide('layout', layout)
   ctx.effect(() => () => { layout.dispose() })
   const directoryPicker = new FakeDirectoryPicker()
@@ -317,7 +325,10 @@ function bench(options: BenchOptions = {}) {
     notify,
     createSnapshotStore<number | undefined>(10),
   )
-  return { ctx, directoryPicker, sessions, uiWorkspace, workspaces, layout, selectPanel, view, notify, requestDraftInitialization, status }
+  return {
+    ctx, directoryPicker, sessions, uiWorkspace, workspaces, layout,
+    selectPanel, openSidebar, view, notify, requestDraftInitialization, status,
+  }
 }
 
 function lastOpening(open: MockInstance<UiWorkspaceService['openWorkspace']>): Promise<void> {
@@ -1014,7 +1025,10 @@ describe('UiWorkspaceService', () => {
     await vi.waitFor(() => { expect(warning).toHaveBeenCalledWith('new session failed:', expect.any(Error)) })
     const empty = bench()
     empty.uiWorkspace.startSession()
-    expect(empty.selectPanel).toHaveBeenCalledWith(null)
+    // Clearing an empty main view on the Conversation panel neither switches the
+    // panel nor reveals the list drawer; only an archive/invalid transition does.
+    expect(empty.selectPanel).not.toHaveBeenCalled()
+    expect(empty.openSidebar).not.toHaveBeenCalled()
 
     const missingMember = bench({
       sessions: sessionState(),
@@ -1034,7 +1048,8 @@ describe('UiWorkspaceService', () => {
 
     b.uiWorkspace.startSession()
 
-    expect(b.selectPanel).toHaveBeenCalledWith(null)
+    expect(b.selectPanel).not.toHaveBeenCalled()
+    expect(b.openSidebar).not.toHaveBeenCalled()
   })
 
   describe('startSession draft initialization', () => {
@@ -1616,6 +1631,7 @@ describe('UiWorkspaceService', () => {
   it('clears a selected blank archived by a catalog update without reconnecting', () => {
     const b = bench()
     b.uiWorkspace.openSession(sid('blank'))
+    b.sessions.list.set(sessionState([]))
     b.workspaces.list.set(workspaceState([workspace('a', [sid('blank')])], [sid('blank')]))
     expect(b.sessions.retained[0]!.release).toHaveBeenCalledOnce()
     expect(b.sessions.create).not.toHaveBeenCalled()
@@ -1727,10 +1743,14 @@ describe('UiWorkspaceService', () => {
     const b = bench()
     b.uiWorkspace.openSession(sid('current'))
 
+    b.sessions.list.set(sessionState([]))
     b.workspaces.list.set(workspaceState([], [sid('current')]))
 
     expect(b.sessions.retained[0]!.release).toHaveBeenCalledOnce()
-    expect(b.selectPanel).toHaveBeenCalledTimes(2)
+    // The archive transition returns to the Conversation panel and reveals the
+    // narrow list drawer; it does not re-select a panel.
+    expect(b.selectPanel).toHaveBeenCalledTimes(1)
+    expect(b.openSidebar).toHaveBeenCalledOnce()
   })
 
   it('clears a selected Session after archiving it without an intervening snapshot', async () => {
@@ -1741,7 +1761,8 @@ describe('UiWorkspaceService', () => {
     await b.uiWorkspace.archiveSession(sid('current'))
 
     expect(b.sessions.retained[0]!.release).toHaveBeenCalledOnce()
-    expect(b.selectPanel).toHaveBeenCalledTimes(2)
+    expect(b.selectPanel).toHaveBeenCalledTimes(1)
+    expect(b.openSidebar).toHaveBeenCalledOnce()
   })
 
   it('forwards archive commands and preserves failures', async () => {
@@ -1769,6 +1790,55 @@ describe('UiWorkspaceService', () => {
     expect(b.sessions.retained[0]!.release).toHaveBeenCalledOnce()
     // With nothing selected the archive leaves the selection alone.
     await b.uiWorkspace.archiveAllSessions(wid('alpha'))
+  })
+
+  it('keeps the open global panel when the background Session becomes invalid', () => {
+    const b = bench()
+    b.uiWorkspace.openSession(sid('current'))
+    b.layout.selectPanel('other-panel' as MainPanelId)
+    // Observe the Session as active once, then remove it from the authoritative list.
+    b.workspaces.list.set(workspaceState([], []))
+    b.sessions.list.set(sessionState([summary('current')]))
+    b.sessions.list.set(sessionState([]))
+
+    expect(b.sessions.retained[0]!.release).toHaveBeenCalledOnce()
+    // Panel isolation: do not kick the user out of the open panel or pull the list drawer.
+    expect(b.selectPanel).toHaveBeenLastCalledWith('other-panel')
+    expect(b.openSidebar).not.toHaveBeenCalled()
+  })
+
+  it('does not clear a freshly opened Session that has not reached the authoritative list yet', () => {
+    const b = bench()
+    b.uiWorkspace.openSession(sid('current'))
+    b.sessions.list.set(sessionState([]))
+    b.workspaces.list.set(workspaceState([], []))
+
+    expect(b.sessions.retained[0]!.release).not.toHaveBeenCalled()
+  })
+
+  it('clears a removed current Session and reveals the narrow list drawer', () => {
+    const b = bench()
+    b.uiWorkspace.openSession(sid('current'))
+    b.workspaces.list.set(workspaceState([], []))
+    b.sessions.list.set(sessionState([summary('current')]))
+    b.sessions.list.set(sessionState([]))
+
+    expect(b.sessions.retained[0]!.release).toHaveBeenCalledOnce()
+    expect(b.openSidebar).toHaveBeenCalledOnce()
+  })
+
+  it('clears the current Session once it enters the archived set', () => {
+    const b = bench()
+    b.uiWorkspace.openSession(sid('current'))
+    // Observe as active once (records the Session as seen), then it leaves the
+    // active list and enters the archived set.
+    b.workspaces.list.set(workspaceState([], []))
+    b.sessions.list.set(sessionState([summary('current')]))
+    b.sessions.list.set(sessionState([]))
+    b.workspaces.list.set(workspaceState([], [sid('current')]))
+
+    expect(b.sessions.retained[0]!.release).toHaveBeenCalledOnce()
+    expect(b.openSidebar).toHaveBeenCalledOnce()
   })
 
   it('forwards unarchive commands and preserves failures', async () => {

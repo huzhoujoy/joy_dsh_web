@@ -185,6 +185,12 @@ class UiWorkspaceService extends Service implements UiWorkspace {
   private mainReference: SessionReference | undefined
   private readonly recentViews: RecentSessionViews
   private restorationNavigation: AbortSignal | undefined
+  /**
+   * Sessions that have appeared in an authoritative list at least once. A freshly
+   * created Session not yet pushed into the list is never judged invalid, so an
+   * in-flight new conversation cannot be cleared by a transient reconcile.
+   */
+  private readonly seenCurrent = new Set<SessionId>()
 
   /**
    * @param ctx - Client root Context.
@@ -419,7 +425,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
 
   async archiveSession(sessionId: SessionId, options: { readonly stopActivity?: boolean } = {}): Promise<void> {
     await this.workspaces.archiveSession(sessionId, options)
-    if (this.mainReference?.sessionId === sessionId) this.clearMain()
+    if (this.mainReference?.sessionId === sessionId) this.clearMain({ revealListOnNarrow: true })
   }
 
   async unarchiveSession(sessionId: SessionId): Promise<void> {
@@ -429,7 +435,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
   async archiveAllSessions(workspaceId: WorkspaceId): Promise<readonly SessionId[]> {
     const archived = await this.workspaces.archiveAllSessions(workspaceId)
     const current = this.mainReference?.sessionId
-    if (current !== undefined && archived.includes(current)) this.clearMain()
+    if (current !== undefined && archived.includes(current)) this.clearMain({ revealListOnNarrow: true })
     return archived
   }
 
@@ -477,7 +483,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     let initial: 'waiting' | 'connecting' | 'done' = 'waiting'
     const reconcile = (): void => {
       if (this.lifetime.signal.aborted) return
-      if (this.clearArchivedCurrent()) return
+      if (this.clearInvalidCurrent()) return
       if (initial !== 'waiting' || this.restorationNavigation?.aborted === true) return
       const workspace = this.workspaces.list.getSnapshot()
       const sessions = this.sessions.list.getSnapshot()
@@ -548,22 +554,60 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     }
   }
 
-  /** @returns true when an archived current selection was cleared. */
-  private clearArchivedCurrent(): boolean {
+  /**
+   * Reconcile the selected Session against the authoritative lists: an archived,
+   * deleted, or workspace-removed current Session is cleared, while a freshly
+   * created Session not yet in the list is left untouched.
+   * @returns true when the current selection was cleared.
+   */
+  private clearInvalidCurrent(): boolean {
     const current = this.mainReference?.sessionId
-    if (current === undefined
-      || !this.workspaces.list.getSnapshot().archivedSessionIds.includes(current)) return false
-    this.clearMain()
+    if (current === undefined) return false
+    // Hydration guard: before either authoritative list reaches `ready`, an empty
+    // or transient list must never clear the main reference.
+    const workspace = this.workspaces.list.getSnapshot()
+    const sessions = this.sessions.list.getSnapshot()
+    if (workspace.phase !== 'ready' || sessions.phase !== 'ready') return false
+
+    const active = sessions.ids.includes(current)
+    if (active) {
+      this.seenCurrent.add(current)
+      return false
+    }
+    const archived = workspace.archivedSessionIds.includes(current)
+    // A Session that has never appeared in an authoritative list yet is a
+    // transient in-flight creation, not an invalid one; a removed Session must
+    // have been observed before to be judged gone.
+    if (!archived && !this.seenCurrent.has(current)) return false
+
+    const panelId = this.ctx.layout.panelInfo.getSnapshot().activePanelId
+    if (panelId == null) {
+      this.clearMain({ revealListOnNarrow: true })
+    } else {
+      // Panel isolation: keep the open global panel; only clear the main Session.
+      this.clearMain({ revealListOnNarrow: false, preservePanel: true })
+    }
     return true
   }
 
-  private clearMain(): void {
+  private clearMain(options?: {
+    readonly revealListOnNarrow?: boolean
+    readonly preservePanel?: boolean
+  }): void {
     const previous = this.mainReference
     this.mainReference = undefined
     this.selection.set({})
     this.recentViews.show(undefined)
     previous?.release()
-    this.ctx.layout.selectPanel(null)
+    const panelId = this.ctx.layout.panelInfo.getSnapshot().activePanelId
+    if (!options?.preservePanel && panelId != null) {
+      this.ctx.layout.selectPanel(null)
+    }
+    // Only reveal the list drawer on a narrow breakpoint when a Conversation (not
+    // a global panel) is showing; wide/tablet layouts are isolated by openSidebar.
+    if (options?.revealListOnNarrow && panelId == null) {
+      this.ctx.layout.openSidebar()
+    }
   }
 
   private replaceMain(

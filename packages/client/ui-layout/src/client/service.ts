@@ -40,6 +40,11 @@ export interface ILayout {
    */
   selectPanel(panelId: MainPanelId | null): void
   /**
+   * Open the sidebar drawer beneath the drawer breakpoint. No-op on wide/tablet
+   * layouts; the sidebar width preference is untouched.
+   */
+  openSidebar(): void
+  /**
    * Start an asynchronous navigation, superseding any earlier pending navigation.
    * @returns a signal aborted by the next navigation or layout disposal; check it before committing UI state.
    */
@@ -104,6 +109,11 @@ export class LayoutController implements ILayout {
   /** Invalidate pending navigations when the layout owner is unloaded. */
   dispose(): void {
     this.navigation.abort()
+  }
+
+  /** Open the sidebar drawer beneath the drawer breakpoint (no-op on wide layouts). */
+  openSidebar(): void {
+    this.panels.openSidebar()
   }
 
   /** Toggle the sidebar panel (closed ⟷ contract default width). */

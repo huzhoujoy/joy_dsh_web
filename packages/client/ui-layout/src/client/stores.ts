@@ -65,6 +65,7 @@ type LayoutInfo = {
  */
 type LayoutActions = {
   selectPanel: (draft: LayoutState, panelId: MainPanelId | null) => void
+  openSidebar: (draft: LayoutState) => void
   retainMainPanels: (draft: LayoutState, panelIds: readonly string[]) => void
   setSidebar: (draft: LayoutState, px: number) => void
   toggleSidebar: (draft: LayoutState) => void
@@ -129,6 +130,12 @@ export function createLayoutStore(saved?: unknown): EngineStoreHandle<LayoutStat
       selectPanel: (d, panelId: MainPanelId | null) => {
         d.panelInfo.activePanelId = panelId
         if (d.layoutInfo.viewportWidth < SIDEBAR_DRAWER_BREAKPOINT) d.layoutInfo.narrowExpanded = false
+      },
+      // One-way expansion: open the sidebar drawer only beneath the drawer
+      // breakpoint. Wide/tablet layouts keep their width preference untouched, so
+      // clearing the main view on a narrow phone does not force-close the drawer.
+      openSidebar: (d) => {
+        if (d.layoutInfo.viewportWidth < SIDEBAR_DRAWER_BREAKPOINT) d.layoutInfo.narrowExpanded = true
       },
       retainMainPanels: (d, panelIds: readonly string[]) => {
         if (d.panelInfo.activePanelId !== null && !panelIds.includes(d.panelInfo.activePanelId)) {
