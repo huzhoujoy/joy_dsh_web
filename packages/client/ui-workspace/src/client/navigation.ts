@@ -186,9 +186,11 @@ class UiWorkspaceService extends Service implements UiWorkspace {
   private readonly recentViews: RecentSessionViews
   private restorationNavigation: AbortSignal | undefined
   /**
-   * Sessions that have appeared in an authoritative list at least once. A freshly
-   * created Session not yet pushed into the list is never judged invalid, so an
-   * in-flight new conversation cannot be cleared by a transient reconcile.
+   * The current Session, once it has been observed as live by an authoritative
+   * projection: a Host list row or a parent's `subagentCatalog`. A freshly created
+   * Session not yet pushed into either is never judged invalid, so an in-flight new
+   * conversation cannot be cleared by a transient reconcile. Entries leave the set
+   * when that Session stops being the main view.
    */
   private readonly seenCurrent = new Set<SessionId>()
 
@@ -425,7 +427,11 @@ class UiWorkspaceService extends Service implements UiWorkspace {
 
   async archiveSession(sessionId: SessionId, options: { readonly stopActivity?: boolean } = {}): Promise<void> {
     await this.workspaces.archiveSession(sessionId, options)
-    if (this.mainReference?.sessionId === sessionId) this.clearMain({ revealListOnNarrow: true })
+    if (this.mainReference?.sessionId === sessionId) {
+      // The user archived what was showing: drop the Conversation, keep whatever
+      // global panel they had open instead of kicking it to the Session view.
+      this.clearMain({ revealListOnNarrow: true, preservePanel: true })
+    }
   }
 
   async unarchiveSession(sessionId: SessionId): Promise<void> {
@@ -435,7 +441,9 @@ class UiWorkspaceService extends Service implements UiWorkspace {
   async archiveAllSessions(workspaceId: WorkspaceId): Promise<readonly SessionId[]> {
     const archived = await this.workspaces.archiveAllSessions(workspaceId)
     const current = this.mainReference?.sessionId
-    if (current !== undefined && archived.includes(current)) this.clearMain({ revealListOnNarrow: true })
+    if (current !== undefined && archived.includes(current)) {
+      this.clearMain({ revealListOnNarrow: true, preservePanel: true })
+    }
     return archived
   }
 
@@ -569,13 +577,18 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     const sessions = this.sessions.list.getSnapshot()
     if (workspace.phase !== 'ready' || sessions.phase !== 'ready') return false
 
+    // A Host row lives in `ids`; a subagent Session never does, so its only
+    // authority is the parent's `subagentCatalog` projection. Checking both keeps
+    // the subagent main view live exactly while its parent still lists it, and lets
+    // a parent/Workspace cascade invalidate it like any other removed Session.
     const active = sessions.ids.includes(current)
+      || cataloguesSubagent(sessions.projectionsBySession, current)
     if (active) {
       this.seenCurrent.add(current)
       return false
     }
     const archived = workspace.archivedSessionIds.includes(current)
-    // A Session that has never appeared in an authoritative list yet is a
+    // A Session that has never appeared in an authoritative projection yet is a
     // transient in-flight creation, not an invalid one; a removed Session must
     // have been observed before to be judged gone.
     if (!archived && !this.seenCurrent.has(current)) return false
@@ -596,18 +609,32 @@ class UiWorkspaceService extends Service implements UiWorkspace {
   }): void {
     const previous = this.mainReference
     this.mainReference = undefined
+    if (previous !== undefined) this.seenCurrent.delete(previous.sessionId)
     this.selection.set({})
     this.recentViews.show(undefined)
     previous?.release()
     const panelId = this.ctx.layout.panelInfo.getSnapshot().activePanelId
-    if (!options?.preservePanel && panelId != null) {
+    if (options?.preservePanel !== true && panelId != null) {
       this.ctx.layout.selectPanel(null)
     }
-    // Only reveal the list drawer on a narrow breakpoint when a Conversation (not
-    // a global panel) is showing; wide/tablet layouts are isolated by openSidebar.
-    if (options?.revealListOnNarrow && panelId == null) {
+    // A reveal request is an explicit "go back to the list" (the user archived the
+    // Conversation that was showing), so it never depends on the panel state read
+    // above: `selectPanel(null)` already changed it, and a preserved panel still
+    // coexists with the list drawer. Wide/tablet layouts stay isolated by `openSidebar`.
+    if (options?.revealListOnNarrow === true) {
       this.ctx.layout.openSidebar()
     }
+  }
+
+  /**
+   * Whether an authoritative projection already lists a Session: a Host row in
+   * `ids` or a parent's `subagentCatalog` entry. Used to seed {@link seenCurrent}
+   * when a Session is opened, so its very next removal is judged gone.
+   */
+  private isListedSession(sessionId: SessionId): boolean {
+    const sessions = this.sessions.list.getSnapshot()
+    return sessions.ids.includes(sessionId)
+      || cataloguesSubagent(sessions.projectionsBySession, sessionId)
   }
 
   private replaceMain(
@@ -638,12 +665,33 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     }
     const previous = this.mainReference
     this.mainReference = reference
+    if (previous !== undefined) this.seenCurrent.delete(previous.sessionId)
+    // Opening a Session already listed by an authoritative projection proves it
+    // exists, so a later removal is judged gone even when that removal is the very
+    // next list change; a freshly created Session is not listed yet and stays safe.
+    if (this.isListedSession(reference.sessionId)) this.seenCurrent.add(reference.sessionId)
     // Both main references are held here, so the previous Session moves to the recent views without a gap.
     this.recentViews.show(reference.sessionId)
     previous?.release()
     if (panel === 'reveal') this.ctx.layout.selectPanel(null)
   }
 
+}
+
+/**
+ * Whether a parent's `subagentCatalog` projection still lists this subagent
+ * Session. Subagent Sessions never enter the Host `ids`, so this is the only
+ * authoritative liveness signal for a subagent main view.
+ * @param projections - the Session list's per-parent projection snapshot.
+ * @param sessionId - candidate subagent Session.
+ * @returns true when at least one parent still catalogues it.
+ */
+function cataloguesSubagent(
+  projections: SessionListState['projectionsBySession'],
+  sessionId: SessionId,
+): boolean {
+  return Object.values(projections).some(parent => parent.values.subagentCatalog
+    ?.some(entry => entry.id === sessionId && entry.mode !== 'external') === true)
 }
 
 /**

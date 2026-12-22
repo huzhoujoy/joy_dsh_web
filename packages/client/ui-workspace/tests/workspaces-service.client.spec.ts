@@ -80,12 +80,29 @@ function summary(id: string, overrides: Partial<SessionSummary> = {}): SessionSu
 function sessionState(
   summaries: readonly SessionSummary[] = [],
   phase: SessionListState['phase'] = 'ready',
+  projectionsBySession: SessionListState['projectionsBySession'] = {},
 ): SessionListState {
   return {
     ids: summaries.map(item => item.id),
     byId: Object.fromEntries(summaries.map(item => [item.id, item])),
     phase,
-    projectionsBySession: {},
+    projectionsBySession,
+  }
+}
+
+/** Parent catalog projection that still lists the given subagent children. */
+function catalog(...children: readonly { readonly id: string; readonly mode?: 'continuable' | 'one-shot' }[]):
+SessionListState['projectionsBySession'] {
+  return {
+    [sid('parent')]: {
+      state: 'ready',
+      error: null,
+      values: {
+        subagentCatalog: children.map(child => ({
+          id: sid(child.id), createdAt: 0, mode: child.mode ?? 'continuable', label: child.id,
+        })),
+      },
+    },
   }
 }
 
@@ -1757,12 +1774,31 @@ describe('UiWorkspaceService', () => {
     const b = bench()
     b.workspaces.onArchive = async () => {}
     b.uiWorkspace.openSession(sid('current'))
+    // `openSession` itself reveals the Conversation panel; observe only the archive.
+    b.selectPanel.mockClear()
 
     await b.uiWorkspace.archiveSession(sid('current'))
 
     expect(b.sessions.retained[0]!.release).toHaveBeenCalledOnce()
-    expect(b.selectPanel).toHaveBeenCalledTimes(1)
+    // Archiving the showing Conversation keeps the user's own choice of view: the
+    // list drawer opens, no panel is selected, and any open panel is preserved.
+    expect(b.selectPanel).not.toHaveBeenCalled()
     expect(b.openSidebar).toHaveBeenCalledOnce()
+  })
+
+  it('keeps an open global panel when the user archives the showing Session', async () => {
+    const b = bench()
+    b.workspaces.onArchive = async () => {}
+    b.uiWorkspace.openSession(sid('current'))
+    b.layout.selectPanel('other-panel' as MainPanelId)
+    b.selectPanel.mockClear()
+
+    await b.uiWorkspace.archiveSession(sid('current'))
+
+    expect(b.sessions.retained[0]!.release).toHaveBeenCalledOnce()
+    expect(b.selectPanel).not.toHaveBeenCalled()
+    expect(b.openSidebar).toHaveBeenCalledOnce()
+    expect(b.layout.panelInfo.getSnapshot().activePanelId).toBe('other-panel')
   })
 
   it('forwards archive commands and preserves failures', async () => {
@@ -1825,6 +1861,42 @@ describe('UiWorkspaceService', () => {
 
     expect(b.sessions.retained[0]!.release).toHaveBeenCalledOnce()
     expect(b.openSidebar).toHaveBeenCalledOnce()
+  })
+
+  it('clears a listed Session whose removal is the first list change after opening it', () => {
+    const b = bench({ workspaces: workspaceState(), sessions: sessionState([summary('current')]) })
+    b.uiWorkspace.openSession(sid('current'))
+    b.sessions.list.set(sessionState([]))
+
+    expect(b.sessions.retained[0]!.release).toHaveBeenCalledOnce()
+    expect(b.openSidebar).toHaveBeenCalledOnce()
+  })
+
+  it('clears a subagent main view once its parent catalog drops it', () => {
+    const address: SubagentAddress = {
+      parentSessionId: sid('parent'), childSessionId: sid('child'), mode: 'continuable',
+    }
+    const b = bench({ workspaces: workspaceState(), sessions: sessionState([], 'ready', catalog({ id: 'child' })) })
+    b.uiWorkspace.openSession(address)
+    expect(b.sessions.retained[0]!.release).not.toHaveBeenCalled()
+
+    b.sessions.list.set(sessionState([], 'ready', {}))
+
+    expect(b.sessions.retained[0]!.release).toHaveBeenCalledOnce()
+    expect(b.openSidebar).toHaveBeenCalledOnce()
+  })
+
+  it('keeps a subagent main view while its parent catalog still lists it', () => {
+    const address: SubagentAddress = {
+      parentSessionId: sid('parent'), childSessionId: sid('child'), mode: 'continuable',
+    }
+    const b = bench({ workspaces: workspaceState(), sessions: sessionState([], 'ready', catalog({ id: 'child' }, { id: 'other' })) })
+    b.uiWorkspace.openSession(address)
+
+    // Another child leaving the catalog must not touch this main view.
+    b.sessions.list.set(sessionState([], 'ready', catalog({ id: 'child' })))
+
+    expect(b.sessions.retained[0]!.release).not.toHaveBeenCalled()
   })
 
   it('clears the current Session once it enters the archived set', () => {
