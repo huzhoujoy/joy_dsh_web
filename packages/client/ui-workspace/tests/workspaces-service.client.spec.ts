@@ -106,6 +106,13 @@ SessionListState['projectionsBySession'] {
   }
 }
 
+/** Parent projection whose store a reconnect just cleared: no value, no baseline read. */
+function clearedCatalog(): SessionListState['projectionsBySession'] {
+  return {
+    [sid('parent')]: { state: 'idle', error: null, values: {} },
+  }
+}
+
 function workspaceState(
   items: WorkspaceSnapshot['items'] = [],
   archivedSessionIds: readonly SessionId[] = [],
@@ -1756,6 +1763,19 @@ describe('UiWorkspaceService', () => {
     expect(b.sessions.retained[0]!.reference.sessionId).toBe(sid('saved'))
   })
 
+  it('clears the current Session archived elsewhere while its Host row remains listed', () => {
+    const b = bench({ workspaces: workspaceState(), sessions: sessionState([summary('current')]) })
+    b.uiWorkspace.openSession(sid('current'))
+    b.selectPanel.mockClear()
+    // Archiving only adds a registry set: the Host row stays in `ids`, so archive
+    // must outrank list membership or another client's archive never lands here.
+    b.workspaces.list.set(workspaceState([], [sid('current')]))
+
+    expect(b.sessions.retained[0]!.release).toHaveBeenCalledOnce()
+    expect(b.selectPanel).not.toHaveBeenCalled()
+    expect(b.openSidebar).toHaveBeenCalledOnce()
+  })
+
   it('clears a selected Session when an external archive snapshot arrives', () => {
     const b = bench()
     b.uiWorkspace.openSession(sid('current'))
@@ -1797,7 +1817,9 @@ describe('UiWorkspaceService', () => {
 
     expect(b.sessions.retained[0]!.release).toHaveBeenCalledOnce()
     expect(b.selectPanel).not.toHaveBeenCalled()
-    expect(b.openSidebar).toHaveBeenCalledOnce()
+    // A panel the user opened keeps its view and its own drawer state: archiving the
+    // hidden background Conversation must not pull the list drawer over the panel.
+    expect(b.openSidebar).not.toHaveBeenCalled()
     expect(b.layout.panelInfo.getSnapshot().activePanelId).toBe('other-panel')
   })
 
@@ -1897,6 +1919,28 @@ describe('UiWorkspaceService', () => {
     b.sessions.list.set(sessionState([], 'ready', catalog({ id: 'child' })))
 
     expect(b.sessions.retained[0]!.release).not.toHaveBeenCalled()
+  })
+
+  it('keeps a subagent main view across a reconnect that clears its catalog projection', () => {
+    const address: SubagentAddress = {
+      parentSessionId: sid('parent'), childSessionId: sid('child'), mode: 'continuable',
+    }
+    const b = bench({ workspaces: workspaceState(), sessions: sessionState([], 'ready', catalog({ id: 'child' })) })
+    b.uiWorkspace.openSession(address)
+
+    // `SessionManager.handleConnected` clears every projection store before the
+    // catalog baseline returns; a cleared store is no observation, not a removal.
+    b.sessions.list.set(sessionState([], 'ready', clearedCatalog()))
+    expect(b.sessions.retained[0]!.release).not.toHaveBeenCalled()
+
+    b.sessions.list.set(sessionState([], 'ready', catalog({ id: 'child' })))
+    expect(b.sessions.retained[0]!.release).not.toHaveBeenCalled()
+
+    // An empty catalog value is a real observation: the parent dropped the child.
+    b.sessions.list.set(sessionState([], 'ready', catalog()))
+
+    expect(b.sessions.retained[0]!.release).toHaveBeenCalledOnce()
+    expect(b.openSidebar).toHaveBeenCalledOnce()
   })
 
   it('clears the current Session once it enters the archived set', () => {
